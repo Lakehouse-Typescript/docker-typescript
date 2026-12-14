@@ -1,0 +1,154 @@
+syntax = "proto3";
+
+package docker.swarmkit.v1;
+
+service CA {
+  rpc GetRootCACertificate(GetRootCACertificateRequest) returns (GetRootCACertificateResponse);
+}
+
+service NodeCA {
+  rpc IssueNodeCertificate(IssueNodeCertificateRequest) returns (IssueNodeCertificateResponse);
+  rpc NodeCertificateStatus(NodeCertificateStatusRequest) returns (NodeCertificateStatusResponse);
+}
+
+service Dispatcher {
+  rpc Session(SessionRequest) returns (stream SessionMessage);
+  rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);
+  rpc UpdateTaskStatus(UpdateTaskStatusRequest) returns (UpdateTaskStatusResponse);
+  rpc Tasks(TasksRequest) returns (stream TasksMessage);
+  rpc Assignments(AssignmentsRequest) returns (stream AssignmentsMessage);
+}
+
+enum NodeRole {
+  WORKER = 0;
+  MANAGER = 1;
+}
+
+message Version { uint64 index = 1; }
+message Timestamp { int64 seconds = 1; int32 nanos = 2; }
+message Annotations { string name = 1; map<string, string> labels = 2; }
+message Meta { Version version = 1; Timestamp created_at = 2; Timestamp updated_at = 3; }
+message NodeSpec {
+  enum Membership { PENDING = 0; ACCEPTED = 1; }
+  enum Availability { ACTIVE = 0; PAUSE = 1; DRAIN = 2; }
+  Annotations annotations = 1;
+  NodeRole desired_role = 2;
+  Membership membership = 3;
+  Availability availability = 4;
+}
+message Platform { string architecture = 1; string os = 2; }
+message Resources { int64 nano_cpus = 1; int64 memory_bytes = 2; }
+message NodeTLSInfo { bytes trust_root = 1; bytes cert_issuer_subject = 2; bytes cert_issuer_public_key = 3; }
+message PluginDescription { string type = 1; string name = 2; }
+message EngineDescription { string engine_version = 1; map<string, string> labels = 2; repeated PluginDescription plugins = 3; }
+message NodeDescription { string hostname = 1; Platform platform = 2; Resources resources = 3; EngineDescription engine = 4; NodeTLSInfo tls_info = 5; bool fips = 6; string data_path_addr = 100; }
+message NodeStatus { enum State { UNKNOWN = 0; DOWN = 1; READY = 2; DISCONNECTED = 3; } State state = 1; string message = 2; string addr = 3; }
+message ManagerStatus { uint64 raft_id = 1; string addr = 2; bool leader = 3; int32 reachability = 4; }
+message IssuanceStatus { enum State { UNKNOWN = 0; RENEW = 1; PENDING = 2; ISSUED = 3; FAILED = 4; ROTATE = 5; } State state = 1; string err = 2; }
+message Certificate { NodeRole role = 1; bytes csr = 2; IssuanceStatus status = 3; bytes certificate = 4; string cn = 5; }
+message Node {
+  string id = 1;
+  Meta meta = 2;
+  NodeSpec spec = 3;
+  NodeDescription description = 4;
+  NodeStatus status = 5;
+  ManagerStatus manager_status = 6;
+  Certificate certificate = 8;
+  NodeRole role = 9;
+}
+message Peer { string node_id = 1; string addr = 2; }
+message WeightedPeer { Peer peer = 1; int64 weight = 2; }
+message EncryptionKey { string subsystem = 1; int32 algorithm = 2; bytes key = 3; uint64 lamport_time = 4; }
+
+message GetRootCACertificateRequest {}
+message GetRootCACertificateResponse { bytes certificate = 1; }
+message IssueNodeCertificateRequest {
+  NodeRole role = 1;
+  bytes csr = 2;
+  string token = 3;
+  NodeSpec.Availability availability = 4;
+}
+message IssueNodeCertificateResponse { string node_id = 1; NodeSpec.Membership node_membership = 2; }
+message NodeCertificateStatusRequest { string node_id = 1; }
+message NodeCertificateStatusResponse { IssuanceStatus status = 1; Certificate certificate = 2; }
+
+message SessionRequest { NodeDescription description = 1; string session_id = 2; }
+message SessionMessage { string session_id = 1; Node node = 2; repeated WeightedPeer managers = 3; repeated EncryptionKey network_bootstrap_keys = 4; bytes root_ca = 5; }
+message HeartbeatRequest { string session_id = 1; }
+message Duration { int64 seconds = 1; int32 nanos = 2; }
+message HeartbeatResponse { Duration period = 1; }
+message TaskStatus {
+  Timestamp timestamp = 1;
+  int32 state = 2;
+  string message = 3;
+  string err = 4;
+  oneof runtime_status { ContainerStatus container = 5; }
+  bytes runtime_payload = 1000;
+}
+message UpdateTaskStatusRequest {
+  string session_id = 1;
+  message TaskStatusUpdate { string task_id = 1; TaskStatus status = 2; }
+  repeated TaskStatusUpdate updates = 3;
+}
+message UpdateTaskStatusResponse {}
+message TasksRequest { string session_id = 1; }
+enum TaskState {
+  TASK_STATE_NEW = 0;
+  TASK_STATE_PENDING = 64;
+  TASK_STATE_ASSIGNED = 192;
+  TASK_STATE_ACCEPTED = 256;
+  TASK_STATE_PREPARING = 320;
+  TASK_STATE_READY = 384;
+  TASK_STATE_STARTING = 448;
+  TASK_STATE_RUNNING = 512;
+  TASK_STATE_COMPLETE = 576;
+  TASK_STATE_SHUTDOWN = 640;
+  TASK_STATE_FAILED = 704;
+  TASK_STATE_REJECTED = 768;
+  TASK_STATE_REMOVE = 800;
+  TASK_STATE_ORPHANED = 832;
+}
+message ContainerStatus { string container_id = 1; int32 pid = 2; int32 exit_code = 3; }
+message ContainerSpec {
+  string image = 1;
+  map<string, string> labels = 2;
+  repeated string command = 3;
+  repeated string args = 4;
+  repeated string env = 5;
+  string dir = 6;
+  string user = 7;
+  repeated string groups = 11;
+  bool tty = 13;
+  string hostname = 14;
+  bool open_stdin = 18;
+  bool read_only = 19;
+  string stop_signal = 20;
+  int64 pids_limit = 25;
+  map<string, string> sysctls = 26;
+}
+message TaskSpec { ContainerSpec container = 1; }
+message Task {
+  string id = 1;
+  Meta meta = 2;
+  TaskSpec spec = 3;
+  string service_id = 4;
+  uint64 slot = 5;
+  string node_id = 6;
+  Annotations annotations = 7;
+  Annotations service_annotations = 8;
+  TaskStatus status = 9;
+  TaskState desired_state = 10;
+  bytes runtime_payload = 1000;
+}
+message TasksMessage { repeated Task tasks = 1; }
+message AssignmentsRequest { string session_id = 1; }
+message Assignment { oneof item { Task task = 1; bytes secret = 2; bytes config = 3; bytes volume = 4; } }
+message AssignmentChange { Assignment assignment = 1; enum AssignmentAction { UPDATE = 0; REMOVE = 1; } AssignmentAction action = 2; }
+message AssignmentsMessage {
+  enum Type { COMPLETE = 0; INCREMENTAL = 1; }
+  Type type = 1;
+  string applies_to = 2;
+  string results_in = 3;
+  repeated AssignmentChange changes = 4;
+  bytes runtime_payload = 1000;
+}

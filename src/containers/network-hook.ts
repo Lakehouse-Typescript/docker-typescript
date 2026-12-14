@@ -1,0 +1,604 @@
+import { spawn } from 'node:child_process';
+import { readFile, rm, writeFile } from 'node:fs/promises';
+import { createConnection, isIP } from 'node:net';
+import { dirname, join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import { defaultGatewayAttachment, networkAttachments, overlayVxlanInterfaceName, type ContainerNetwork, type ContainerNetworkEndpoint } from './types.js';
+import { hasEmbeddedDns, startContainerNetworkDns, stopContainerNetworkDns } from './network-dns.js';
+import { callPluginSocket } from '../plugins/client.js';
+
+type HookState = Readonly<{ id: string; pid: number; bundle: string }>;
+type NetworkPlan = ContainerNetwork & Readonly<{
+  containerId: string;
+  slirpPidPath: string;
+  dnsStatePath?: string;
+  dnsPidPath?: string;
+}>;
+
+export async function configureContainerNetwork(state: HookState, plan: NetworkPlan): Promise<void> {
+  if (plan.mode === 'none') {
+    await stopContainerNetworkDns(dnsPidPath(plan));
+    await run('nsenter', ['--target', String(state.pid), '--net', 'ip', 'link', 'set', 'lo', 'up']);
+    return;
+  }
+  if (plan.mode !== 'bridge') {return;}
+  if (plan.rootless) {
+    if ((plan.secondaryEndpoints?.length ?? 0) > 0) {throw new Error('Rootless networking supports one network endpoint');}
+    await stopContainerNetworkDns(dnsPidPath(plan));
+    await startSlirp(state.pid, plan);
+    return;
+  }
+  const endpoints = networkAttachments(plan, plan.containerId);
+  await run('nsenter', ['--target', String(state.pid), '--net', 'ip', 'link', 'set', 'lo', 'up']);
+  const defaultEndpointIPv4 = defaultGatewayAttachment(endpoints, 4);
+  const defaultEndpointIPv6 = defaultGatewayAttachment(endpoints, 6);
+  const updatedEndpoints: ContainerNetworkEndpoint[] = [];
+  for (const endpoint of endpoints) {
+    const defaultIPv4Route = endpoint.endpointId === defaultEndpointIPv4?.endpointId;
+    const defaultIPv6Route = endpoint.endpointId === defaultEndpointIPv6?.endpointId;
+    if (endpoint.driver && endpoint.driver !== 'bridge' && endpoint.driver !== 'overlay') {
+      updatedEndpoints.push(await configurePluginEndpoint(state.pid, endpoint, defaultIPv4Route, defaultIPv6Route));
+    } else {
+      await configureBridgeEndpoint(plan.containerId, state.pid, endpoint, defaultIPv4Route, defaultIPv6Route);
+      updatedEndpoints.push(endpoint);
+    }
+  }
+  await persistPluginEndpoints(state.bundle, plan, updatedEndpoints);
+  if (hasEmbeddedDns(plan, plan.containerId)) {
+    await startContainerNetworkDns(state.pid, dnsStatePath(plan), dnsPidPath(plan));
+  } else {
+    await stopContainerNetworkDns(dnsPidPath(plan));
+  }
+}
+
+function dnsStatePath(plan: NetworkPlan): string {
+  return plan.dnsStatePath ?? plan.slirpPidPath.replace(/slirp\.pid$/, 'network-dns.json');
+}
+
+function dnsPidPath(plan: NetworkPlan): string {
+  return plan.dnsPidPath ?? dnsStatePath(plan).replace(/network-dns\.json$/, 'network-dns.pid');
+}
+
+export async function connectContainerEndpoint(
+  containerId: string,
+  pid: number,
+  endpoint: ContainerNetworkEndpoint,
+  defaultIPv4Route: boolean,
+  defaultIPv6Route = defaultIPv4Route,
+  slirpPidPath?: string,
+): Promise<ContainerNetworkEndpoint> {
+  if (endpoint.rootless) {
+    if (!slirpPidPath) {throw new Error('slirp4netns pid path is missing for rootless networking');}
+    await run('nsenter', ['--target', String(pid), '--net', 'ip', 'link', 'set', 'lo', 'up']);
+    await startSlirp(pid, {
+      ipAddress: endpoint.ipAddress,
+      ...(endpoint.ipv6Address !== undefined ? { ipv6Address: endpoint.ipv6Address } : {}),
+      ...(endpoint.ipv6Gateway !== undefined ? { ipv6Gateway: endpoint.ipv6Gateway } : {}),
+      ...(endpoint.ipv6PrefixLength !== undefined ? { ipv6PrefixLength: endpoint.ipv6PrefixLength } : {}),
+      ports: endpoint.ports,
+      slirpPidPath,
+    });
+    return endpoint;
+  }
+  if (endpoint.driver && endpoint.driver !== 'bridge' && endpoint.driver !== 'overlay') {
+    return configurePluginEndpoint(pid, endpoint, defaultIPv4Route, defaultIPv6Route);
+  }
+  await configureBridgeEndpoint(containerId, pid, endpoint, defaultIPv4Route, defaultIPv6Route);
+  await run('nsenter', ['--target', String(pid), '--net', 'ip', 'link', 'set', 'lo', 'up']);
+  return endpoint;
+}
+
+export async function disconnectContainerEndpoint(
+  pid: number,
+  endpoint: ContainerNetworkEndpoint,
+  removeDefaultRoute: boolean,
+  replacement?: ContainerNetworkEndpoint,
+  portBindingReplacement?: ContainerNetworkEndpoint,
+  removeDefaultIPv6Route = removeDefaultRoute,
+  replacementIPv6?: ContainerNetworkEndpoint,
+  slirpPidPath?: string,
+): Promise<void> {
+  if (endpoint.rootless) {
+    if (!slirpPidPath) {throw new Error('slirp4netns pid path is missing for rootless networking');}
+    await stopRootlessNetwork(slirpPidPath, pid);
+    return;
+  }
+  if (endpoint.driver && endpoint.driver !== 'bridge' && endpoint.driver !== 'overlay') {
+    if (removeDefaultRoute || removeDefaultIPv6Route) {
+      await callNetworkDriverOptional(endpoint, 'NetworkDriver.RevokeExternalConnectivity', {
+        NetworkID: endpoint.networkId,
+        EndpointID: endpoint.endpointId,
+      });
+    }
+    await callNetworkDriver(endpoint, 'NetworkDriver.Leave', {
+      NetworkID: endpoint.networkId,
+      EndpointID: endpoint.endpointId,
+    });
+  }
+  if (removeDefaultRoute && endpoint.gateway) {
+    await run('nsenter', ['--target', String(pid), '--net', 'ip', 'route', 'del', 'default', 'via', endpoint.gateway, 'dev', endpoint.interfaceName], true);
+  }
+  if (removeDefaultIPv6Route && endpoint.ipv6Gateway) {
+    await run('nsenter', ['--target', String(pid), '--net', 'ip', '-6', 'route', 'del', 'default', 'via', endpoint.ipv6Gateway, 'dev', endpoint.interfaceName], true);
+  }
+  await run('nsenter', ['--target', String(pid), '--net', 'ip', 'link', 'del', endpoint.interfaceName], true);
+  if (replacement?.gateway) {
+    await run('nsenter', ['--target', String(pid), '--net', 'ip', 'route', 'replace', 'default', 'via', replacement.gateway, 'dev', replacement.interfaceName]);
+  }
+  if (replacementIPv6?.ipv6Gateway) {
+    await run('nsenter', ['--target', String(pid), '--net', 'ip', '-6', 'route', 'replace', 'default', 'via', replacementIPv6.ipv6Gateway, 'dev', replacementIPv6.interfaceName]);
+  }
+  if (portBindingReplacement) {await configurePortBindings(portBindingReplacement);}
+  await removePortBindings(endpoint);
+}
+
+async function configureBridgeEndpoint(
+  containerId: string,
+  pid: number,
+  endpoint: ContainerNetworkEndpoint,
+  defaultIPv4Route: boolean,
+  defaultIPv6Route = defaultIPv4Route,
+): Promise<void> {
+  await ensureBridge(endpoint);
+  const hostName = hostVethName(containerId, endpoint.interfaceName);
+  const peerName = peerVethName(containerId, endpoint.interfaceName);
+  await run('ip', ['link', 'add', hostName, 'type', 'veth', 'peer', 'name', peerName]);
+  await run('ip', ['link', 'set', hostName, 'master', endpoint.bridgeName]);
+  await run('ip', ['link', 'set', hostName, 'up']);
+  await run('ip', ['link', 'set', peerName, 'netns', String(pid)]);
+  await run('nsenter', ['--target', String(pid), '--net', 'ip', 'link', 'set', peerName, 'name', endpoint.interfaceName]);
+  const ipamAddresses = endpoint.ipamAddresses ?? [
+    ...(endpoint.ipAddress ? [{ family: 4 as const, address: endpoint.ipAddress, prefixLength: endpoint.prefixLength }] : []),
+    ...(endpoint.ipv6Address ? [{ family: 6 as const, address: endpoint.ipv6Address, prefixLength: endpoint.ipv6PrefixLength ?? 0 }] : []),
+  ];
+  for (const assigned of ipamAddresses) {
+    const args = assigned.family === 4 ? ['addr'] : ['-6', 'addr'];
+    await run('nsenter', ['--target', String(pid), '--net', 'ip', ...args, 'add', assigned.address + '/' + assigned.prefixLength, 'dev', endpoint.interfaceName]);
+  }
+  await run('nsenter', ['--target', String(pid), '--net', 'ip', 'link', 'set', endpoint.interfaceName, 'address', endpoint.macAddress]);
+  await run('nsenter', ['--target', String(pid), '--net', 'ip', 'link', 'set', endpoint.interfaceName, 'up']);
+  if (defaultIPv4Route && endpoint.gateway) {
+    await run('nsenter', ['--target', String(pid), '--net', 'ip', 'route', 'replace', 'default', 'via', endpoint.gateway, 'dev', endpoint.interfaceName]);
+  }
+  if (defaultIPv6Route && endpoint.ipv6Gateway) {
+    await run('nsenter', ['--target', String(pid), '--net', 'ip', '-6', 'route', 'replace', 'default', 'via', endpoint.ipv6Gateway, 'dev', endpoint.interfaceName]);
+  }
+  await configurePortBindings(endpoint);
+}
+
+async function configurePluginEndpoint(
+  pid: number,
+  endpoint: ContainerNetworkEndpoint,
+  defaultIPv4Route: boolean,
+  defaultIPv6Route: boolean,
+): Promise<ContainerNetworkEndpoint> {
+  if (!endpoint.pluginSocketPath) {throw new Error('Network plugin socket path is missing for ' + endpoint.networkName);}
+  const response = await callNetworkDriver(endpoint, 'NetworkDriver.Join', {
+    NetworkID: endpoint.networkId,
+    EndpointID: endpoint.endpointId,
+    SandboxKey: '/proc/' + pid + '/ns/net',
+    Options: endpoint.driverOptions ?? {},
+  });
+  let targetName = endpoint.interfaceName;
+  let moved = false;
+  try {
+    const interfaceInfo = asObject(response.InterfaceName);
+    const sourceName = stringValue(interfaceInfo, 'SrcName') ?? '';
+    const destinationName = stringValue(interfaceInfo, 'DstName') ?? '';
+    const destinationPrefix = stringValue(interfaceInfo, 'DstPrefix') ?? '';
+    if (!validInterfaceName(sourceName)) {throw new Error('NetworkDriver.Join returned an invalid source interface name');}
+    targetName = destinationName || (destinationPrefix ? destinationPrefix + interfaceSuffix(endpoint.interfaceName) : endpoint.interfaceName);
+    if (!validInterfaceName(targetName)) {throw new Error('NetworkDriver.Join returned an invalid destination interface name');}
+    await run('ip', ['link', 'set', sourceName, 'netns', String(pid)]);
+    moved = true;
+    if (sourceName !== targetName) {
+      await run('nsenter', ['--target', String(pid), '--net', 'ip', 'link', 'set', sourceName, 'name', targetName]);
+    }
+    await run('nsenter', ['--target', String(pid), '--net', 'ip', 'link', 'set', targetName, 'up']);
+    for (const assigned of endpoint.ipamAddresses ?? []) {
+      if (assigned.address === endpoint.ipAddress || assigned.address === endpoint.ipv6Address) {continue;}
+      const familyArgs = assigned.family === 4 ? [] : ['-6'];
+      await run('nsenter', ['--target', String(pid), '--net', 'ip', ...familyArgs, 'address', 'replace', assigned.address + '/' + assigned.prefixLength, 'dev', targetName]);
+    }
+    const gateway = optionalIpAddress(response.Gateway, 4) ?? endpoint.gateway;
+    const gateway6 = optionalIpAddress(response.GatewayIPv6, 6) ?? endpoint.ipv6Gateway ?? '';
+    if (defaultIPv4Route && gateway) {
+      await run('nsenter', ['--target', String(pid), '--net', 'ip', 'route', 'replace', 'default', 'via', gateway, 'dev', targetName]);
+    }
+    if (defaultIPv6Route && gateway6) {
+      await run('nsenter', ['--target', String(pid), '--net', 'ip', '-6', 'route', 'replace', 'default', 'via', gateway6, 'dev', targetName]);
+    }
+    const routes = Array.isArray(response.StaticRoutes) ? response.StaticRoutes : [];
+    for (const routeValue of routes) {
+      const route = asObject(routeValue);
+      const destination = stringValue(route, 'Destination') ?? '';
+      const routeType = route.RouteType;
+      const nextHop = stringValue(route, 'NextHop') ?? '';
+      if (!validRouteDestination(destination) || (routeType !== 0 && routeType !== 1)
+        || (routeType === 0 && !isIpAddress(nextHop)) || (routeType === 1 && nextHop !== '')) {
+        throw new Error('NetworkDriver.Join returned an invalid static route');
+      }
+      const isIPv6 = destination.split('/')[0]!.includes(':');
+      const args = ['--target', String(pid), '--net', 'ip', ...(isIPv6 ? ['-6'] : []), 'route', 'replace', destination];
+      if (routeType === 0) {args.push('via', nextHop);}
+      args.push('dev', targetName);
+      await run('nsenter', args);
+    }
+    if (defaultIPv4Route || defaultIPv6Route) {
+      await callNetworkDriverOptional(endpoint, 'NetworkDriver.ProgramExternalConnectivity', {
+        NetworkID: endpoint.networkId,
+        EndpointID: endpoint.endpointId,
+        Options: endpoint.driverOptions ?? {},
+      });
+    }
+    return { ...endpoint, interfaceName: targetName, gateway, ipv6Gateway: gateway6 };
+  } catch (error) {
+    await callNetworkDriverOptional(endpoint, 'NetworkDriver.RevokeExternalConnectivity', {
+      NetworkID: endpoint.networkId,
+      EndpointID: endpoint.endpointId,
+    }).catch(() => undefined);
+    await callNetworkDriver(endpoint, 'NetworkDriver.Leave', {
+      NetworkID: endpoint.networkId,
+      EndpointID: endpoint.endpointId,
+    }).catch(() => undefined);
+    if (moved) {await run('nsenter', ['--target', String(pid), '--net', 'ip', 'link', 'del', targetName], true).catch(() => undefined);}
+    throw error;
+  }
+}
+
+async function callNetworkDriver(
+  endpoint: ContainerNetworkEndpoint,
+  method: string,
+  payload: unknown,
+): Promise<Record<string, unknown>> {
+  if (!endpoint.pluginSocketPath) {throw new Error('Network plugin socket path is missing for ' + endpoint.networkName);}
+  const response = await callPluginSocket(endpoint.pluginSocketPath, method, payload);
+  if (typeof response.Err === 'string' && response.Err) {throw new Error(response.Err);}
+  return response;
+}
+
+async function callNetworkDriverOptional(
+  endpoint: ContainerNetworkEndpoint,
+  method: string,
+  payload: unknown,
+): Promise<Record<string, unknown>> {
+  try {return await callNetworkDriver(endpoint, method, payload);}
+  catch (error) {
+    if (error instanceof Error && error.message.includes('HTTP 404')) {return {};}
+    throw error;
+  }
+}
+
+async function persistPluginEndpoints(
+  bundle: string,
+  plan: NetworkPlan,
+  endpoints: readonly ContainerNetworkEndpoint[],
+): Promise<void> {
+  if (!endpoints.some((endpoint) => endpoint.driver && endpoint.driver !== 'bridge' && endpoint.driver !== 'overlay')) {return;}
+  const endpointsById = new Map(endpoints.map((endpoint) => [endpoint.endpointId, endpoint]));
+  const primaryId = plan.endpointId ?? plan.containerId.slice(0, 64);
+  const primary = endpointsById.get(primaryId);
+  const updated = {
+    ...plan,
+    ...(primary ? { interfaceName: primary.interfaceName, gateway: primary.gateway, ipv6Gateway: primary.ipv6Gateway } : {}),
+    secondaryEndpoints: (plan.secondaryEndpoints ?? []).map((endpoint) => {
+      const updatedEndpoint = endpointsById.get(endpoint.endpointId);
+      return updatedEndpoint
+        ? { ...endpoint, interfaceName: updatedEndpoint.interfaceName, gateway: updatedEndpoint.gateway, ipv6Gateway: updatedEndpoint.ipv6Gateway }
+        : endpoint;
+    }),
+  };
+  await writeFile(join(bundle, 'network-plan.json'), JSON.stringify(updated), { mode: 0o600 });
+}
+
+function interfaceSuffix(name: string): string {
+  return /^eth[0-9]+$/.test(name) ? name.slice(3) : '0';
+}
+
+function validInterfaceName(name: string): boolean {
+  return /^[A-Za-z0-9_.-]{1,15}$/.test(name);
+}
+
+function validRouteDestination(value: string): boolean {
+  const [address, prefix, extra] = value.split('/');
+  if (!address || prefix === undefined || extra !== undefined || !/^\d{1,3}$/.test(prefix)) {return false;}
+  const version = address.includes(':') ? 6 : 4;
+  const prefixValue = Number(prefix);
+  return isIpAddress(address) && (version === 4 ? prefixValue <= 32 : prefixValue <= 128);
+}
+
+function optionalIpAddress(value: unknown, version: 4 | 6): string | undefined {
+  if (value === undefined || value === null || value === '') {return undefined;}
+  if (typeof value !== 'string' || isIP(value) !== version) {throw new Error('NetworkDriver.Join returned an invalid gateway');}
+  return value;
+}
+
+function isIpAddress(value: string): boolean {
+  return isIP(value) !== 0;
+}
+
+async function ensureBridge(plan: ContainerNetworkEndpoint): Promise<void> {
+  const exists = await run('ip', ['link', 'show', 'dev', plan.bridgeName], true);
+  if (exists.code !== 0) {
+    await run('ip', ['link', 'add', plan.bridgeName, 'type', 'bridge']);
+  }
+  if (plan.vxlanId !== undefined) {
+    const vxlanName = overlayVxlanInterfaceName(plan.networkId);
+    const vxlanExists = await run('ip', ['link', 'show', 'dev', vxlanName], true);
+    if (vxlanExists.code !== 0) {
+      await run('ip', ['link', 'add', vxlanName, 'type', 'vxlan', 'id', String(plan.vxlanId), 'dstport', String(plan.vxlanPort ?? 4789), 'nolearning']);
+    } else {
+      const details = await run('ip', ['-details', 'link', 'show', 'dev', vxlanName]);
+      if (!new RegExp('vxlan id\\s+' + plan.vxlanId + '(?:\\s|$)').test(details.stdout)) {
+        throw new Error('Overlay VXLAN interface has a conflicting VNI: ' + vxlanName);
+      }
+    }
+    await run('ip', ['link', 'set', vxlanName, 'master', plan.bridgeName]);
+    await run('ip', ['link', 'set', vxlanName, 'up']);
+    const forwardingEntries = await run('bridge', ['fdb', 'show', 'dev', vxlanName], true);
+    for (const peer of plan.peers ?? []) {
+      if (forwardingEntries.stdout.split('\n').some((line) => line.includes('dst ' + peer.address))) {continue;}
+      await run('bridge', ['fdb', 'append', '00:00:00:00:00:00', 'dev', vxlanName, 'dst', peer.address,
+        'port', String(plan.vxlanPort ?? 4789), 'self', 'static']);
+    }
+  }
+  const ipamPools = plan.ipamPools ?? [
+    ...(plan.subnet ? [{ family: 4 as const, subnet: plan.subnet, gateway: plan.gateway, prefixLength: plan.prefixLength, auxiliaryAddresses: {} }] : []),
+    ...(plan.ipv6Subnet ? [{ family: 6 as const, subnet: plan.ipv6Subnet, gateway: plan.ipv6Gateway ?? '', prefixLength: plan.ipv6PrefixLength ?? 0, auxiliaryAddresses: {} }] : []),
+  ];
+  for (const pool of ipamPools) {
+    if (!pool.gateway) {continue;}
+    const args = pool.family === 4 ? ['address'] : ['-6', 'address'];
+    await run('ip', [...args, 'replace', pool.gateway + '/' + pool.prefixLength, 'dev', plan.bridgeName]);
+  }
+  await run('ip', ['link', 'set', plan.bridgeName, 'up']);
+  if (ipamPools.some((pool) => pool.family === 4 && pool.gateway)) {await run('sysctl', ['-w', 'net.ipv4.ip_forward=1']);}
+  if (ipamPools.some((pool) => pool.family === 6 && pool.gateway) && !plan.internal) {await run('sysctl', ['-w', 'net.ipv6.conf.all.forwarding=1']);}
+  const ipv4Pools = ipamPools.filter((pool) => pool.family === 4);
+  const ipv6Pools = ipamPools.filter((pool) => pool.family === 6);
+  if (!plan.internal && ipv4Pools.length > 0) {
+    await ensureIptables('iptables', ['-C', 'FORWARD', '-i', plan.bridgeName, '-j', 'ACCEPT'], ['-A', 'FORWARD', '-i', plan.bridgeName, '-j', 'ACCEPT']);
+    await ensureIptables('iptables', ['-C', 'FORWARD', '-o', plan.bridgeName, '-m', 'conntrack', '--ctstate', 'RELATED,ESTABLISHED', '-j', 'ACCEPT'], ['-A', 'FORWARD', '-o', plan.bridgeName, '-m', 'conntrack', '--ctstate', 'RELATED,ESTABLISHED', '-j', 'ACCEPT']);
+    for (const pool of ipv4Pools) {
+      await ensureIptables('iptables', ['-t', 'nat', '-C', 'POSTROUTING', '-s', pool.subnet, '!', '-o', plan.bridgeName, '-j', 'MASQUERADE'], ['-t', 'nat', '-A', 'POSTROUTING', '-s', pool.subnet, '!', '-o', plan.bridgeName, '-j', 'MASQUERADE']);
+    }
+  }
+  if (!plan.internal && ipv6Pools.length > 0) {
+    await ensureIptables('ip6tables', ['-C', 'FORWARD', '-i', plan.bridgeName, '-j', 'ACCEPT'], ['-A', 'FORWARD', '-i', plan.bridgeName, '-j', 'ACCEPT']);
+    await ensureIptables('ip6tables', ['-C', 'FORWARD', '-o', plan.bridgeName, '-m', 'conntrack', '--ctstate', 'RELATED,ESTABLISHED', '-j', 'ACCEPT'], ['-A', 'FORWARD', '-o', plan.bridgeName, '-m', 'conntrack', '--ctstate', 'RELATED,ESTABLISHED', '-j', 'ACCEPT']);
+    for (const pool of ipv6Pools) {
+      await ensureIptables('ip6tables', ['-t', 'nat', '-C', 'POSTROUTING', '-s', pool.subnet, '!', '-o', plan.bridgeName, '-j', 'MASQUERADE'], ['-t', 'nat', '-A', 'POSTROUTING', '-s', pool.subnet, '!', '-o', plan.bridgeName, '-j', 'MASQUERADE']);
+    }
+  }
+}
+
+export async function ensureSwarmNetworkBridge(plan: ContainerNetworkEndpoint): Promise<void> {
+  await ensureBridge(plan);
+}
+
+async function configurePortBindings(plan: ContainerNetworkEndpoint): Promise<void> {
+  for (const [containerPort, bindings] of Object.entries(plan.ports)) {
+    const [portValue, protocolValue] = containerPort.split('/');
+    const protocol = protocolValue ?? 'tcp';
+    for (const binding of bindings) {
+      const ipv6 = binding.HostIp === '::' || isIPv6Address(binding.HostIp);
+      const address = ipv6 ? plan.ipv6Address : plan.ipAddress;
+      if (!address) {throw new Error('Published port address family is not enabled on network ' + plan.networkName);}
+      const command = ipv6 ? 'ip6tables' : 'iptables';
+      const base = ['-p', protocol];
+      if (binding.HostIp !== '0.0.0.0' && binding.HostIp !== '::') {base.push('-d', binding.HostIp);}
+      base.push('--dport', binding.HostPort, '-j', 'DNAT', '--to-destination', ipv6 ? '[' + address + ']:' + portValue : address + ':' + portValue);
+      await ensureIptables(command, ['-t', 'nat', '-C', 'PREROUTING', ...base], ['-t', 'nat', '-A', 'PREROUTING', ...base]);
+      await ensureIptables(command, ['-t', 'nat', '-C', 'OUTPUT', ...base], ['-t', 'nat', '-A', 'OUTPUT', ...base]);
+      await ensureIptables(command, ['-C', 'FORWARD', '-p', protocol, '-d', address, '--dport', String(portValue), '-j', 'ACCEPT'], ['-A', 'FORWARD', '-p', protocol, '-d', address, '--dport', String(portValue), '-j', 'ACCEPT']);
+    }
+  }
+}
+
+async function removePortBindings(endpoint: ContainerNetworkEndpoint): Promise<void> {
+  for (const [containerPort, bindings] of Object.entries(endpoint.ports)) {
+    const [portValue, protocolValue] = containerPort.split('/');
+    const protocol = protocolValue ?? 'tcp';
+    for (const binding of bindings) {
+      const ipv6 = binding.HostIp === '::' || isIPv6Address(binding.HostIp);
+      const address = ipv6 ? endpoint.ipv6Address : endpoint.ipAddress;
+      if (!address) {continue;}
+      const command = ipv6 ? 'ip6tables' : 'iptables';
+      const base = ['-p', protocol];
+      if (binding.HostIp !== '0.0.0.0' && binding.HostIp !== '::') {base.push('-d', binding.HostIp);}
+      base.push('--dport', binding.HostPort, '-j', 'DNAT', '--to-destination', ipv6 ? '[' + address + ']:' + portValue : address + ':' + portValue);
+      await run(command, ['-t', 'nat', '-D', 'PREROUTING', ...base], true);
+      await run(command, ['-t', 'nat', '-D', 'OUTPUT', ...base], true);
+      await run(command, ['-D', 'FORWARD', '-p', protocol, '-d', address, '--dport', String(portValue), '-j', 'ACCEPT'], true);
+    }
+  }
+}
+
+function hostVethName(containerId: string, interfaceName: string): string {
+  if (interfaceName === 'eth0') {return 'v' + containerId.slice(0, 13);}
+  const suffix = Number(interfaceName.slice(3)).toString(36);
+  return 'v' + containerId.slice(0, 13 - suffix.length) + suffix;
+}
+
+function peerVethName(containerId: string, interfaceName: string): string {
+  return 'p' + hostVethName(containerId, interfaceName).slice(1);
+}
+
+type SlirpNetworkPlan = Pick<NetworkPlan, 'ipAddress' | 'ipv6Address' | 'ipv6Gateway' | 'ipv6PrefixLength' | 'ports' | 'slirpPidPath'>;
+
+async function startSlirp(pid: number, plan: SlirpNetworkPlan): Promise<void> {
+  const apiSocket = join(dirname(plan.slirpPidPath), 'slirp.sock');
+  const args = ['--configure', '--mtu=65520', '--disable-host-loopback'];
+  if (plan.ipv6Address) {args.push('--enable-ipv6');}
+  args.push('--api-socket=' + apiSocket, String(pid), 'tap0');
+  const child = spawn('slirp4netns', args, { detached: true, stdio: 'ignore' });
+  await new Promise<void>((resolveSpawn, reject) => {
+    child.once('error', reject);
+    child.once('spawn', () => {child.off('error', reject); resolveSpawn();});
+  });
+  child.unref();
+  try {
+    if (child.pid) {await writeFile(plan.slirpPidPath, String(child.pid), { mode: 0o600 });}
+    let ready = false;
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      if (child.exitCode !== null || child.signalCode !== null) {
+        throw new Error('slirp4netns exited before configuring container networking');
+      }
+      try {
+        await slirpApi(apiSocket, { execute: 'list_hostfwd' });
+        ready = true;
+        break;
+      } catch {
+        await delay(25);
+      }
+    }
+    if (!ready) {throw new Error('slirp4netns API socket did not become ready');}
+    if (plan.ipv6Address && plan.ipv6Gateway) {
+      await run('nsenter', [
+        '--target', String(pid), '--net', 'ip', '-6', 'addr', 'replace',
+        plan.ipv6Address + '/' + (plan.ipv6PrefixLength ?? 64), 'dev', 'tap0',
+      ]);
+      await run('nsenter', [
+        '--target', String(pid), '--net', 'ip', '-6', 'route', 'replace', 'default',
+        'via', plan.ipv6Gateway, 'dev', 'tap0',
+      ]);
+    }
+    for (const [containerPort, bindings] of Object.entries(plan.ports)) {
+      const [portText, protocol] = containerPort.split('/');
+      if (protocol !== 'tcp' && protocol !== 'udp') {throw new Error('slirp4netns publishes TCP and UDP ports');}
+      for (const binding of bindings) {
+        if (binding.HostIp.includes(':')) {throw new Error('slirp4netns port publishing requires an IPv4 HostIp');}
+        await slirpApi(apiSocket, {
+          execute: 'add_hostfwd',
+          arguments: {
+            proto: protocol,
+            host_addr: binding.HostIp,
+            host_port: Number(binding.HostPort),
+            guest_addr: plan.ipAddress,
+            guest_port: Number(portText),
+          },
+        });
+      }
+    }
+  } catch (error) {
+    if (child.pid && child.exitCode === null && child.signalCode === null) {child.kill('SIGTERM');}
+    await stopRootlessNetwork(plan.slirpPidPath, pid).catch(() => undefined);
+    throw error;
+  }
+}
+
+export async function stopRootlessNetwork(slirpPidPath: string, namespacePid?: number): Promise<void> {
+  let helperPid = 0;
+  try {helperPid = Number((await readFile(slirpPidPath, 'utf8')).trim());}
+  catch {helperPid = 0;}
+  const apiSocket = join(dirname(slirpPidPath), 'slirp.sock');
+  if (Number.isSafeInteger(helperPid) && helperPid > 1 && helperPid !== process.pid) {
+    let commandLine = '';
+    try {commandLine = (await readFile('/proc/' + helperPid + '/cmdline')).toString('utf8').replaceAll('\0', ' ');}
+    catch {commandLine = '';}
+    if (commandLine.includes('slirp4netns') && commandLine.includes(apiSocket)) {
+      try {process.kill(helperPid, 'SIGTERM');}
+      catch (error) {if (!isProcessGone(error)) {throw error;}}
+      for (let attempt = 0; attempt < 40 && await processExists(helperPid); attempt += 1) {await delay(25);}
+      if (await processExists(helperPid)) {
+        try {process.kill(helperPid, 'SIGKILL');}
+        catch (error) {if (!isProcessGone(error)) {throw error;}}
+        for (let attempt = 0; attempt < 40 && await processExists(helperPid); attempt += 1) {await delay(25);}
+      }
+    }
+  }
+  if (namespacePid !== undefined && Number.isSafeInteger(namespacePid) && namespacePid > 1) {
+    await run('nsenter', ['--target', String(namespacePid), '--net', 'ip', 'link', 'del', 'tap0'], true).catch(() => undefined);
+  }
+  await Promise.all([rm(slirpPidPath, { force: true }), rm(apiSocket, { force: true })]);
+}
+
+function isProcessGone(error: unknown): boolean {
+  return typeof error === 'object' && error !== null && 'code' in error && (error as NodeJS.ErrnoException).code === 'ESRCH';
+}
+
+async function processExists(pid: number): Promise<boolean> {
+  try {process.kill(pid, 0); return true;}
+  catch (error) {if (isProcessGone(error)) {return false;} throw error;}
+}
+
+function slirpApi(path: string, value: Readonly<Record<string, unknown>>): Promise<unknown> {
+  return new Promise((resolveResponse, reject) => {
+    const socket = createConnection(path);
+    const chunks: Buffer[] = [];
+    socket.setTimeout(2_000, () => socket.destroy(new Error('slirp4netns API request timed out')));
+    socket.once('connect', () => socket.end(JSON.stringify(value)));
+    socket.on('data', (chunk: Buffer) => chunks.push(Buffer.from(chunk)));
+    socket.once('error', reject);
+    socket.once('end', () => {
+      try {
+        const response: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        if (isRecord(response) && isRecord(response.error)) {
+          throw new Error(typeof response.error.desc === 'string' ? response.error.desc : 'slirp4netns API request failed');
+        }
+        resolveResponse(response);
+      } catch (error) {reject(error);}
+    });
+  });
+}
+
+async function ensureIptables(command: string, checkArgs: readonly string[], addArgs: readonly string[]): Promise<void> {
+  const check = await run(command, checkArgs, true);
+  if (check.code !== 0) {await run(command, addArgs);}
+}
+
+function isIPv6Address(value: string): boolean {
+  return value.includes(':');
+}
+
+function run(command: string, args: readonly string[], allowFailure = false): Promise<Readonly<{ code: number; stdout: string; stderr: string }>> {
+  return new Promise((resolveResult, reject) => {
+    const child = spawn(command, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    const stdout: Buffer[] = [];
+    const stderr: Buffer[] = [];
+    child.stdout?.on('data', (chunk: Buffer) => stdout.push(Buffer.from(chunk)));
+    child.stderr?.on('data', (chunk: Buffer) => stderr.push(Buffer.from(chunk)));
+    child.once('error', reject);
+    child.once('close', (code) => {
+      const result = {
+        code: code ?? 1,
+        stdout: Buffer.concat(stdout).toString('utf8'),
+        stderr: Buffer.concat(stderr).toString('utf8'),
+      };
+      if (result.code === 0 || allowFailure) {resolveResult(result);}
+      else {reject(new Error(command + ' ' + args.join(' ') + ' failed: ' + result.stderr.trim()));}
+    });
+  });
+}
+
+async function readStateAndConfigure(): Promise<void> {
+  const input: Buffer[] = [];
+  for await (const chunk of process.stdin) {input.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));}
+  const state = JSON.parse(Buffer.concat(input).toString('utf8')) as HookState;
+  const plan = JSON.parse(await readFile(join(state.bundle, 'network-plan.json'), 'utf8')) as NetworkPlan;
+  await configureContainerNetwork(state, plan);
+}
+
+if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+  void readStateAndConfigure().catch((error: unknown) => {
+    process.stderr.write('network hook: ' + errorMessage(error) + '\n');
+    process.exitCode = 1;
+  });
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function asObject(value: unknown): Record<string, unknown> {
+  return isRecord(value) ? value : {};
+}
+
+function stringValue(value: Record<string, unknown>, key: string): string | undefined {
+  return typeof value[key] === 'string' ? value[key] as string : undefined;
+}

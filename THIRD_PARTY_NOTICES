@@ -1,0 +1,19 @@
+Docker Engine API OpenAPI specification
+---------------------------------------
+
+The file spec/engine-api-v1.57.yaml is derived from the Moby project API
+specification at https://github.com/moby/moby/tree/api/v1.57.0/api/openapi.yaml.
+Copyright Docker, Inc. and contributors. Licensed under the Apache License,
+Version 2.0.
+
+Runtime dependencies
+--------------------
+
+@grpc/grpc-js and @grpc/proto-loader are licensed under the Apache License,
+Version 2.0.
+
+@peculiar/x509 and selfsigned are licensed under the MIT License.
+
+yaml is licensed under the ISC License.
+
+@promptctl/go-template-js and @noble/hashes are licensed under the MIT License.

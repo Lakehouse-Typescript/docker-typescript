@@ -1,0 +1,50 @@
+{
+  "name": "docker-typescript",
+  "version": "0.1.0",
+  "description": "A TypeScript implementation of the Docker Engine API and container runtime control plane.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": {
+    "node": ">=22.15"
+  },
+  "files": [
+    "dist",
+    "spec",
+    "README.md",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES"
+  ],
+  "bin": {
+    "dockerd-ts": "dist/cli.js"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./engine-api": {
+      "types": "./dist/engine/api-version.d.ts",
+      "import": "./dist/engine/api-version.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json && node scripts/copy-assets.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "start": "node dist/cli.js",
+    "test": "npm run build && node --test"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "typescript": "^5.9.3"
+  },
+  "dependencies": {
+    "@grpc/grpc-js": "^1.14.7",
+    "@grpc/proto-loader": "^0.8.1",
+    "@peculiar/x509": "^1.14.3",
+    "@promptctl/go-template-js": "^0.16.0",
+    "selfsigned": "^5.5.0",
+    "yaml": "^2.9.1"
+  }
+}

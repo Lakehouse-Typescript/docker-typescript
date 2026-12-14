@@ -1,0 +1,621 @@
+import { randomBytes, randomUUID } from 'node:crypto';
+import { spawn, type ChildProcess } from 'node:child_process';
+import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { type IncomingMessage, type ServerResponse } from 'node:http';
+import { join } from 'node:path';
+import { type Socket } from 'node:net';
+import { type Writable } from 'node:stream';
+import { ImageEngineError } from '../images/errors.js';
+import { ContainerStore, isJsonObject } from './store.js';
+import { type JsonObject, type StoredContainer } from './types.js';
+import {
+  consoleBridgePaths,
+  resizeConsoleBridge,
+  startConsoleBridge,
+  stopConsoleBridge,
+  type ConsoleBridgePaths,
+} from './console-bridge.js';
+
+type ExecRecord = Readonly<{
+  id: string;
+  containerId: string;
+  createdAt: string;
+  config: JsonObject;
+  processSpec: JsonObject;
+  processPath: string;
+  pidPath: string;
+  status: 'created' | 'running' | 'exited';
+  running: boolean;
+  pid: number;
+  exitCode: number | null;
+  startedAt: string;
+  finishedAt: string;
+}>;
+
+type ExecRuntimeOptions = Readonly<{ binary?: string; runtimeRoot?: string }>;
+type ChildExit = Readonly<{ code: number | null; signal: NodeJS.Signals | null }>;
+type StreamDestination = ServerResponse | Socket;
+type ExecChild = Readonly<{
+  process: ChildProcess;
+  stdin: Writable | undefined;
+  consoleBridge: ChildProcess | undefined;
+  consolePaths: ConsoleBridgePaths | undefined;
+}>;
+
+export class ExecManager {
+  private readonly recordsDirectory: string;
+  private readonly processDirectory: string;
+  private readonly pidDirectory: string;
+  private readonly binary: string;
+  private readonly runtimeRoot: string;
+  private readonly children = new Map<string, ExecChild>();
+  private readonly starting = new Set<string>();
+  private writeQueue: Promise<void> = Promise.resolve();
+
+  constructor(
+    private readonly containers: ContainerStore,
+    options: ExecRuntimeOptions = {},
+    private readonly refreshContainer: (reference: string) => Promise<StoredContainer> = (reference) => containers.get(reference),
+  ) {
+    const execRoot = join(containers.dataRoot, 'exec');
+    this.recordsDirectory = join(execRoot, 'records');
+    this.processDirectory = join(execRoot, 'process');
+    this.pidDirectory = join(execRoot, 'pids');
+    this.binary = options.binary ?? 'runc';
+    this.runtimeRoot = options.runtimeRoot ?? join(containers.dataRoot, 'runc');
+  }
+
+  async initialize(): Promise<void> {
+    await Promise.all([
+      mkdir(this.recordsDirectory, { recursive: true, mode: 0o700 }),
+      mkdir(this.processDirectory, { recursive: true, mode: 0o700 }),
+      mkdir(this.pidDirectory, { recursive: true, mode: 0o700 }),
+    ]);
+  }
+
+  async create(container: StoredContainer, body: unknown): Promise<Readonly<{ Id: string; Warnings: readonly string[] }>> {
+    if (container.state.paused) {throw new ImageEngineError(409, 'Container is paused');}
+    if (!container.state.running) {throw new ImageEngineError(409, 'Container is not running');}
+    if (!isJsonObject(body)) {throw new ImageEngineError(400, 'Exec configuration must be a JSON object');}
+    const command = stringArray(body, 'Cmd');
+    if (command.length === 0) {throw new ImageEngineError(400, 'Exec configuration requires a non-empty Cmd');}
+    const environment = stringArray(body, 'Env');
+    if (environment.some((entry) => !/^[^=]+=/.test(entry))) {
+      throw new ImageEngineError(400, 'Exec Env values must use KEY=value form');
+    }
+    const config = { ...body };
+    for (const key of ['AttachStdin', 'AttachStdout', 'AttachStderr', 'Tty', 'Privileged'] as const) {
+      if (config[key] !== undefined && typeof config[key] !== 'boolean') {throw new ImageEngineError(400, key + ' must be a boolean');}
+    }
+    for (const key of ['User', 'WorkingDir', 'DetachKeys'] as const) {
+      if (config[key] !== undefined && typeof config[key] !== 'string') {throw new ImageEngineError(400, key + ' must be a string');}
+    }
+    const id = randomBytes(32).toString('hex');
+    const processPath = join(this.processDirectory, id + '.json');
+    const pidPath = join(this.pidDirectory, id + '.pid');
+    const imageConfig = asObject(container.imageConfig.config);
+    const user = stringValue(config, 'User') ?? stringValue(container.config, 'User') ?? stringValue(imageConfig, 'User') ?? '';
+    const containerEnv = mergeEnvironment(stringArray(imageConfig, 'Env'), stringArray(container.config, 'Env'));
+    const execEnv = mergeEnvironment(containerEnv, environment);
+    const runtimeSpecValue: unknown = JSON.parse(await readFile(join(container.bundlePath, 'config.json'), 'utf8')) as unknown;
+    const baseProcess = isJsonObject(runtimeSpecValue) && isJsonObject(runtimeSpecValue.process) ? runtimeSpecValue.process : {};
+    const workingDirectory = stringValue(config, 'WorkingDir') ?? stringValue(container.config, 'WorkingDir') ?? stringValue(imageConfig, 'WorkingDir') ?? '/';
+    if (!workingDirectory.startsWith('/')) {throw new ImageEngineError(400, 'Exec WorkingDir must be an absolute path');}
+    const processConfig: JsonObject = {
+      ...baseProcess,
+      terminal: booleanValue(config, 'Tty', false),
+      ...(booleanValue(config, 'Tty', false) ? { consoleSize: execConsoleSize(config.ConsoleSize) } : {}),
+      user: await resolveUser(user, container.rootfsPath),
+      args: command,
+      env: execEnv,
+      cwd: workingDirectory,
+    };
+    const record: ExecRecord = {
+      id,
+      containerId: container.id,
+      createdAt: new Date().toISOString(),
+      config,
+      processSpec: processConfig,
+      processPath,
+      pidPath,
+      status: 'created',
+      running: false,
+      pid: 0,
+      exitCode: null,
+      startedAt: '0001-01-01T00:00:00Z',
+      finishedAt: '0001-01-01T00:00:00Z',
+    };
+    await writeFile(processPath, JSON.stringify(processConfig), { flag: 'wx', mode: 0o600 });
+    try {
+      await this.save(record);
+    } catch (error) {
+      await rm(processPath, { force: true });
+      throw error;
+    }
+    return { Id: id, Warnings: [] };
+  }
+
+  async startHttp(reference: string, config: unknown, request: IncomingMessage, response: ServerResponse): Promise<void> {
+    const record = await this.get(reference);
+    if (!isJsonObject(config)) {throw new ImageEngineError(400, 'Exec start configuration must be a JSON object');}
+    if (booleanValue(record.config, 'AttachStdin', false)) {
+      throw new ImageEngineError(400, 'Attached stdin requires an upgraded Engine API connection');
+    }
+    const detach = isJsonObject(config) && config.Detach === true;
+    this.assertTerminalMatches(record, config);
+    if (detach) {
+      await this.startDetached(record);
+      response.statusCode = 200;
+      response.end();
+      return;
+    }
+    await this.startAttached(record, request, response, Buffer.alloc(0), false);
+  }
+
+  async startHijacked(reference: string, config: unknown, socket: Socket, initialInput: Buffer): Promise<void> {
+    const record = await this.get(reference);
+    this.assertTerminalMatches(record, config);
+    if (isJsonObject(config) && config.Detach === true) {
+      await this.startDetached(record);
+      socket.end('HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n');
+      return;
+    }
+    await this.startAttached(record, undefined, socket, initialInput, true);
+  }
+
+  async inspect(reference: string): Promise<Record<string, unknown>> {
+    let record = await this.get(reference);
+    if (record.status === 'running' && record.pid > 0 && !processIsAlive(record.pid)) {
+      record = await this.save({
+        ...record,
+        status: 'exited',
+        running: false,
+        pid: 0,
+        exitCode: record.exitCode ?? 0,
+        finishedAt: new Date().toISOString(),
+      });
+      const child = this.children.get(record.id);
+      this.children.delete(record.id);
+      if (child?.consoleBridge && child.consolePaths) {
+        await stopConsoleBridge(child.consoleBridge, child.consolePaths).catch(() => undefined);
+      }
+    }
+    const command = stringArray(record.config, 'Cmd');
+    return {
+      CanRemove: !record.running,
+      DetachKeys: stringValue(record.config, 'DetachKeys') ?? '',
+      ID: record.id,
+      Running: record.running,
+      ExitCode: record.exitCode,
+      ProcessConfig: {
+        privileged: booleanValue(record.config, 'Privileged', false),
+        user: stringValue(record.config, 'User') ?? '',
+        tty: booleanValue(record.config, 'Tty', false),
+        entrypoint: command[0] ?? '',
+        arguments: command.slice(1),
+      },
+      OpenStdin: booleanValue(record.config, 'AttachStdin', false),
+      OpenStderr: booleanValue(record.config, 'AttachStderr', false),
+      OpenStdout: booleanValue(record.config, 'AttachStdout', false),
+      ContainerID: record.containerId,
+      Pid: record.pid,
+    };
+  }
+
+  async resize(reference: string, height: number, width: number): Promise<void> {
+    const record = await this.get(reference);
+    if (!booleanValue(record.config, 'Tty', false)) {throw new ImageEngineError(409, 'Exec instance does not have a TTY');}
+    if (record.status !== 'running' || !record.running) {throw new ImageEngineError(409, 'Exec instance is not running');}
+    await resizeConsoleBridge(consoleBridgePaths(this.containers.dataRoot, 'exec:' + record.id), { height, width });
+  }
+
+  private async startAttached(
+    record: ExecRecord,
+    request: IncomingMessage | undefined,
+    destination: StreamDestination,
+    initialInput: Buffer,
+    hijacked: boolean,
+  ): Promise<void> {
+    const container = await this.refreshContainer(record.containerId);
+    if (container.state.paused) {throw new ImageEngineError(409, 'Container is paused');}
+    if (!container.state.running) {throw new ImageEngineError(409, 'Container is not running');}
+    const claimed = await this.claim(record);
+    await rm(claimed.pidPath, { force: true });
+    const tty = booleanValue(claimed.config, 'Tty', false);
+    const consolePaths = tty ? consoleBridgePaths(this.containers.dataRoot, 'exec:' + claimed.id) : undefined;
+    let consoleBridge: ChildProcess | undefined;
+    let child: ChildProcess;
+    try {
+      if (consolePaths) {
+        consoleBridge = await startConsoleBridge(
+          consolePaths,
+          booleanValue(claimed.config, 'AttachStdin', false),
+          'pipe',
+          'pipe',
+          execConsoleSize(claimed.config.ConsoleSize),
+        );
+        consoleBridge.stderr?.resume();
+      }
+      child = spawn(this.binary, this.execArguments(claimed, false, consolePaths), {
+        stdio: tty ? ['ignore', 'ignore', 'pipe'] : ['pipe', 'pipe', 'pipe'],
+        env: process.env,
+      });
+    } catch (error) {
+      if (consolePaths) {await stopConsoleBridge(consoleBridge, consolePaths).catch(() => undefined);}
+      await this.resetAfterStartFailure(claimed);
+      throw new ImageEngineError(500, 'Could not start exec process: ' + errorMessage(error), { cause: error });
+    }
+    if (tty) {child.stderr?.resume();}
+    const childRun: ExecChild = {
+      process: child,
+      stdin: tty ? consoleBridge?.stdin ?? undefined : child.stdin ?? undefined,
+      consoleBridge,
+      consolePaths,
+    };
+    this.children.set(claimed.id, childRun);
+    child.once('error', (error) => {void this.resetAfterStartFailure(claimed, error);});
+    const exitPromise = waitForExit(child);
+    const spawnPromise = waitForSpawn(child);
+    try {
+      await spawnPromise;
+    } catch (error) {
+      await this.resetAfterStartFailure(claimed, error);
+      throw new ImageEngineError(500, 'Could not execute OCI runtime: ' + errorMessage(error), { cause: error });
+    }
+
+    if (hijacked) {
+      const tty = booleanValue(claimed.config, 'Tty', false);
+      destination.write('HTTP/1.1 101 UPGRADED\r\nConnection: Upgrade\r\nUpgrade: tcp\r\nContent-Type: application/vnd.docker.' + (tty ? 'raw-stream' : 'multiplexed-stream') + '\r\n\r\n');
+    } else if (destination instanceof Object && 'setHeader' in destination) {
+      destination.statusCode = 200;
+      destination.setHeader('Content-Type', booleanValue(claimed.config, 'Tty', false)
+        ? 'application/vnd.docker.raw-stream'
+        : 'application/vnd.docker.multiplexed-stream');
+      destination.setHeader('Transfer-Encoding', 'chunked');
+    }
+
+    const attachStdout = booleanValue(claimed.config, 'AttachStdout', true);
+    const attachStderr = booleanValue(claimed.config, 'AttachStderr', true);
+    const output = (stream: NodeJS.ReadableStream | null, index: 1 | 2, enabled: boolean): void => {
+      if (!stream) {return;}
+      if (!enabled) {stream.resume(); return;}
+      stream.on('data', (chunk: Buffer) => {
+        if (destination.destroyed || ('writableEnded' in destination && destination.writableEnded)) {return;}
+        const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        const frame = tty ? bytes : multiplex(index, bytes);
+        if (!destination.write(frame)) {
+          stream.pause();
+          destination.once('drain', () => stream.resume());
+        }
+      });
+    };
+    output(tty ? consoleBridge?.stdout ?? null : child.stdout, 1, tty ? attachStdout || attachStderr : attachStdout);
+    if (!tty) {output(child.stderr, 2, attachStderr);}
+
+    const stdinAttached = booleanValue(claimed.config, 'AttachStdin', false);
+    if (stdinAttached && hijacked && destination instanceof Object && 'on' in destination) {
+      const writable = childRun.stdin;
+      if (writable) {
+        if (initialInput.length > 0) {writable.write(initialInput);}
+        const inputSocket = destination as Socket;
+        if (inputSocket.readableEnded) {
+          writable.end();
+        } else {
+          inputSocket.on('data', (chunk: Buffer) => {if (!writable.destroyed) {writable.write(chunk);}});
+          inputSocket.once('end', () => writable.end());
+          inputSocket.once('close', () => {if (!writable.destroyed) {writable.end();}});
+          inputSocket.resume();
+        }
+      }
+    } else {
+      child.stdin?.end();
+      if (!stdinAttached) {consoleBridge?.stdin?.end();}
+      if (hijacked && 'resume' in destination && typeof destination.resume === 'function') {destination.resume();}
+    }
+
+    void this.waitForPid(claimed.pidPath, exitPromise).then(async (pid) => {
+      const current = await this.get(claimed.id).catch(() => undefined);
+      if (current?.status === 'running' && this.children.get(claimed.id) === childRun) {
+        await this.save({ ...current, pid });
+      }
+    }).catch(() => undefined);
+
+    void exitPromise.then(async ({ code, signal }) => {
+      this.children.delete(claimed.id);
+      if (consoleBridge) {
+        await Promise.race([waitForChild(consoleBridge), new Promise<void>((resolve) => setTimeout(resolve, 1_000))]);
+        if (consoleBridge.exitCode === null && consoleBridge.signalCode === null) {consoleBridge.kill('SIGTERM');}
+        if (consolePaths) {await rm(consolePaths.directory, { recursive: true, force: true });}
+      }
+      const current = await this.get(claimed.id).catch(() => undefined);
+      if (current) {
+        await this.save({
+          ...current,
+          status: 'exited',
+          running: false,
+          pid: 0,
+          exitCode: code ?? signalExitCode(signal),
+          finishedAt: new Date().toISOString(),
+        });
+      }
+      if (destination instanceof Object && 'end' in destination && !destination.destroyed) {destination.end();}
+    }).catch(() => undefined);
+
+    if (request && !hijacked) {request.resume();}
+  }
+
+  private async startDetached(record: ExecRecord): Promise<void> {
+    const container = await this.refreshContainer(record.containerId);
+    if (container.state.paused) {throw new ImageEngineError(409, 'Container is paused');}
+    if (!container.state.running) {throw new ImageEngineError(409, 'Container is not running');}
+    const claimed = await this.claim(record);
+    await rm(claimed.pidPath, { force: true });
+    const tty = booleanValue(claimed.config, 'Tty', false);
+    const consolePaths = tty ? consoleBridgePaths(this.containers.dataRoot, 'exec:' + claimed.id) : undefined;
+    let consoleBridge: ChildProcess | undefined;
+    try {
+      if (consolePaths) {
+        consoleBridge = await startConsoleBridge(consolePaths, false, 'ignore', 'ignore', execConsoleSize(claimed.config.ConsoleSize));
+        consoleBridge.unref();
+      }
+      await runCommand(this.binary, this.execArguments(claimed, true, consolePaths));
+      const pid = await this.readPid(claimed.pidPath);
+      await this.save({ ...claimed, pid, running: true });
+    } catch (error) {
+      if (consolePaths) {await stopConsoleBridge(consoleBridge, consolePaths).catch(() => undefined);}
+      await this.resetAfterStartFailure(claimed, error);
+      throw error instanceof ImageEngineError ? error : new ImageEngineError(500, 'Could not start exec process: ' + errorMessage(error), { cause: error });
+    }
+  }
+
+  private async claim(record: ExecRecord): Promise<ExecRecord> {
+    if (this.starting.has(record.id)) {throw new ImageEngineError(409, 'Exec instance is already starting');}
+    this.starting.add(record.id);
+    try {
+      const current = await this.get(record.id);
+      if (current.status !== 'created') {throw new ImageEngineError(409, 'Exec instance has already been started');}
+      return await this.save({
+        ...current,
+        status: 'running',
+        running: true,
+        pid: 0,
+        exitCode: null,
+        startedAt: new Date().toISOString(),
+      });
+    } finally {
+      this.starting.delete(record.id);
+    }
+  }
+
+  private async resetAfterStartFailure(record: ExecRecord, error?: unknown): Promise<void> {
+    const child = this.children.get(record.id);
+    this.children.delete(record.id);
+    if (child?.consoleBridge && child.consolePaths) {
+      await stopConsoleBridge(child.consoleBridge, child.consolePaths).catch(() => undefined);
+    }
+    const current = await this.get(record.id).catch(() => undefined);
+    if (current?.status === 'running' && current.pid === 0) {
+      await this.save({ ...current, status: 'created', running: false, exitCode: null });
+    }
+    if (error) {await rm(record.pidPath, { force: true }).catch(() => undefined);}
+  }
+
+  private execArguments(record: ExecRecord, detach: boolean, consolePaths?: ConsoleBridgePaths): string[] {
+    const args = ['--root', this.runtimeRoot, 'exec'];
+    if (consolePaths) {args.push('--console-socket', consolePaths.consoleSocketPath);}
+    if (detach) {args.push('--detach');}
+    args.push('--pid-file', record.pidPath);
+    if (booleanValue(record.config, 'Tty', false)) {args.push('--tty');}
+    args.push('--process', record.processPath, record.containerId);
+    return args;
+  }
+
+  private async waitForPid(path: string, exited: Promise<ChildExit>): Promise<number> {
+    const deadline = Date.now() + 10_000;
+    while (Date.now() < deadline) {
+      try {
+        const value = Number((await readFile(path, 'utf8')).trim());
+        if (Number.isSafeInteger(value) && value > 0) {return value;}
+      } catch (error) {
+        if (!isMissingFile(error)) {throw error;}
+      }
+      const result = await Promise.race([exited, new Promise<null>((resolve) => setTimeout(() => resolve(null), 20))]);
+      if (result !== null) {return 0;}
+    }
+    throw new ImageEngineError(500, 'OCI runtime did not report an exec process ID');
+  }
+
+  private async readPid(path: string): Promise<number> {
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      try {
+        const value = Number((await readFile(path, 'utf8')).trim());
+        if (Number.isSafeInteger(value) && value > 0) {return value;}
+      } catch (error) {
+        if (!isMissingFile(error)) {throw error;}
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    throw new ImageEngineError(500, 'OCI runtime did not report an exec process ID');
+  }
+
+  private async get(reference: string): Promise<ExecRecord> {
+    const normalized = reference.trim();
+    if (!/^[a-f0-9]{64}$/.test(normalized)) {throw new ImageEngineError(404, 'No such exec instance: ' + reference);}
+    try {
+      const value: unknown = JSON.parse(await readFile(this.recordPath(normalized), 'utf8')) as unknown;
+      if (!isExecRecord(value)) {throw new ImageEngineError(500, 'Exec metadata has an invalid shape: ' + normalized);}
+      return value;
+    } catch (error) {
+      if (isMissingFile(error)) {throw new ImageEngineError(404, 'No such exec instance: ' + reference);}
+      throw error;
+    }
+  }
+
+  private async save(record: ExecRecord): Promise<ExecRecord> {
+    await this.withWriteLock(async () => {
+      const path = this.recordPath(record.id);
+      const temporaryPath = path + '.tmp-' + process.pid + '-' + randomUUID();
+      try {
+        await writeFile(temporaryPath, JSON.stringify(record), { flag: 'wx', mode: 0o600 });
+        await rename(temporaryPath, path);
+      } finally {
+        await rm(temporaryPath, { force: true });
+      }
+    });
+    return record;
+  }
+
+  private recordPath(id: string): string {
+    return join(this.recordsDirectory, id + '.json');
+  }
+
+  private async withWriteLock<T>(action: () => Promise<T>): Promise<T> {
+    const previous = this.writeQueue;
+    let release = (): void => undefined;
+    this.writeQueue = new Promise<void>((resolve) => {release = resolve;});
+    await previous;
+    try {return await action();}
+    finally {release();}
+  }
+
+  private assertTerminalMatches(record: ExecRecord, config: unknown): void {
+    if (!isJsonObject(config)) {throw new ImageEngineError(400, 'Exec start configuration must be a JSON object');}
+    if (config.Detach !== undefined && typeof config.Detach !== 'boolean') {throw new ImageEngineError(400, 'Detach must be a boolean');}
+    if (config.Tty !== undefined && typeof config.Tty !== 'boolean') {throw new ImageEngineError(400, 'Tty must be a boolean');}
+    if (isJsonObject(config) && typeof config.Tty === 'boolean'
+      && config.Tty !== booleanValue(record.config, 'Tty', false)) {
+      throw new ImageEngineError(400, 'Exec Tty setting must match the exec configuration');
+    }
+  }
+}
+
+function multiplex(stream: 1 | 2, payload: Buffer): Buffer {
+  const header = Buffer.allocUnsafe(8);
+  header[0] = stream;
+  header[1] = 0;
+  header[2] = 0;
+  header[3] = 0;
+  header.writeUInt32BE(payload.length, 4);
+  return Buffer.concat([header, payload]);
+}
+
+async function resolveUser(value: string, rootfs: string): Promise<Readonly<{ uid: number; gid: number; additionalGids: readonly number[] }>> {
+  if (!value) {return { uid: 0, gid: 0, additionalGids: [] };}
+  const [userName, groupName] = value.split(':', 2);
+  const passwd = await readFile(join(rootfs, 'etc', 'passwd'), 'utf8').catch(() => '');
+  const groups = await readFile(join(rootfs, 'etc', 'group'), 'utf8').catch(() => '');
+  const userEntry = passwd.split('\n').find((line) => line.split(':')[0] === userName || line.split(':')[2] === userName);
+  const uid = userEntry ? Number(userEntry.split(':')[2]) : Number(userName);
+  const defaultGid = userEntry ? Number(userEntry.split(':')[3]) : Number(userName);
+  if (!Number.isSafeInteger(uid) || uid < 0 || !Number.isSafeInteger(defaultGid) || defaultGid < 0) {
+    throw new ImageEngineError(400, 'Exec user could not be resolved in the image: ' + value);
+  }
+  let gid = defaultGid;
+  if (groupName) {
+    const groupEntry = groups.split('\n').find((line) => line.split(':')[0] === groupName || line.split(':')[2] === groupName);
+    gid = groupEntry ? Number(groupEntry.split(':')[2]) : Number(groupName);
+    if (!Number.isSafeInteger(gid) || gid < 0) {throw new ImageEngineError(400, 'Exec group could not be resolved in the image: ' + groupName);}
+  }
+  return { uid, gid, additionalGids: [] };
+}
+
+function mergeEnvironment(base: readonly string[], override: readonly string[]): readonly string[] {
+  const values = new Map<string, string>();
+  for (const entry of [...base, ...override]) {
+    const separator = entry.indexOf('=');
+    const key = separator < 0 ? entry : entry.slice(0, separator);
+    if (!key) {continue;}
+    if (separator < 0) {values.delete(key);}
+    else {values.set(key, entry.slice(separator + 1));}
+  }
+  return [...values].map(([key, value]) => key + '=' + value);
+}
+
+function stringArray(value: JsonObject, key: string): readonly string[] {
+  const result = value[key];
+  if (result === undefined) {return [];}
+  if (!Array.isArray(result) || !result.every((item) => typeof item === 'string')) {
+    throw new ImageEngineError(400, key + ' must be an array of strings');
+  }
+  return result;
+}
+
+function stringValue(value: JsonObject, key: string): string | undefined {
+  return typeof value[key] === 'string' ? value[key] as string : undefined;
+}
+
+function booleanValue(value: JsonObject, key: string, fallback: boolean): boolean {
+  return typeof value[key] === 'boolean' ? value[key] as boolean : fallback;
+}
+
+function asObject(value: unknown): JsonObject {return isJsonObject(value) ? value : {};}
+
+function processIsAlive(pid: number): boolean {
+  try {process.kill(pid, 0); return true;}
+  catch (error) {return typeof error === 'object' && error !== null && 'code' in error && (error as NodeJS.ErrnoException).code === 'EPERM';}
+}
+
+function waitForSpawn(child: ChildProcess): Promise<void> {
+  return new Promise((resolveSpawn, reject) => {
+    child.once('spawn', resolveSpawn);
+    child.once('error', reject);
+  });
+}
+
+function waitForExit(child: ChildProcess): Promise<ChildExit> {
+  return new Promise((resolveExit, reject) => {
+    child.once('error', reject);
+    child.once('close', (code, signal) => resolveExit({ code, signal }));
+  });
+}
+
+function waitForChild(child: ChildProcess): Promise<void> {
+  if (child.exitCode !== null || child.signalCode !== null) {return Promise.resolve();}
+  return new Promise((resolve) => child.once('close', () => resolve()));
+}
+
+function execConsoleSize(value: unknown): Readonly<{ height: number; width: number }> {
+  if (value === undefined || value === null) {return { height: 24, width: 80 };}
+  if (!Array.isArray(value) || value.length !== 2
+    || value.some((item) => typeof item !== 'number' || !Number.isSafeInteger(item) || item < 0 || item > 65535)) {
+    throw new ImageEngineError(400, 'ConsoleSize must be [height, width] integers from 0 to 65535');
+  }
+  return { height: value[0] as number, width: value[1] as number };
+}
+
+function runCommand(binary: string, args: readonly string[]): Promise<void> {
+  return new Promise((resolveResult, reject) => {
+    const child = spawn(binary, args, { stdio: ['ignore', 'ignore', 'pipe'] });
+    const stderr: Buffer[] = [];
+    child.stderr?.on('data', (chunk: Buffer) => stderr.push(Buffer.from(chunk)));
+    child.once('error', (error) => reject(new ImageEngineError(500, 'Could not execute OCI runtime: ' + error.message, { cause: error })));
+    child.once('close', (code) => {
+      if (code === 0) {resolveResult();}
+      else {reject(new ImageEngineError(500, Buffer.concat(stderr).toString('utf8').trim() || 'OCI runtime command failed with exit code ' + code));}
+    });
+  });
+}
+
+function isExecRecord(value: unknown): value is ExecRecord {
+  return isJsonObject(value) && typeof value.id === 'string' && typeof value.containerId === 'string'
+    && typeof value.createdAt === 'string' && isJsonObject(value.config) && isJsonObject(value.processSpec)
+    && typeof value.processPath === 'string' && typeof value.pidPath === 'string'
+    && (value.status === 'created' || value.status === 'running' || value.status === 'exited')
+    && typeof value.running === 'boolean' && typeof value.pid === 'number'
+    && (value.exitCode === null || typeof value.exitCode === 'number')
+    && typeof value.startedAt === 'string' && typeof value.finishedAt === 'string';
+}
+
+function signalExitCode(signal: NodeJS.Signals | null): number {
+  const signals: Partial<Record<NodeJS.Signals, number>> = { SIGHUP: 1, SIGINT: 2, SIGQUIT: 3, SIGKILL: 9, SIGTERM: 15 };
+  return signal ? 128 + (signals[signal] ?? 0) : 255;
+}
+
+function isMissingFile(error: unknown): boolean {
+  return typeof error === 'object' && error !== null && 'code' in error
+    && (error as NodeJS.ErrnoException).code === 'ENOENT';
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
