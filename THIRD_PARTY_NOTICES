@@ -12,8 +12,18 @@ Runtime dependencies
 @grpc/grpc-js and @grpc/proto-loader are licensed under the Apache License,
 Version 2.0.
 
+re2-wasm is licensed under the Apache License, Version 2.0.
+
 @peculiar/x509 and selfsigned are licensed under the MIT License.
 
 yaml is licensed under the ISC License.
 
 @promptctl/go-template-js and @noble/hashes are licensed under the MIT License.
+
+@msgpack/msgpack is licensed under the MIT License.
+
+The AWS SDK for JavaScript and Smithy packages are licensed under the Apache
+License, Version 2.0.
+
+google-auth-library and gcp-metadata are licensed under the Apache License,
+Version 2.0.

@@ -4,6 +4,9 @@ A TypeScript container engine for Linux. It provides a versioned Docker Engine
 API, manages OCI images through registries, prepares container root filesystems,
 and runs containers with the Open Container Initiative `runc` runtime.
 
+[Quick start](#start-the-daemon) · [Development](#development) · [License](#license)
+
+
 The Engine API contract is pinned in
 [spec/engine-api-v1.57.yaml](spec/engine-api-v1.57.yaml). The daemon negotiates
 API versions 1.40 through 1.57.
@@ -15,13 +18,18 @@ API versions 1.40 through 1.57.
   multi-platform manifest summaries, in-toto build attestation inspection,
   history, tagging, filtered listing, shared layer sizes, search on Docker Hub,
   registry distribution inspection, tar image import, and removal.
+  Removal prunes unreferenced parent images by default. Set `noprune=1` to keep
+  them. Forced untagging preserves images still in use by containers.
 - Build OCI images from Dockerfiles with tar, plain-text, HTTP, and Git contexts.
   The TypeScript builder supports parser directives, heredocs, build arguments,
   multi-stage targets, `RUN --network=default|none|host`, `RUN --mount` bind,
   cache, tmpfs, secret, and SSH mounts, `COPY` and `ADD` source exclusions,
-  parent-path preservation and linked copies, `ADD --unpack`, Docker-compatible
+  parent-path preservation, linked copies, octal and symbolic `--chmod` modes,
+  `ADD --unpack`, Docker-compatible
   `.dockerignore` patterns, environment and image metadata instructions,
   progress streaming, and multiple image tags.
+  Built images retain their base layers and record filesystem instructions as
+  individual OCI layers. Metadata instructions appear in image history.
   Build `RUN` containers accept memory, swap, CPU, CPU-set, shared-memory, and
   extra-host settings from the Engine API.
   Bind mounts can source the build context, an earlier stage, or an image; their
@@ -44,7 +52,8 @@ API versions 1.40 through 1.57.
   `POST /build/prune` supports ID, parent, type, description, age, and usage
   filters, along with reserved, maximum-used, and minimum-free byte targets.
 - Export images as Docker-compatible tar archives with an OCI image layout, and
-  load image archives into the local content store.
+  load Docker or OCI archives into the local content store. OCI imports verify
+  content digests and support multi-platform indexes and platform selection.
 - Create containers from image layers, mount local volumes, bind mounts, and
   tmpfs paths, and manage container start, stop, restart, kill, pause, unpause,
   wait, log snapshots and follow streams with timestamps, time windows, and tail
@@ -53,6 +62,20 @@ API versions 1.40 through 1.57.
   memory, block I/O, and process limit updates, and container attach over
   upgraded TCP and WebSocket connections, with TTY sessions and terminal
   resizing.
+  Resource statistics support cgroup v1 and v2, including previous CPU samples
+  for streaming and two-sample requests.
+- Configure `json-file`, `local`, `syslog`, `gelf`, `fluentd`, `splunk`, `awslogs`, `gcplogs`, `journald`, or `none` container logging with
+  `HostConfig.LogConfig`. File drivers support rotation, compression, selected
+  labels and environment variables, and non-blocking buffering. Attach can
+  stream live output with the `none` driver. Syslog supports UDP, TCP, TLS, and
+  Unix sockets, with a configurable local cache for reading logs. GELF supports
+  TCP and compressed or uncompressed UDP messages with chunking. Fluentd supports
+  TCP, TLS, Unix sockets, acknowledgments, and asynchronous delivery. Splunk
+  supports batched HEC events, gzip, and TLS configuration. CloudWatch supports
+  stream creation, batching, multiline events, and service metadata. Google
+  Cloud Logging supports application default credentials and instance metadata. Installed
+  logging plugins can receive Docker log streams and provide native log reads.
+  Journald reads container logs from the host journal using `journalctl`.
 - Inherit container mounts through `HostConfig.VolumesFrom`, with read-only and
   read-write access modes. Mount existing relative paths inside named volumes
   with `VolumeOptions.Subpath`.
@@ -72,7 +95,9 @@ API versions 1.40 through 1.57.
   probes, start-period and retry handling, timeout termination, bounded result
   logs, health events, and inspect and list status.
 - Create new images from container snapshots with configuration, metadata changes,
-  repository tags, author, and comment support.
+  repository tags, author, and comment support. Commits retain parent layers and
+  record filesystem changes, deletions, hard links, and extended attributes in
+  a new OCI layer. Mounted paths and runtime-managed files are excluded.
 - Run commands inside active containers through the Engine API exec endpoints,
   with Docker stream framing, upgraded interactive connections, TTY sessions,
   and terminal resizing.
@@ -92,18 +117,20 @@ API versions 1.40 through 1.57.
   container paths that are masked or read-only.
 - Provide host, none, and bridge network modes, rootless networking through
   `slirp4netns`, published TCP or UDP ports, and local user-defined bridges with
-  IPv4 and IPv6 IPAM. Rootful bridges support dual-stack and IPv6-only
-  networking. Rootful bridge containers can join multiple bridge networks at
+  IPv4 and IPv6 IPAM. Bridges support dual-stack and IPv6-only
+  networking. Bridge containers can join multiple bridge networks at
   creation time or through live connect and disconnect requests, with endpoint
   aliases, static IPv4 and IPv6 addresses, MAC settings, and gateway priority.
-  Rootless containers can connect to and disconnect from the default bridge
-  while running, retaining their published ports when they reconnect.
+  Rootless containers share an isolated network namespace for bridges, DNS,
+  and port forwarding. Live network changes retain published ports.
   Per-network endpoint links resolve aliases to linked containers for the
   querying container on that network. Custom bridges provide network-scoped A
   and AAAA records and forward external lookups to each container's configured
   upstream servers. The `--ipv6` daemon
-  option enables IPv6 on the default bridge, including rootless networking
-  through `slirp4netns`.
+  option enables IPv6 on the default bridge, including rootless networking.
+  Rootless TCP and UDP ports can bind IPv4 or IPv6 host addresses on IPv4
+  container networks. IPv6 host bindings use a local proxy, so containers see
+  the proxy's source address.
 - Support legacy default-bridge `HostConfig.Links` with `/etc/hosts` aliases,
   linked-container start dependencies, and Moby's environment-variable opt-in.
 - Serve the Engine API over a Unix socket or an explicit TCP listener.
@@ -162,11 +189,16 @@ delivery, task status, and service/task logs.
 
 - Linux
 - Node.js 22.15 or newer
-- Python 3 for Linux pseudo-terminal bridging
+- Python 3 for Linux pseudo-terminal bridging, detached exec tracking, and filesystem attributes
 - `runc`
 - GNU `tar`
-- `slirp4netns` for rootless bridge networking
-- `iproute2`, `nsenter`, `iptables`, and `ip6tables` for host bridge networking
+- GNU coreutils, including `cp`
+- Git for remote Git contexts and BuildKit Git sources
+- OpenSSH for Git sources that use SSH forwarding
+- `slirp4netns` and `unshare` for rootless bridge networking
+- `iproute2`, `nsenter`, `iptables`, and `ip6tables` for bridge networking
+- `containerd` and `ctr` for the optional native snapshotter
+- `zstd` for zstd-compressed image layers and exports
 
 ## Start the daemon
 
@@ -188,11 +220,116 @@ Use a Docker Engine API client with the daemon:
 DOCKER_HOST=unix:///tmp/docker-typescript.sock docker version
 ```
 
+Build a Compose project with the TypeScript Dockerfile builder.
+
+```sh
+DOCKER_HOST=unix:///tmp/docker-typescript.sock DOCKER_BUILDKIT=0 COMPOSE_DOCKER_CLI_BUILD=0 docker compose build
+```
+
+Docker Buildx can build, load, and push images through the BuildKit connection.
+The `dockerfile.v0` frontend reads contexts and Dockerfiles through the client
+session and supports build arguments, labels, targets, registry credentials,
+secrets, and SSH mounts. BuildKit follows stage dependencies, including forward
+references and inherited `ONBUILD` instructions. Contexts can come from local files, stdin tar archives,
+HTTP downloads, and Git repositories with branch, subdirectory, and checksum
+options. Named build contexts support local directories, images, HTTP sources,
+and Git repositories through `--build-context`. Use `docker buildx build --load -t example .` to load
+an image or `docker buildx build --call=targets .` to list its stages.
+OCI frontend images can be selected with a Dockerfile `# syntax=example/frontend:tag`
+directive or the `BUILDKIT_SYNTAX` build argument. The gateway also accepts
+`gateway.v0` requests and resolves named frontend contexts and registry credentials.
+Buildx also supports stage outlines and filesystem or image archives through
+`--call=outline`, `--output type=local,dest=./out`,
+`--output type=tar,dest=./out.tar`, `--output type=oci,dest=./image.tar`, and
+`--output type=docker,dest=./docker.tar`.
+Use `--platform linux/amd64,linux/arm64` with image, registry, or OCI exports
+to build a multi-platform index. Local and tar outputs organize files by
+platform. The `platform-split=false` option combines paths when they are unique.
+Cross-platform `RUN` steps use registered Linux binary formats or an installed
+`buildkit-qemu-*` executable on the daemon's `PATH`. BuildKit reports detected
+platforms in its worker list.
+Buildx can write multiple outputs in one build using repeated `--output` options.
+Dockerfile HTTP downloads support `ADD --checksum=sha256:<digest>` for
+content verification.
+Image and OCI exports support SLSA provenance in `v1` and `v0.2` formats.
+Use `--provenance=mode=min` for a concise record or
+`--provenance=mode=max` to include the Dockerfile and build arguments.
+Explicit provenance can also be written alongside local or tar output.
+Registry and local cache exports can be reused by Docker TypeScript instances with
+`--cache-to type=registry,ref=registry.example/cache:latest,mode=min` and
+`--cache-from type=registry,ref=registry.example/cache:latest`.
+For a client-side cache directory, use `--cache-to type=local,dest=./cache`
+and `--cache-from type=local,src=./cache`. OCI manifests, OCI indexes, and
+Docker manifest lists are supported for cache storage.
+Cache exports support `compression=gzip|zstd|estargz|uncompressed`,
+`compression-level`, and `force-compression=true` for converting existing layers.
+Common `COPY`, `ADD`, `WORKDIR`, and `RUN` steps also support native BuildKit
+cache graphs. The engine retains its own reusable cache records for other build paths.
+Use `mode=max` to include intermediate instruction snapshots for subsequent builds.
+Use `--cache-to type=inline --push -t registry.example/image:latest` to embed
+cache records in the image config. Import them with
+`--cache-from type=registry,ref=registry.example/image:latest`.
+Inline cache uses the image exporter's compression settings and supports `min` mode.
+Use `--sbom=true` to generate an SPDX attestation with the default BuildKit
+scanner, or `--sbom=generator=<image>` to select a scanner image. Scanner images
+receive the build result as a read-only source and write in-toto statements to
+the designated output directory.
+Use `docker buildx build --check .` to review Dockerfile checks.
+BuildKit definitions can also use local, image, OCI layout, HTTP, and Git sources, file actions,
+merge and diff operations, container execution, independent writable mount outputs,
+bind and cache mounts,
+temporary filesystems, secrets, and SSH agents. HTTP sources support checksum
+verification, session authentication, and client uploads. SSH Git sources use
+the forwarded agent and verify the server against supplied host keys or the
+daemon user's known hosts.
+OCI layouts can supply named build contexts and digest-addressed blobs through the
+build session. Git sources can import pinned bundles from OCI layouts or registries
+and export self-contained bundles with BuildKit's bundle checkout option.
+Git source signature verification accepts OpenPGP public keys with `gpg` and
+SSH public keys with `ssh-keygen`.
+BuildKit solve requests can include source policies with allow, deny, and
+convert rules. Policies can match source identifiers and attributes, including
+wildcard and regular expression captures.
+
 The default data directory is `~/.local/share/docker-typescript`. Set
 `--data-root` to choose another location and `--runc-binary` to select an OCI
 runtime executable. Add `--ipv6` to enable IPv6 on the default bridge network.
+Set the default logging driver with `--log-driver` and repeat `--log-opt key=value`
+to supply its options.
+On shutdown, the daemon stops running containers. Containers with `always` or
+`unless-stopped` restart policies resume when the daemon starts again. The daemon
+also reconciles the state of containers left running after an interrupted exit.
 CDI specifications are read from `/etc/cdi` and `/var/run/cdi`; rootless runs
 also read the user CDI locations. Repeat `--cdi-spec-dir` to add directories.
+
+### Native containerd snapshots
+
+Connect to a local containerd socket to use its native snapshotter for container
+root filesystems. The daemon and containerd share access to the snapshot directory.
+
+```sh
+node dist/cli.js \
+  --containerd-address /run/containerd/containerd.sock \
+  --ctr-binary ctr
+```
+
+The engine validates native snapshot access at startup and uses a namespace
+derived from its data directory. Image metadata and content remain in the engine
+data directory. Container snapshots persist across restarts and are released when
+containers are removed. The native driver also supports multi-platform Buildx
+`--load` into the local image store. Use the same containerd configuration when
+restarting an engine with existing native containers.
+
+TCP listeners use mutual TLS. Provide a CA certificate, server certificate, and
+private key when choosing a `tcp://` address:
+
+```sh
+node dist/cli.js \
+  --host tcp://0.0.0.0:2376 \
+  --tls-ca-cert ./certs/ca.pem \
+  --tls-cert ./certs/server-cert.pem \
+  --tls-key ./certs/server-key.pem
+```
 
 ## Local volume driver options
 
@@ -218,6 +355,25 @@ options such as `o=size=64m,mode=1777`.
 npm run build
 npm run typecheck
 npm test
+```
+
+Run the rootless networking integration checks as an unprivileged Linux user.
+They use the Docker CLI and BusyBox at `/usr/bin/busybox`. Set
+`BUSYBOX_PATH` to use another executable.
+
+```sh
+DOCKER_TYPESCRIPT_ROOTLESS_TEST=1 npm test
+DOCKER_TYPESCRIPT_ROOTLESS_TEST=1 DOCKER_TYPESCRIPT_COMPOSE_TEST=1 npm test
+```
+
+The second command also exercises Docker Compose when its CLI plugin is installed.
+
+To exercise native snapshots with a private containerd instance, run the following
+as an unprivileged Linux user with `containerd`, `ctr`, Docker Buildx, and BusyBox
+installed. The check uses user and mount namespaces.
+
+```sh
+DOCKER_TYPESCRIPT_CONTAINERD_TEST=1 npm test
 ```
 
 ## License
