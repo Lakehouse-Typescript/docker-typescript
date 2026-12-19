@@ -1,6 +1,6 @@
 {
   "name": "docker-typescript",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "A TypeScript implementation of the Docker Engine API and container runtime control plane.",
   "repository": {
     "type": "git",
