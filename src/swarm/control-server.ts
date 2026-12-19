@@ -52,6 +52,8 @@ class OptionalClientCertificateCredentials extends ServerCredentials {
 export class SwarmControlServer {
   private server: Server | undefined;
   private expiryTimer: NodeJS.Timeout | undefined;
+  private renewalTimer: NodeJS.Timeout | undefined;
+  private renewingCertificate = false;
   private readonly sessions = new Map<string, Session>();
 
   constructor(private readonly swarm: SwarmEngine, private readonly containers: ContainerEngine) {}
@@ -77,6 +79,8 @@ export class SwarmControlServer {
     this.server = server;
     this.expiryTimer = setInterval(() => {void this.expireSessions();}, 5_000);
     this.expiryTimer.unref();
+    this.renewalTimer = setInterval(() => {void this.renewManagerCertificate();}, 60 * 60 * 1_000);
+    this.renewalTimer.unref();
   }
 
   async stop(): Promise<void> {
@@ -84,6 +88,7 @@ export class SwarmControlServer {
     if (!server) {return;}
     this.server = undefined;
     if (this.expiryTimer) {clearInterval(this.expiryTimer); this.expiryTimer = undefined;}
+    if (this.renewalTimer) {clearInterval(this.renewalTimer); this.renewalTimer = undefined;}
     const connectedNodes = new Set([...this.sessions.values()].map((session) => session.nodeId));
     this.sessions.clear();
     await new Promise<void>((resolve) => {
@@ -102,13 +107,28 @@ export class SwarmControlServer {
     })));
   }
 
+  private async renewManagerCertificate(): Promise<void> {
+    if (this.renewingCertificate || !this.server) {return;}
+    this.renewingCertificate = true;
+    try {
+      if (await this.swarm.renewManagerCertificateIfNeeded()) {
+        await this.stop();
+        await this.startIfActive();
+      }
+    } catch (error) {
+      console.error('Swarm manager certificate renewal failed:', error instanceof Error ? error.message : String(error));
+    } finally {
+      this.renewingCertificate = false;
+    }
+  }
+
   async refreshNetworkPeers(): Promise<void> {
     await this.syncManagerNetworkPeers();
   }
 
   private caImplementation(): RpcObject {
     return {
-      getRootCACertificate: (_call: UnaryCall, callback: RpcCallback): void => {
+      getRootCaCertificate: (_call: UnaryCall, callback: RpcCallback): void => {
         void this.swarm.controlConfiguration().then((identity) => {
           if (!identity) {callback(rpcError(grpcStatus.UNAVAILABLE, 'This node is not an active swarm manager')); return;}
           callback(null, { certificate: Buffer.from(identity.rootCACert) });
@@ -187,6 +207,8 @@ export class SwarmControlServer {
                 ...(typeof container.containerId === 'string' && container.containerId ? { containerId: container.containerId } : {}),
                 ...(typeof container.pid === 'number' ? { pid: container.pid } : {}),
                 ...(typeof container.exitCode === 'number' ? { exitCode: container.exitCode } : {}),
+                ...(typeof runtimePayload.portStatus === 'object' && runtimePayload.portStatus !== null
+                  && !Array.isArray(runtimePayload.portStatus) ? { portStatus: runtimePayload.portStatus as Record<string, unknown> } : {}),
                 ...(networksAttachments !== undefined ? { networksAttachments } : {}),
               }, session.nodeId);
             }

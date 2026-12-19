@@ -1,3 +1,5 @@
+import { parseImageReference } from '../images/reference.js';
+
 export type EngineEvent = Readonly<{
   Type: string;
   Action: string;
@@ -46,6 +48,10 @@ export class EngineEventBus {
 export function eventMatches(event: EngineEvent, filters: Readonly<Record<string, readonly string[]>>): boolean {
   for (const [key, values] of Object.entries(filters)) {
     if (values.length === 0) {continue;}
+    if (key === 'label') {
+      if (!values.every((value) => matchesOne(event, key, value))) {return false;}
+      continue;
+    }
     if (!values.some((value) => matchesOne(event, key, value))) {return false;}
   }
   return true;
@@ -55,19 +61,27 @@ function matchesOne(event: EngineEvent, key: string, value: string): boolean {
   const attributes = event.Actor.Attributes;
   switch (key) {
     case 'type': return event.Type === value;
-    case 'event': return event.Action === value;
+    case 'event': return event.Action === value || (['health_status', 'exec_create', 'exec_start'].includes(value)
+      && event.Action.startsWith(value + ':'));
     case 'scope': return event.scope === value;
     case 'container':
-    case 'image':
     case 'volume':
     case 'network':
       return event.Type === key && (event.Actor.ID.startsWith(value) || attributes.name === value.replace(/^\//, '')
         || attributes.name === value);
+    case 'image': {
+      const name = event.Type === 'image' ? attributes.name ?? '' : attributes.image ?? '';
+      return [event.Actor.ID, name].some((reference) => {
+        if (reference === value) {return true;}
+        try {return parseImageReference(reference).familiarName === value;}
+        catch {return false;}
+      });
+    }
     case 'label': {
       const separator = value.indexOf('=');
       const label = separator < 0 ? value : value.slice(0, separator);
       const expected = separator < 0 ? undefined : value.slice(separator + 1);
-      const actual = attributes['label:' + label];
+      const actual = attributes[label];
       return actual !== undefined && (expected === undefined || actual === expected);
     }
     default:

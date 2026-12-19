@@ -28,15 +28,16 @@ def receive_console(server):
         message, ancillary, flags, _ = connection.recvmsg(4096, socket.CMSG_SPACE(array.array("i").itemsize))
         if flags & socket.MSG_CTRUNC:
             raise RuntimeError("runc console descriptor was truncated")
-        request = json.loads(message.decode("utf-8"))
-        if request.get("type") != "terminal":
+        request = json.loads(message.decode("utf-8")) if message.startswith(b"{") else None
+        if request is not None and request.get("type") != "terminal":
             raise RuntimeError("runc sent an unexpected console request")
         for level, kind, payload in ancillary:
             if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
                 descriptors = array.array("i")
                 descriptors.frombytes(payload[:len(payload) - (len(payload) % descriptors.itemsize)])
                 if descriptors:
-                    connection.sendall(b'{"type":"success"}\n')
+                    if request is not None:
+                        connection.sendall(b'{"type":"success"}\n')
                     return descriptors[0]
         raise RuntimeError("runc did not send a console descriptor")
     finally:

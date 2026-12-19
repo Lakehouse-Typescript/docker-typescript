@@ -2,15 +2,23 @@ import { randomUUID } from 'node:crypto';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { constants as osConstants } from 'node:os';
 import { type Writable } from 'node:stream';
-import { mkdir, open, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, open, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { containerLogEventsPath, ContainerLogWriter } from './log-writer.js';
+import { parseLogConfig } from './log-config.js';
+import { type LogPluginClient, pluginCanRead, readPluginLogs, type PluginReadOptions } from './log-plugin.js';
+import { driverLogPath, logAttributes } from './log-format.js';
+import { logSegmentsDirectory } from './log-storage.js';
 import { resolveCdiDeviceRequests } from './cdi.js';
 import { ImageEngineError } from '../images/errors.js';
+import { removeOwnershipFile } from '../images/root-ownership.js';
 import { networkAttachments, type ContainerNetwork, type ContainerLink, type StoredContainer } from './types.js';
 import { ContainerStore } from './store.js';
+import { settleBeforeTimeout } from './timeout.js';
+import { RootlessNamespaceManager } from './rootless-namespace.js';
+import { RootlessPortProxies } from './rootless-port-proxy.js';
 import {
   consoleBridgePaths,
   resizeConsoleBridge,
@@ -24,6 +32,13 @@ const OCI_RLIMIT_INFINITY_TOKEN = '__oci_rlimit_infinity__';
 const OCI_RLIMIT_INFINITY_VALUE = '18446744073709551615';
 const DEFAULT_SHM_SIZE = 64 * 1024 * 1024;
 const DEFAULT_CPU_PERIOD = 100_000;
+const DEFAULT_SECCOMP_SYSCALLS = [
+  'add_key', 'bpf', 'clock_adjtime', 'delete_module', 'finit_module', 'fsconfig', 'fsmount', 'fsopen', 'fspick',
+  'init_module', 'ioperm', 'iopl', 'kexec_file_load', 'kexec_load', 'keyctl', 'move_mount', 'mount',
+  'name_to_handle_at', 'open_by_handle_at', 'open_tree', 'perf_event_open', 'pivot_root', 'process_madvise',
+  'process_vm_readv', 'process_vm_writev', 'ptrace', 'reboot', 'request_key', 'setns', 'swapon', 'swapoff',
+  'syslog', 'umount', 'umount2', 'unshare', 'userfaultfd',
+];
 const DEFAULT_MASKED_PATHS = [
   '/proc/acpi', '/proc/asound', '/proc/interrupts', '/proc/kcore', '/proc/keys', '/proc/latency_stats',
   '/proc/sched_debug', '/proc/scsi', '/proc/timer_list', '/proc/timer_stats',
@@ -68,6 +83,11 @@ export function normalizeLinuxHostConfig(hostConfig: Record<string, unknown>): R
     throw new ImageEngineError(400, 'HostConfig.CgroupParent must be a safe cgroup path');
   }
   const nanoCpus = normalized.NanoCpus;
+  const swappiness = normalized.MemorySwappiness;
+  if (swappiness !== undefined && swappiness !== null
+    && (typeof swappiness !== 'number' || !Number.isSafeInteger(swappiness) || swappiness < -1 || swappiness > 100)) {
+    throw new ImageEngineError(400, 'HostConfig.MemorySwappiness must be -1 or between 0 and 100');
+  }
   if (nanoCpus === undefined || nanoCpus === null) {normalized.NanoCpus = 0;}
   else if (typeof nanoCpus !== 'number' || !Number.isSafeInteger(nanoCpus) || nanoCpus < 0) {
     throw new ImageEngineError(400, 'HostConfig.NanoCpus must be a non-negative safe integer');
@@ -93,19 +113,70 @@ export function normalizeLinuxHostConfig(hostConfig: Record<string, unknown>): R
 }
 
 export class RuncRuntime {
+  private readonly portProxies = new RootlessPortProxies();
+  private logPlugins: LogPluginClient | undefined;
+
+  setLogPluginClient(client: LogPluginClient): void {this.logPlugins = client;}
+
+  async canReadPluginLogs(container: StoredContainer): Promise<boolean> {
+    if (!this.logPlugins) {return false;}
+    return pluginCanRead(this.logPlugins, parseLogConfig(container.hostConfig.LogConfig, true).driverName);
+  }
+
+  readPluginLogs(container: StoredContainer, options: PluginReadOptions) {
+    if (!this.logPlugins) {throw new ImageEngineError(501, 'Logging plugins are unavailable');}
+    return readPluginLogs(this.logPlugins, container, parseLogConfig(container.hostConfig.LogConfig, true), options);
+  }
+
+  private readonly rootlessNamespaces: RootlessNamespaceManager;
   private readonly binary: string;
   private readonly runtimeRoot: string;
   private readonly cdiSpecDirs: readonly string[];
   private readonly children = new Map<string, ChildRun>();
+  private readonly starting = new Map<string, Promise<StoredContainer>>();
   private readonly stopRequested = new Set<string>();
   private readonly restartTimeouts = new Map<string, number>();
+  private readonly restartDelays = new Map<string, AbortController>();
+  private readonly recoveries = new Map<string, Promise<void>>();
+  private readonly exits = new Map<string, Promise<void>>();
+  private shuttingDown = false;
+
+  async reconcileUnsupervised(): Promise<void> {
+    for (const container of await this.containers.list()) {
+      if (this.shuttingDown) {return;}
+      if (container.state.running && !this.children.has(container.id)) {
+        await this.refreshState(container.id).catch((error: unknown) => {
+          console.error('Container state recovery failed:', container.id, errorMessage(error));
+        });
+      } else if (container.state.restarting && !this.children.has(container.id) && !this.restartDelays.has(container.id)) {
+        const controller = new AbortController();
+        this.restartDelays.set(container.id, controller);
+        await this.restartAfterDelay(container.id, 0, container.state.exitCode, controller);
+      }
+    }
+  }
+
+  cancelPendingRestarts(): void {
+    this.shuttingDown = true;
+    for (const controller of this.restartDelays.values()) {controller.abort();}
+  }
+
+  async whenStartSettles(id: string): Promise<void> {
+    await this.starting.get(id)?.catch(() => undefined);
+  }
+
+  isStarting(id: string): boolean {
+    return this.starting.has(id);
+  }
 
   constructor(
     private readonly containers: ContainerStore,
     options: RuntimeOptions = {},
     private readonly onContainerExit?: (id: string) => Promise<void>,
     private readonly onContainerStart?: (id: string, automatic: boolean) => Promise<void>,
+    private readonly onContainerSignal?: (container: StoredContainer, signal: number) => void,
   ) {
+    this.rootlessNamespaces = new RootlessNamespaceManager(containers.dataRoot);
     this.binary = options.binary ?? 'runc';
     this.runtimeRoot = options.runtimeRoot ?? join(containers.dataRoot, 'runc');
     this.cdiSpecDirs = options.cdiSpecDirs ?? ['/etc/cdi', '/var/run/cdi'];
@@ -142,7 +213,8 @@ export class RuncRuntime {
       cwd: stringValue(config, 'WorkingDir') ?? stringValue(imageConfig, 'WorkingDir') ?? '/',
       capabilities: defaultCapabilities(booleanValue(hostConfig, 'Privileged', false), hostConfig),
       noNewPrivileges: !booleanValue(hostConfig, 'Privileged', false),
-      oomScoreAdj: numberValue(hostConfig, 'OomScoreAdj'),
+      ...((process.getuid?.() ?? 0) !== 0 && numberValue(hostConfig, 'OomScoreAdj') === 0
+        ? {} : { oomScoreAdj: numberValue(hostConfig, 'OomScoreAdj') }),
       rlimits: buildRlimits(hostConfig),
     };
     const networkMode = container.network.mode;
@@ -150,9 +222,12 @@ export class RuncRuntime {
     const processGid = process.getgid?.() ?? 0;
     const linux: Record<string, unknown> = {
       namespaces: [
-        ...(processUid === 0 ? [] : [{ type: 'user' }]),
+        ...(processUid === 0 ? [] : [container.network.rootlessNamespace
+          ? { type: 'user', path: '/proc/' + container.network.rootlessNamespace.pid + '/ns/user' }
+          : { type: 'user' }]),
         ...namespaceConfig.namespaces,
       ],
+      ...(!booleanValue(hostConfig, 'Privileged', false) ? { seccomp: defaultSeccompProfile() } : {}),
       resources: await buildLinuxResources(hostConfig, deviceConfig.permissions),
       cgroupsPath,
       ...buildPathRestrictions(hostConfig),
@@ -161,8 +236,10 @@ export class RuncRuntime {
       ...(deviceConfig.intelRdt ? { intelRdt: deviceConfig.intelRdt } : {}),
     };
     if (processUid !== 0) {
-      linux.uidMappings = [{ containerID: 0, hostID: processUid, size: 1 }];
-      linux.gidMappings = [{ containerID: 0, hostID: processGid, size: 1 }];
+      if (!container.network.rootlessNamespace) {
+        linux.uidMappings = [{ containerID: 0, hostID: processUid, size: 1 }];
+        linux.gidMappings = [{ containerID: 0, hostID: processGid, size: 1 }];
+      }
       linux.sysctl = sysctls;
     } else if (Object.keys(sysctls).length > 0) {
       linux.sysctl = sysctls;
@@ -171,7 +248,8 @@ export class RuncRuntime {
       ociVersion: '1.3.0',
       ...(Object.keys(annotations).length > 0 ? { annotations } : {}),
       process: processConfig,
-      root: { path: container.rootfsPath, readonly: booleanValue(hostConfig, 'ReadonlyRootfs', false) },
+      root: { path: container.snapshotter === 'containerd-native' ? await realpath(container.rootfsPath) : container.rootfsPath,
+        readonly: booleanValue(hostConfig, 'ReadonlyRootfs', false) },
       ...(!namespaceConfig.useHostUts ? { hostname: stringValue(config, 'Hostname') ?? container.id.slice(0, 12) } : {}),
       mounts: mergeCdiMounts(buildMounts(container, namespaceConfig.shmSource), deviceConfig.mounts),
       linux,
@@ -187,7 +265,8 @@ export class RuncRuntime {
       await writeFile(networkPlanPath, JSON.stringify({ ...container.network, containerId: container.id, slirpPidPath, dnsStatePath, dnsPidPath }), { mode: 0o600 });
       const hookPath = fileURLToPath(new URL('./network-hook.js', import.meta.url));
       const path = process.env.PATH ?? '/usr/sbin:/usr/bin:/sbin:/bin';
-      hooks.createRuntime = [...(hooks.createRuntime ?? []), { path: process.execPath, args: [process.execPath, hookPath], env: ['PATH=' + path] }];
+      const hookPhase = container.network.rootlessNamespace ? 'createContainer' : 'createRuntime';
+      hooks[hookPhase] = [...(hooks[hookPhase] ?? []), { path: process.execPath, args: [process.execPath, hookPath], env: ['PATH=' + path] }];
     }
     if (Object.keys(hooks).length > 0) {spec.hooks = hooks;}
     await writeFile(join(container.bundlePath, 'config.json'), serializeOciSpec(spec), { mode: 0o600 });
@@ -219,23 +298,66 @@ export class RuncRuntime {
   }
 
   async start(container: StoredContainer, automatic = false): Promise<StoredContainer> {
+    const exiting = this.exits.get(container.id);
+    if (exiting) {
+      await exiting;
+      container = await this.containers.get(container.id);
+    }
+    if (this.starting.has(container.id)) {throw new ImageEngineError(304, 'Container is already starting');}
+    const operation = this.startContainer(container, automatic);
+    this.starting.set(container.id, operation);
+    try {return await operation;}
+    finally {if (this.starting.get(container.id) === operation) {this.starting.delete(container.id);}}
+  }
+
+  async shutdownRootlessNamespace(): Promise<void> {
+    await this.rootlessNamespaces.shutdown();
+  }
+
+  async ensureRootlessTransport(namespace: NonNullable<ContainerNetwork['rootlessNamespace']>, ipv6: boolean): Promise<void> {
+    const current = await this.rootlessNamespaces.ensure(ipv6);
+    if (current.pid !== namespace.pid) {throw new Error('The rootless network namespace has changed');}
+  }
+
+  private async startContainer(container: StoredContainer, automatic: boolean): Promise<StoredContainer> {
     if (container.state.running || this.children.has(container.id)) {
       throw new ImageEngineError(304, 'Container is already running');
     }
     if (automatic && this.stopRequested.has(container.id)) {return this.containers.get(container.id);}
-    if (!automatic) {this.stopRequested.delete(container.id);}
+    if (!automatic) {
+      this.stopRequested.delete(container.id);
+      this.restartTimeouts.delete(container.id);
+    }
+    if ((process.getuid?.() ?? 0) !== 0 && (container.network.mode === 'none'
+      || (container.network.mode === 'bridge' && container.network.rootless && container.network.bridgeName))) {
+      const namespace = await this.rootlessNamespaces.ensure(
+        networkAttachments(container.network, container.id).some((endpoint) => Boolean(endpoint.ipv6Address)),
+        container.network.mode !== 'none',
+      );
+      if (container.network.rootlessNamespace?.pid !== namespace.pid) {
+        container = { ...container, network: { ...container.network, rootless: true, rootlessNamespace: namespace } };
+        await this.containers.save(container);
+        await this.createBundle(container);
+      }
+    }
     await mkdir(this.runtimeRoot, { recursive: true, mode: 0o700 });
     await rm(container.pidPath, { force: true });
     await this.deleteRuntimeState(container.id).catch(() => undefined);
 
-    const logWriter = await ContainerLogWriter.open(container.stdoutPath, container.stderrPath);
+    const logging = parseLogConfig(container.hostConfig.LogConfig, true);
+    const attributes = logging.type === 'none' ? {} : logAttributes(logging.options, container);
+    const logWriter = await ContainerLogWriter.open(container.stdoutPath, container.stderrPath, container.hostConfig.LogConfig, attributes, container.id.slice(0, 12),
+      { container, ...(this.logPlugins ? { client: this.logPlugins } : {}) });
+    const startedAt = new Date().toISOString();
     let runtimeLog: Awaited<ReturnType<typeof open>> | undefined;
     const terminal = booleanValue(container.config, 'Tty', false);
     const consolePaths = terminal ? consoleBridgePaths(this.containers.dataRoot, container.id) : undefined;
     let consoleBridge: ChildProcess | undefined;
     let child: ChildProcess;
+    let childExited: ChildRun['exited'];
     try {
-      runtimeLog = await open(container.runtimeLogPath, 'a', 0o600);
+      await this.portProxies.start(container);
+      runtimeLog = await open(container.runtimeLogPath, 'w', 0o600);
       if (terminal && consolePaths) {
         consoleBridge = await startConsoleBridge(
           consolePaths,
@@ -246,25 +368,32 @@ export class RuncRuntime {
         );
         consoleBridge.stdout?.pipe(logWriter.stdout);
       }
-      child = spawn(this.binary, [
+      const runtimeArgs = [
         '--root', this.runtimeRoot,
         '--log', container.runtimeLogPath,
         '--log-format', 'json',
         'run', '--keep', '--pid-file', container.pidPath,
+        ...(consolePaths ? ['--detach'] : []),
         ...(consolePaths ? ['--console-socket', consolePaths.consoleSocketPath] : []),
         '--bundle', container.bundlePath,
         container.id,
-      ], {
+      ];
+      const supervisor = fileURLToPath(new URL('./tty-supervisor.py', import.meta.url));
+      child = spawn(consolePaths ? process.env.PYTHON ?? 'python3' : this.binary, consolePaths
+        ? [supervisor, container.pidPath, this.binary, ...runtimeArgs] : runtimeArgs, {
         stdio: terminal
           ? ['ignore', 'ignore', runtimeLog.fd]
           : [booleanValue(container.config, 'OpenStdin', false) ? 'pipe' : 'ignore', 'pipe', 'pipe'],
         env: process.env,
       });
+      childExited = waitForExit(child);
+      void childExited.catch(() => undefined);
       if (!terminal) {
         child.stdout?.pipe(logWriter.stdout);
         child.stderr?.pipe(logWriter.stderr);
       }
     } catch (error) {
+      await this.portProxies.stop(container.id);
       if (consolePaths) {await stopConsoleBridge(consoleBridge, consolePaths).catch(() => undefined);}
       await logWriter.close().catch(() => undefined);
       throw error;
@@ -272,7 +401,8 @@ export class RuncRuntime {
       await runtimeLog?.close();
     }
 
-    const exited = waitForExit(child).then(async (result) => {
+    const exited = childExited.then(async (result) => {
+      if (consoleBridge) {await settleBeforeTimeout(waitForChild(consoleBridge), 1_000);}
       if (consolePaths) {await stopConsoleBridge(consoleBridge, consolePaths).catch(() => undefined);}
       await logWriter.close().catch(() => undefined);
       return result;
@@ -281,7 +411,12 @@ export class RuncRuntime {
       await logWriter.close().catch(() => undefined);
       throw error;
     });
-    const handled = exited.then(({ code, signal }) => this.onExit(container.id, code, signal), () => undefined);
+    let publishStart = (): void => undefined;
+    const startPublished = new Promise<void>((resolve) => {publishStart = resolve;});
+    const handled = exited.then(async ({ code, signal }) => {
+      await startPublished;
+      await this.onExit(container.id, code, signal, startedAt);
+    }, () => undefined);
     const running: ChildRun = {
       child,
       stdin: terminal ? consoleBridge?.stdin ?? undefined : child.stdin ?? undefined,
@@ -296,40 +431,59 @@ export class RuncRuntime {
     let pid: number;
     try {pid = await this.waitForPid(container.pidPath, exited);}
     catch (error) {
+      publishStart();
       this.children.delete(container.id);
+      await this.portProxies.stop(container.id);
       if (child.exitCode === null && child.signalCode === null) {child.kill('SIGKILL');}
       if (consolePaths) {await stopConsoleBridge(consoleBridge, consolePaths).catch(() => undefined);}
+      const details = await runtimeFailureMessage(container.runtimeLogPath);
+      if (details) {throw new ImageEngineError(500, details, { cause: error });}
       throw error;
     }
-    const currentRuntimeState = await runtimeState(this.binary, this.runtimeRoot, container.id).catch(() => undefined);
-    if (currentRuntimeState?.status === 'stopped') {
-      await handled;
-      return this.containers.get(container.id);
+    try {
+      const updated = await this.containers.update(container.id, (saved) => {
+        if (!this.children.has(container.id)) {return saved;}
+        const { restartAfterDaemonShutdown: _restartAfterDaemonShutdown, ...state } = saved.state;
+        return {
+          ...saved,
+          state: {
+            ...state,
+            status: 'running' as const,
+            running: true,
+            paused: false,
+            restarting: false,
+            manuallyStopped: false,
+            restartCount: automatic ? saved.state.restartCount ?? 0 : 0,
+            pid,
+            error: '',
+            startedAt,
+            finishedAt: '0001-01-01T00:00:00Z',
+          },
+        };
+      });
+      if (updated.state.running && this.onContainerStart) {
+        await this.onContainerStart(container.id, automatic).catch(() => undefined);
+      }
+      return updated;
+    } finally {
+      publishStart();
     }
-    const saved = await this.containers.get(container.id);
-    if (!saved.state.running && saved.state.status === 'exited') {return saved;}
-    const updated = {
-      ...saved,
-      state: {
-        ...container.state,
-        status: 'running' as const,
-        running: true,
-        paused: false,
-        restarting: false,
-        manuallyStopped: false,
-        restartCount: container.state.restartCount ?? 0,
-        pid,
-        error: '',
-        startedAt: new Date().toISOString(),
-        finishedAt: '0001-01-01T00:00:00Z',
-      },
-    };
-    await this.containers.save(updated);
-    if (this.onContainerStart) {await this.onContainerStart(container.id, automatic).catch(() => undefined);}
-    return updated;
   }
 
   async stop(container: StoredContainer, signal = 'SIGTERM', timeoutSeconds = 10): Promise<StoredContainer> {
+    const stopSignal = normalizeSignal(signal);
+    const exiting = this.exits.get(container.id);
+    if (exiting) {
+      await exiting;
+      container = await this.containers.get(container.id);
+    }
+    this.restartDelays.get(container.id)?.abort();
+    const starting = this.starting.get(container.id);
+    if (starting) {
+      this.stopRequested.add(container.id);
+      await starting.catch(() => undefined);
+      container = await this.containers.get(container.id);
+    }
     const childRun = this.children.get(container.id);
     if (!container.state.running && !childRun) {
       if (!container.state.restarting) {return container;}
@@ -351,29 +505,106 @@ export class RuncRuntime {
       return stopped;
     }
     this.stopRequested.add(container.id);
-    const current = await this.containers.get(container.id);
-    await this.containers.save({ ...current, state: { ...current.state, manuallyStopped: true } });
-    await this.runRunc(['kill', container.id, normalizeSignal(signal)]).catch((error) => {
-      if (error instanceof ImageEngineError && error.message.includes('container does not exist')) {return;}
-      throw error;
-    });
+    await this.containers.update(container.id, (current) => ({ ...current, state: { ...current.state, manuallyStopped: true } }));
+    let signalFailed = false;
+    try {await this.runRunc(['kill', container.id, stopSignal]);}
+    catch {signalFailed = true;}
+    if (!signalFailed) {
+      if (container.state.paused) {await this.resumeAfterSignal(container);}
+      this.onContainerSignal?.(container, signalNumber(stopSignal));
+    }
+    const waitSeconds = signalFailed && timeoutSeconds >= 0 ? 2 : timeoutSeconds;
     if (childRun) {
-      const result = timeoutSeconds < 0
+      const result = waitSeconds < 0
         ? await childRun.exited
-        : await Promise.race([childRun.exited, delay(Math.max(0, timeoutSeconds) * 1000).then(() => null)]);
+        : await settleBeforeTimeout(childRun.exited, Math.max(0, waitSeconds) * 1000);
       if (result === null) {
-        await this.runRunc(['kill', container.id, 'SIGKILL']).catch(() => undefined);
-        await Promise.race([childRun.handled, delay(2_000)]);
+        try {
+          await this.runRunc(['kill', container.id, 'SIGKILL']);
+          if (container.state.paused) {await this.resumeAfterSignal(container);}
+          this.onContainerSignal?.(container, osConstants.signals.SIGKILL);
+        } catch { /* The process may already be exiting. */ }
+        if (await settleBeforeTimeout(childRun.handled, 10_000) === null) {
+          throw new ImageEngineError(500, 'Container did not stop after receiving SIGKILL');
+        }
       } else {
         await childRun.handled;
+      }
+    } else {
+      const deadline = waitSeconds < 0 ? Infinity : Date.now() + Math.max(0, waitSeconds) * 1000;
+      let killed = false;
+      let killDeadline = Infinity;
+      for (;;) {
+        const state = await runtimeState(this.binary, this.runtimeRoot, container.id);
+        if (state.status === 'stopped') {break;}
+        if (!killed && Date.now() >= deadline) {
+          await this.runRunc(['kill', container.id, 'SIGKILL']);
+          if (container.state.paused) {await this.resumeAfterSignal(container);}
+          this.onContainerSignal?.(container, osConstants.signals.SIGKILL);
+          killed = true;
+          killDeadline = Date.now() + 5_000;
+        } else if (killed && Date.now() >= killDeadline) {
+          throw new ImageEngineError(500, 'Container did not stop after receiving SIGKILL');
+        }
+        await delay(50);
       }
     }
     return this.refreshState(container.id);
   }
 
   async signal(container: StoredContainer, signal: string): Promise<void> {
-    if (!container.state.running) {throw new ImageEngineError(409, 'Container is not running');}
-    await this.runRunc(['kill', container.id, normalizeSignal(signal)]);
+    const normalized = normalizeSignal(signal);
+    const exiting = this.exits.get(container.id);
+    if (exiting) {
+      await exiting;
+      container = await this.containers.get(container.id);
+    }
+    if (!container.state.running && !container.state.restarting) {throw new ImageEngineError(409, 'Container is not running');}
+    const configured = stringValue(container.config, 'StopSignal');
+    const cancelRestart = signalNumber(normalized) === osConstants.signals.SIGKILL || !configured
+      || signalNumber(normalized) === signalNumber(normalizeSignal(configured));
+    if (cancelRestart) {
+      this.stopRequested.add(container.id);
+      this.restartDelays.get(container.id)?.abort();
+    }
+    await this.containers.update(container.id, (current) => ({ ...current, state: { ...current.state, manuallyStopped: true } }));
+    if (container.state.restarting) {
+      if (cancelRestart) {await this.stop(container, normalized, 0);}
+      return;
+    }
+    try {await this.runRunc(['kill', container.id, normalized]);}
+    catch (error) {
+      if (cancelRestart) {this.stopRequested.delete(container.id);}
+      throw error;
+    }
+    if (container.state.paused && cancelRestart) {await this.resumeAfterSignal(container);}
+    this.onContainerSignal?.(container, signalNumber(normalized));
+  }
+
+  async waitAfterKill(id: string): Promise<void> {
+    const exiting = this.exits.get(id);
+    if (exiting) {await exiting; return;}
+    const child = this.children.get(id);
+    if (child) {
+      if (await settleBeforeTimeout(child.handled, 10_000) === null) {throw new ImageEngineError(500, 'Container did not exit after receiving SIGKILL');}
+    } else {
+      const deadline = Date.now() + 10_000;
+      while ((await this.refreshState(id).catch((error: unknown) => {
+        if (error instanceof ImageEngineError && error.statusCode === 404) {return undefined;}
+        throw error;
+      }))?.state.running) {
+        if (Date.now() >= deadline) {throw new ImageEngineError(500, 'Container did not exit after receiving SIGKILL');}
+        await delay(50);
+      }
+    }
+  }
+
+  private async resumeAfterSignal(container: StoredContainer): Promise<void> {
+    try {await this.runRunc(['resume', container.id]);}
+    catch {return;}
+    await this.containers.update(container.id, (current) => current.state.running && current.state.paused
+      && current.state.startedAt === container.state.startedAt
+      ? { ...current, state: { ...current.state, status: 'running', paused: false } } : current).catch(() => undefined);
   }
 
   async updateResources(container: StoredContainer, hostConfig: Record<string, unknown>, updatedFields: readonly string[]): Promise<void> {
@@ -420,21 +651,21 @@ export class RuncRuntime {
   async pause(container: StoredContainer): Promise<StoredContainer> {
     if (!container.state.running) {throw new ImageEngineError(409, 'Container is not running');}
     await this.runRunc(['pause', container.id]);
-    const updated = { ...container, state: { ...container.state, status: 'paused' as const, paused: true } };
-    await this.containers.save(updated);
-    return updated;
+    return this.containers.update(container.id, (current) => current.state.running
+      ? { ...current, state: { ...current.state, status: 'paused' as const, paused: true } } : current);
   }
 
   async resume(container: StoredContainer): Promise<StoredContainer> {
     if (!container.state.paused) {throw new ImageEngineError(409, 'Container is not paused');}
     await this.runRunc(['resume', container.id]);
-    const updated = { ...container, state: { ...container.state, status: 'running' as const, paused: false } };
-    await this.containers.save(updated);
-    return updated;
+    return this.containers.update(container.id, (current) => current.state.running
+      ? { ...current, state: { ...current.state, status: 'running' as const, paused: false } } : current);
   }
 
   async remove(container: StoredContainer): Promise<void> {
+    if (this.starting.has(container.id)) {throw new ImageEngineError(409, 'Container is starting');}
     this.stopRequested.add(container.id);
+    this.restartDelays.get(container.id)?.abort();
     if (container.state.running) {
       await this.stop(container, 'SIGKILL', 0);
     }
@@ -444,9 +675,13 @@ export class RuncRuntime {
     await Promise.all([
       rm(container.bundlePath, { recursive: true, force: true }),
       rm(container.rootfsPath, { recursive: true, force: true }),
+      removeOwnershipFile(container.rootfsPath),
       rm(container.stdoutPath, { force: true }),
       rm(container.stderrPath, { force: true }),
       rm(containerLogEventsPath(container.stdoutPath), { force: true }),
+      rm(logSegmentsDirectory(container.stdoutPath), { recursive: true, force: true }),
+      rm(driverLogPath(container, 'json-file'), { force: true }),
+      rm(driverLogPath(container, 'local'), { force: true }),
       rm(container.runtimeLogPath, { force: true }),
       rm(container.pidPath, { force: true }),
     ]);
@@ -456,56 +691,60 @@ export class RuncRuntime {
 
   async refreshState(reference: string): Promise<StoredContainer> {
     const container = await this.containers.get(reference);
+    const exiting = this.exits.get(container.id);
+    if (exiting) {
+      await exiting;
+      return this.containers.get(container.id);
+    }
     const childRun = this.children.get(container.id);
     if (childRun) {
       const state = await runtimeState(this.binary, this.runtimeRoot, container.id).catch(() => undefined);
       if (state?.status === 'paused') {
-        const updated = { ...container, state: { ...container.state, status: 'paused' as const, running: true, paused: true, pid: state.pid } };
-        await this.containers.save(updated);
-        return updated;
+        return this.updateObservedState(container, (current) => ({ ...current, status: 'paused', running: true, paused: true, pid: state.pid }));
       }
       if (state?.status === 'running' && !container.state.running) {
-        const updated = { ...container, state: { ...container.state, status: 'running' as const, running: true, pid: state.pid } };
-        await this.containers.save(updated);
-        return updated;
+        return this.updateObservedState(container, (current) => ({ ...current, status: 'running', running: true, pid: state.pid }));
       }
       return container;
     }
 
     const state = await runtimeState(this.binary, this.runtimeRoot, container.id).catch(() => undefined);
     if (state?.status === 'running' || state?.status === 'paused') {
-      const updated = {
-        ...container,
-        state: {
-          ...container.state,
-          status: state.status,
+      const status = state.status;
+      return this.updateObservedState(container, (current) => ({
+          ...current,
+          status,
           running: true,
-          paused: state.status === 'paused',
+          paused: status === 'paused',
           pid: state.pid,
-        },
-      };
-      await this.containers.save(updated);
-      return updated;
+      }));
     }
     if (state?.status === 'stopped' && container.state.running) {
-      const updated = {
-        ...container,
-        state: {
-          ...container.state,
-          status: 'exited' as const,
-          running: false,
-          paused: false,
-          restarting: false,
-          pid: 0,
-          exitCode: container.state.exitCode || 255,
-          finishedAt: new Date().toISOString(),
-          error: container.state.error || 'Container process exited while the daemon was not supervising it',
-        },
-      };
-      await this.containers.save(updated);
-      return updated;
+      let recovery = this.recoveries.get(container.id);
+      if (!recovery) {
+        recovery = (async () => {
+          const current = await this.containers.get(container.id);
+          if (this.children.has(container.id) || !current.state.running || current.state.pid !== container.state.pid) {return;}
+          await this.onExit(container.id, 255, null);
+        })();
+        this.recoveries.set(container.id, recovery);
+      }
+      try {await recovery;}
+      finally {if (this.recoveries.get(container.id) === recovery) {this.recoveries.delete(container.id);}}
+      return this.containers.get(container.id);
     }
     return container;
+  }
+
+  private async updateObservedState(
+    observed: StoredContainer,
+    update: (state: StoredContainer['state']) => StoredContainer['state'],
+  ): Promise<StoredContainer> {
+    return this.containers.update(observed.id, (current) => {
+      if (current.state.startedAt !== observed.state.startedAt || current.state.pid !== observed.state.pid
+        || current.state.status !== observed.state.status) {return current;}
+      return { ...current, state: update(current.state) };
+    });
   }
 
   async deleteRuntimeState(id: string): Promise<void> {
@@ -521,7 +760,7 @@ export class RuncRuntime {
       } catch (error) {
         if (!isMissingFile(error)) {throw error;}
       }
-      const result = await Promise.race([exited, delay(20).then(() => null)]);
+      const result = await settleBeforeTimeout(exited, 20);
       if (result !== null) {
         const reportedPid = (await readFile(pidPath, 'utf8').catch(() => '')).trim();
         const pid = Number(reportedPid);
@@ -533,12 +772,24 @@ export class RuncRuntime {
     throw new ImageEngineError(500, 'Container runtime did not report a process ID');
   }
 
-  private async onExit(id: string, code: number | null, signal: NodeJS.Signals | null): Promise<void> {
+  private onExit(id: string, code: number | null, signal: NodeJS.Signals | null, startedAt?: string): Promise<void> {
+    const existing = this.exits.get(id);
+    if (existing) {return existing;}
+    const operation = this.handleExit(id, code, signal, startedAt);
+    this.exits.set(id, operation);
+    void operation.finally(() => {
+      if (this.exits.get(id) === operation) {this.exits.delete(id);}
+    }).catch(() => undefined);
+    return operation;
+  }
+
+  private async handleExit(id: string, code: number | null, signal: NodeJS.Signals | null, startedAt?: string): Promise<void> {
     const childRun = this.children.get(id);
     this.children.delete(id);
     try {
+      await this.portProxies.stop(id);
       if (childRun?.consoleBridge && childRun.consolePaths) {
-        await Promise.race([waitForChild(childRun.consoleBridge), delay(1_000)]);
+        await settleBeforeTimeout(waitForChild(childRun.consoleBridge), 1_000);
         if (childRun.consoleBridge.exitCode === null && childRun.consoleBridge.signalCode === null) {
           childRun.consoleBridge.kill('SIGTERM');
         }
@@ -546,57 +797,63 @@ export class RuncRuntime {
       }
       const container = await this.containers.get(id);
       const exitCode = code ?? signalExitCode(signal);
-      const elapsed = Date.now() - Date.parse(container.state.startedAt);
+      const elapsed = Date.now() - Date.parse(startedAt ?? container.state.startedAt);
       if (elapsed >= 10_000) {this.restartTimeouts.delete(id);}
       const shouldRestart = !this.stopRequested.has(id) && shouldApplyRestartPolicy(container, exitCode);
       if (!shouldRestart) {this.restartTimeouts.delete(id);}
-      const updated = {
-        ...container,
+      await this.containers.update(id, (current) => ({
+        ...current,
         state: {
-          ...container.state,
+          ...current.state,
           status: shouldRestart ? 'restarting' as const : 'exited' as const,
           running: false,
           paused: false,
           restarting: shouldRestart,
           pid: 0,
+          startedAt: startedAt ?? current.state.startedAt,
           exitCode,
-          restartCount: (container.state.restartCount ?? 0) + (shouldRestart ? 1 : 0),
+          restartCount: (current.state.restartCount ?? 0) + (shouldRestart ? 1 : 0),
           finishedAt: new Date().toISOString(),
           error: exitCode === 0 ? '' : 'Container process exited with code ' + exitCode,
         },
-      };
-      await this.containers.save(updated);
+      }));
       if (this.onContainerExit) {await this.onContainerExit(id).catch(() => undefined);}
-      if (shouldRestart) {
+      if (shouldRestart && !this.shuttingDown && !this.stopRequested.has(id)) {
         const previousTimeout = this.restartTimeouts.get(id) ?? 0;
         const timeout = Math.min(previousTimeout === 0 ? 100 : previousTimeout * 2, 60_000);
         this.restartTimeouts.set(id, timeout);
-        await delay(timeout);
-        if (this.stopRequested.has(id)) {return;}
-        const latest = await this.containers.get(id).catch(() => undefined);
-        if (!latest || !latest.state.restarting || this.stopRequested.has(id)) {return;}
-        try {
-          await this.start(latest, true);
-        } catch (error) {
-          const current = await this.containers.get(id).catch(() => undefined);
-          if (current) {
-            await this.containers.save({
-              ...current,
-              state: {
-                ...current.state,
-                status: 'exited',
-                running: false,
-                restarting: false,
-                pid: 0,
-                exitCode,
-                error: 'Container restart failed: ' + errorMessage(error),
-              },
-            });
-          }
-        }
+        const controller = new AbortController();
+        this.restartDelays.set(id, controller);
+        void this.restartAfterDelay(id, timeout, exitCode, controller).catch((error: unknown) => {
+          console.error('Container restart reconciliation failed:', id, errorMessage(error));
+        });
       }
     } catch {
       // The container may have been removed while its runtime process was exiting.
+    }
+  }
+
+  private async restartAfterDelay(id: string, timeout: number, exitCode: number, controller: AbortController): Promise<void> {
+    try {
+      await delay(timeout, undefined, { signal: controller.signal, ref: false });
+      if (this.stopRequested.has(id)) {return;}
+      const latest = await this.containers.get(id).catch(() => undefined);
+      if (!latest || !latest.state.restarting || this.stopRequested.has(id)) {return;}
+      try {
+        await this.start(latest, true);
+      } catch (error) {
+        await this.containers.update(id, (current) => ({
+          ...current,
+          state: {
+            ...current.state, status: 'exited', running: false, restarting: false, pid: 0, exitCode,
+            error: 'Container restart failed: ' + errorMessage(error),
+          },
+        })).catch(() => undefined);
+      }
+    } catch (error) {
+      if (!controller.signal.aborted) {throw error;}
+    } finally {
+      if (this.restartDelays.get(id) === controller) {this.restartDelays.delete(id);}
     }
   }
 
@@ -632,6 +889,17 @@ function shouldApplyRestartPolicy(container: StoredContainer, exitCode: number):
   return false;
 }
 
+async function runtimeFailureMessage(path: string): Promise<string | undefined> {
+  const contents = await readFile(path, 'utf8').catch(() => '');
+  for (const line of contents.trim().split('\n').reverse()) {
+    try {
+      const entry: unknown = JSON.parse(line);
+      if (isRecord(entry) && entry.level === 'error' && typeof entry.msg === 'string') {return entry.msg;}
+    } catch { /* Runtime output can contain non-JSON diagnostics. */ }
+  }
+  return undefined;
+}
+
 async function runtimeState(binary: string, root: string, id: string): Promise<Readonly<{ status: 'created' | 'running' | 'paused' | 'stopped'; pid: number }>> {
   const output = await runCommand(binary, ['--root', root, 'state', id]);
   const parsed: unknown = JSON.parse(output);
@@ -661,7 +929,7 @@ function runCommand(binary: string, args: readonly string[]): Promise<string> {
 
 function waitForExit(child: ChildProcess): ChildRun['exited'] {
   return new Promise((resolveExit, reject) => {
-    child.once('error', reject);
+    child.once('error', (error) => reject(new ImageEngineError(500, 'Could not execute OCI runtime: ' + error.message, { cause: error })));
     child.once('close', (code, signal) => resolveExit({ code, signal }));
   });
 }
@@ -830,10 +1098,10 @@ function buildMounts(container: StoredContainer, ipcShmSource?: string): readonl
         destination: '/dev/shm', type: 'tmpfs', source: 'shm',
         options: ['nosuid', 'noexec', 'nodev', 'mode=1777', 'size=' + String(numberValue(container.hostConfig, 'ShmSize', DEFAULT_SHM_SIZE))],
       }]),
-    {
-      destination: '/sys', type: 'sysfs', source: 'sysfs',
-      options: ['nosuid', 'noexec', 'nodev', ...(privileged ? [] : ['ro'])],
-    },
+    // Rootless host networking shares the host sysfs mount.
+    (process.getuid?.() ?? 0) !== 0 && container.network.mode === 'host'
+      ? { destination: '/sys', type: 'bind', source: '/sys', options: ['rbind', 'rprivate', 'nosuid', 'noexec', 'nodev', 'ro', 'rro'] }
+      : { destination: '/sys', type: 'sysfs', source: 'sysfs', options: ['nosuid', 'noexec', 'nodev', ...(privileged ? [] : ['ro'])] },
     { destination: '/dev/mqueue', type: 'mqueue', source: 'mqueue', options: ['nosuid', 'noexec', 'nodev'] },
   ];
   const mounts = defaultMounts.filter((mount) => {
@@ -902,7 +1170,10 @@ async function buildLinuxResources(
   copyNumber(hostConfig, memory, 'Memory', 'limit', includeZeroFields);
   copyNumber(hostConfig, memory, 'MemoryReservation', 'reservation', includeZeroFields);
   copyNumber(hostConfig, memory, 'MemorySwap', 'swap', includeZeroFields);
-  copyNumber(hostConfig, memory, 'MemorySwappiness', 'swappiness', includeZeroFields);
+  const swappiness = hostConfig.MemorySwappiness;
+  if (typeof swappiness === 'number' && Number.isSafeInteger(swappiness) && swappiness >= 0 && swappiness <= 100) {
+    memory.swappiness = swappiness;
+  }
   copyNumber(hostConfig, memory, 'KernelMemory', 'kernel', includeZeroFields);
   copyNumber(hostConfig, memory, 'KernelMemoryTCP', 'kernelTCP', includeZeroFields);
   copyBoolean(hostConfig, memory, 'OomKillDisable', 'disableOOMKiller', includeZeroFields);
@@ -1140,20 +1411,25 @@ function copyBoolean(source: Record<string, unknown>, target: Record<string, unk
 }
 
 function defaultCapabilities(privileged: boolean, hostConfig: Record<string, unknown>): Record<string, readonly string[]> {
-  const defaults = privileged ? [
+  const allCapabilities = [
     'CAP_AUDIT_CONTROL', 'CAP_AUDIT_READ', 'CAP_AUDIT_WRITE', 'CAP_BLOCK_SUSPEND', 'CAP_BPF', 'CAP_CHECKPOINT_RESTORE',
     'CAP_CHOWN', 'CAP_DAC_OVERRIDE', 'CAP_DAC_READ_SEARCH', 'CAP_FOWNER', 'CAP_FSETID', 'CAP_IPC_LOCK', 'CAP_IPC_OWNER',
     'CAP_KILL', 'CAP_LEASE', 'CAP_LINUX_IMMUTABLE', 'CAP_MAC_ADMIN', 'CAP_MAC_OVERRIDE', 'CAP_MKNOD', 'CAP_NET_ADMIN',
     'CAP_NET_BIND_SERVICE', 'CAP_NET_BROADCAST', 'CAP_NET_RAW', 'CAP_PERFMON', 'CAP_SETGID', 'CAP_SETFCAP', 'CAP_SETPCAP',
     'CAP_SETUID', 'CAP_SYS_ADMIN', 'CAP_SYS_BOOT', 'CAP_SYS_CHROOT', 'CAP_SYS_MODULE', 'CAP_SYS_NICE', 'CAP_SYS_PACCT',
     'CAP_SYS_PTRACE', 'CAP_SYS_RAWIO', 'CAP_SYS_RESOURCE', 'CAP_SYS_TIME', 'CAP_SYS_TTY_CONFIG', 'CAP_SYSLOG', 'CAP_WAKE_ALARM',
-  ] : [
+  ];
+  const defaults = privileged ? allCapabilities : [
     'CAP_CHOWN', 'CAP_DAC_OVERRIDE', 'CAP_FOWNER', 'CAP_FSETID', 'CAP_KILL', 'CAP_SETGID', 'CAP_SETUID', 'CAP_SETPCAP',
     'CAP_NET_BIND_SERVICE', 'CAP_NET_RAW', 'CAP_SYS_CHROOT', 'CAP_MKNOD', 'CAP_AUDIT_WRITE', 'CAP_SETFCAP',
   ];
-  const add = stringArray(hostConfig, 'CapAdd').map(normalizeCapability);
-  const drop = new Set(stringArray(hostConfig, 'CapDrop').map(normalizeCapability));
-  const capabilities = [...new Set([...defaults, ...add])].filter((capability) => !drop.has(capability));
+  const additions = stringArray(hostConfig, 'CapAdd').map(normalizeCapability);
+  const add = additions.includes('CAP_ALL') ? allCapabilities : additions;
+  const drops = stringArray(hostConfig, 'CapDrop').map(normalizeCapability);
+  const dropAll = drops.includes('CAP_ALL');
+  const drop = new Set(drops);
+  const capabilities = [...new Set([...(dropAll ? [] : defaults), ...add])]
+    .filter((capability) => capability !== 'CAP_ALL' && !drop.has(capability));
   return { bounding: capabilities, effective: capabilities, inheritable: [], permitted: capabilities, ambient: [] };
 }
 
@@ -1209,9 +1485,10 @@ function buildRlimits(hostConfig: Record<string, unknown>): readonly Record<stri
     'AS', 'CORE', 'CPU', 'DATA', 'FSIZE', 'LOCKS', 'MEMLOCK', 'MSGQUEUE', 'NICE', 'NOFILE', 'NPROC',
     'RSS', 'RTPRIO', 'RTTIME', 'SIGPENDING', 'STACK',
   ]);
-  const limits = new Map<string, Record<string, unknown>>([
-    ['RLIMIT_NOFILE', { type: 'RLIMIT_NOFILE', hard: 1048576, soft: 1048576 }],
-  ]);
+  const limits = new Map<string, Record<string, unknown>>();
+  if ((process.getuid?.() ?? 0) === 0) {
+    limits.set('RLIMIT_NOFILE', { type: 'RLIMIT_NOFILE', hard: 1048576, soft: 1048576 });
+  }
   const rawLimits = hostConfig.Ulimits;
   if (rawLimits !== undefined && rawLimits !== null && !Array.isArray(rawLimits)) {
     throw new ImageEngineError(400, 'HostConfig.Ulimits must be an array');
@@ -1337,20 +1614,47 @@ function setEnvironment(values: Map<string, string>, entry: string): void {
 
 export function normalizeSignal(signal: string): string {
   const normalized = signal.toUpperCase().replace(/^SIG/, '');
+  const realtime = /^(RTMIN|RTMAX)(?:([+-])([0-9]+))?$/.exec(normalized);
+  if (realtime) {
+    const offset = realtime[3] === undefined ? 0 : Number(realtime[3]);
+    if ((realtime[1] === 'RTMIN' && realtime[2] === '-' || realtime[1] === 'RTMAX' && realtime[2] === '+')
+      || realtime[3] !== undefined && (offset < 1 || offset > (realtime[1] === 'RTMIN' ? 15 : 14))) {
+      throw new ImageEngineError(400, 'Invalid signal: ' + signal);
+    }
+    return String(realtime[1] === 'RTMIN' ? 34 + offset : 64 - offset);
+  }
   if (/^[0-9]+$/.test(normalized)) {
     const number = Number(normalized);
-    if (!Number.isSafeInteger(number) || number === 0) {throw new ImageEngineError(400, 'Invalid signal: ' + signal);}
+    if (!Object.values(osConstants.signals).includes(number) && !(number >= 34 && number <= 64)) {
+      throw new ImageEngineError(400, 'Invalid signal: ' + signal);
+    }
     return String(number);
   }
   if (!/^[A-Z][A-Z0-9]*$/.test(normalized)) {throw new ImageEngineError(400, 'Invalid signal: ' + signal);}
-  const name = 'SIG' + normalized;
+  const aliases: Record<string, string> = { CLD: 'CHLD', IOT: 'ABRT', POLL: 'IO' };
+  const name = 'SIG' + (aliases[normalized] ?? normalized);
   if (!Object.hasOwn(osConstants.signals, name)) {throw new ImageEngineError(400, 'Invalid signal: ' + signal);}
   return name;
+}
+
+function signalNumber(signal: string): number {
+  return /^[0-9]+$/.test(signal) ? Number(signal) : osConstants.signals[signal as NodeJS.Signals] ?? 0;
+}
+
+export function isKillSignal(signal: string): boolean {
+  return signalNumber(normalizeSignal(signal)) === osConstants.signals.SIGKILL;
 }
 
 function normalizeCapability(value: string): string {
   const normalized = value.toUpperCase();
   return normalized.startsWith('CAP_') ? normalized : 'CAP_' + normalized;
+}
+
+function defaultSeccompProfile(): Readonly<Record<string, unknown>> {
+  return {
+    defaultAction: 'SCMP_ACT_ALLOW',
+    syscalls: [{ names: DEFAULT_SECCOMP_SYSCALLS, action: 'SCMP_ACT_ERRNO', errnoRet: 1 }],
+  };
 }
 
 function signalExitCode(signal: NodeJS.Signals | null): number {
@@ -1362,6 +1666,10 @@ const osSignals: Partial<Record<NodeJS.Signals, number>> = {
 };
 
 function waitForChild(child: ChildProcess): Promise<Readonly<{ code: number | null; signal: NodeJS.Signals | null }>> {
+  if ((child.exitCode !== null || child.signalCode !== null)
+    && (!child.stdout || child.stdout.readableEnded) && (!child.stderr || child.stderr.readableEnded)) {
+    return Promise.resolve({ code: child.exitCode, signal: child.signalCode });
+  }
   return new Promise((resolveExit, reject) => {
     child.once('error', reject);
     child.once('close', (code, signal) => resolveExit({ code, signal }));

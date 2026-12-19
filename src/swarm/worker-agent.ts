@@ -19,6 +19,7 @@ export type WorkerTaskStatus = Readonly<{
   pid?: number;
   exitCode?: number;
   error?: string;
+  portStatus?: Record<string, unknown>;
   networksAttachments?: readonly Record<string, unknown>[];
 }>;
 export type WorkerTaskEnvelope = Readonly<{
@@ -152,6 +153,7 @@ export class SwarmWorkerAgent {
               ...(status.exitCode !== undefined ? { exitCode: status.exitCode } : {}),
             } } : {}),
             runtimePayload: Buffer.from(JSON.stringify({
+              ...(status.portStatus ? { portStatus: status.portStatus } : {}),
               ...(status.networksAttachments ? { networksAttachments: status.networksAttachments } : {}),
             }), 'utf8'),
           } }],
@@ -261,7 +263,8 @@ export class SwarmWorkerAgent {
       const current = this.assignedTasks.get(taskId);
       if (current) {
         const networkStateChanged = JSON.stringify(current.envelope.networks) !== JSON.stringify(envelope.networks)
-          || JSON.stringify(current.envelope.task.NetworkReservations) !== JSON.stringify(envelope.task.NetworkReservations);
+          || JSON.stringify(current.envelope.task.NetworkReservations) !== JSON.stringify(envelope.task.NetworkReservations)
+          || (current.envelope.dataPathPort ?? 4789) !== (envelope.dataPathPort ?? 4789);
         if (networkStateChanged) {await this.taskRuntime.refresh(envelope, current.containerId, report);}
         this.assignedTasks.set(taskId, { envelope, ...(current.containerId ? { containerId: current.containerId } : {}) });
         continue;

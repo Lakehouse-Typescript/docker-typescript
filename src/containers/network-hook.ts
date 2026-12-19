@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
-import { readFile, rm, writeFile } from 'node:fs/promises';
+import { createHash, randomInt } from 'node:crypto';
+import { mkdtemp, open, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { createConnection, isIP } from 'node:net';
 import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -7,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { defaultGatewayAttachment, networkAttachments, overlayVxlanInterfaceName, type ContainerNetwork, type ContainerNetworkEndpoint } from './types.js';
 import { hasEmbeddedDns, startContainerNetworkDns, stopContainerNetworkDns } from './network-dns.js';
 import { callPluginSocket } from '../plugins/client.js';
+import { networkNamespaceArgs } from './namespace-command.js';
 
 type HookState = Readonly<{ id: string; pid: number; bundle: string }>;
 type NetworkPlan = ContainerNetwork & Readonly<{
@@ -17,13 +19,30 @@ type NetworkPlan = ContainerNetwork & Readonly<{
 }>;
 
 export async function configureContainerNetwork(state: HookState, plan: NetworkPlan): Promise<void> {
+  if (plan.rootlessNamespace) {
+    await run('ip', ['link', 'set', 'lo', 'up']);
+    if (plan.mode !== 'bridge') {return;}
+    const endpoints = networkAttachments(plan, plan.containerId);
+    const defaultIPv4 = defaultGatewayAttachment(endpoints, 4);
+    const defaultIPv6 = defaultGatewayAttachment(endpoints, 6);
+    for (const endpoint of endpoints) {
+      await configureRootlessContainerEndpoint(
+        plan.containerId, endpoint, plan.rootlessNamespace.pid,
+        endpoint.endpointId === defaultIPv4?.endpointId, endpoint.endpointId === defaultIPv6?.endpointId,
+      );
+    }
+    if (endpoints[0] && Object.keys(endpoints[0].ports).length > 0) {
+      await configureSharedPortBindings(endpoints[0], plan.rootlessNamespace, plan.slirpPidPath);
+    }
+    return;
+  }
   if (plan.mode === 'none') {
     await stopContainerNetworkDns(dnsPidPath(plan));
     await run('nsenter', ['--target', String(state.pid), '--net', 'ip', 'link', 'set', 'lo', 'up']);
     return;
   }
   if (plan.mode !== 'bridge') {return;}
-  if (plan.rootless) {
+  if (plan.rootless && !plan.rootlessNamespace) {
     if ((plan.secondaryEndpoints?.length ?? 0) > 0) {throw new Error('Rootless networking supports one network endpoint');}
     await stopContainerNetworkDns(dnsPidPath(plan));
     await startSlirp(state.pid, plan);
@@ -52,6 +71,46 @@ export async function configureContainerNetwork(state: HookState, plan: NetworkP
   }
 }
 
+async function configureRootlessContainerEndpoint(
+  containerId: string,
+  endpoint: ContainerNetworkEndpoint,
+  namespacePid: number,
+  defaultIPv4: boolean,
+  defaultIPv6: boolean,
+): Promise<void> {
+  await ensureRootlessBridge(endpoint, namespacePid);
+  const hostName = hostVethName(containerId, endpoint.interfaceName);
+  const peerName = peerVethName(containerId, endpoint.interfaceName);
+  await run('ip', ['link', 'add', peerName, 'type', 'veth', 'peer', 'name', hostName]);
+  try {
+    await run('ip', ['link', 'set', hostName, 'netns', String(namespacePid)]);
+    await runInRootlessNamespace(namespacePid, 'ip', ['link', 'set', hostName, 'master', endpoint.bridgeName]);
+    await runInRootlessNamespace(namespacePid, 'ip', ['link', 'set', hostName, 'up']);
+    await run('ip', ['link', 'set', peerName, 'name', endpoint.interfaceName]);
+    const addresses = endpoint.ipamAddresses ?? [
+      ...(endpoint.ipAddress ? [{ family: 4 as const, address: endpoint.ipAddress, prefixLength: endpoint.prefixLength }] : []),
+      ...(endpoint.ipv6Address ? [{ family: 6 as const, address: endpoint.ipv6Address, prefixLength: endpoint.ipv6PrefixLength ?? 64 }] : []),
+    ];
+    for (const address of addresses) {
+      await run('ip', [...(address.family === 6 ? ['-6'] : []), 'address', 'add',
+        address.address + '/' + address.prefixLength, 'dev', endpoint.interfaceName,
+        ...(address.family === 6 ? ['nodad'] : [])]);
+    }
+    await run('ip', ['link', 'set', endpoint.interfaceName, 'address', endpoint.macAddress]);
+    await run('ip', ['link', 'set', endpoint.interfaceName, 'up']);
+    if (defaultIPv4 && endpoint.gateway) {
+      await run('ip', ['route', 'replace', 'default', 'via', endpoint.gateway, 'dev', endpoint.interfaceName]);
+    }
+    if (defaultIPv6 && endpoint.ipv6Gateway) {
+      await run('ip', ['-6', 'route', 'replace', 'default', 'via', endpoint.ipv6Gateway, 'dev', endpoint.interfaceName]);
+    }
+  } catch (error) {
+    await run('ip', ['link', 'del', peerName], true);
+    await runInRootlessNamespace(namespacePid, 'ip', ['link', 'del', hostName], true);
+    throw error;
+  }
+}
+
 function dnsStatePath(plan: NetworkPlan): string {
   return plan.dnsStatePath ?? plan.slirpPidPath.replace(/slirp\.pid$/, 'network-dns.json');
 }
@@ -67,8 +126,9 @@ export async function connectContainerEndpoint(
   defaultIPv4Route: boolean,
   defaultIPv6Route = defaultIPv4Route,
   slirpPidPath?: string,
+  namespace?: ContainerNetwork['rootlessNamespace'],
 ): Promise<ContainerNetworkEndpoint> {
-  if (endpoint.rootless) {
+  if (endpoint.rootless && !namespace) {
     if (!slirpPidPath) {throw new Error('slirp4netns pid path is missing for rootless networking');}
     await run('nsenter', ['--target', String(pid), '--net', 'ip', 'link', 'set', 'lo', 'up']);
     await startSlirp(pid, {
@@ -84,7 +144,10 @@ export async function connectContainerEndpoint(
   if (endpoint.driver && endpoint.driver !== 'bridge' && endpoint.driver !== 'overlay') {
     return configurePluginEndpoint(pid, endpoint, defaultIPv4Route, defaultIPv6Route);
   }
-  await configureBridgeEndpoint(containerId, pid, endpoint, defaultIPv4Route, defaultIPv6Route);
+  await configureBridgeEndpoint(containerId, pid, endpoint, defaultIPv4Route, defaultIPv6Route, namespace);
+  if (namespace && slirpPidPath && Object.keys(endpoint.ports).length > 0) {
+    await configureSharedPortBindings(endpoint, namespace, slirpPidPath);
+  }
   await run('nsenter', ['--target', String(pid), '--net', 'ip', 'link', 'set', 'lo', 'up']);
   return endpoint;
 }
@@ -98,8 +161,9 @@ export async function disconnectContainerEndpoint(
   removeDefaultIPv6Route = removeDefaultRoute,
   replacementIPv6?: ContainerNetworkEndpoint,
   slirpPidPath?: string,
+  namespace?: ContainerNetwork['rootlessNamespace'],
 ): Promise<void> {
-  if (endpoint.rootless) {
+  if (endpoint.rootless && !namespace) {
     if (!slirpPidPath) {throw new Error('slirp4netns pid path is missing for rootless networking');}
     await stopRootlessNetwork(slirpPidPath, pid);
     return;
@@ -129,8 +193,13 @@ export async function disconnectContainerEndpoint(
   if (replacementIPv6?.ipv6Gateway) {
     await run('nsenter', ['--target', String(pid), '--net', 'ip', '-6', 'route', 'replace', 'default', 'via', replacementIPv6.ipv6Gateway, 'dev', replacementIPv6.interfaceName]);
   }
-  if (portBindingReplacement) {await configurePortBindings(portBindingReplacement);}
-  await removePortBindings(endpoint);
+  if (namespace && slirpPidPath) {
+    await removeSharedPortBindings(endpoint, namespace, slirpPidPath);
+    if (portBindingReplacement) {await configureSharedPortBindings(portBindingReplacement, namespace, slirpPidPath);}
+  } else {
+    if (portBindingReplacement) {await configurePortBindings(portBindingReplacement);}
+    await removePortBindings(endpoint);
+  }
 }
 
 async function configureBridgeEndpoint(
@@ -139,14 +208,24 @@ async function configureBridgeEndpoint(
   endpoint: ContainerNetworkEndpoint,
   defaultIPv4Route: boolean,
   defaultIPv6Route = defaultIPv4Route,
+  namespace?: ContainerNetwork['rootlessNamespace'],
 ): Promise<void> {
-  await ensureBridge(endpoint);
+  if (namespace) {await ensureRootlessBridge(endpoint, namespace.pid);}
+  else {await ensureBridge(endpoint);}
+  const hostCommand = (command: string, args: readonly string[]): Promise<unknown> => namespace
+    ? runInRootlessNamespace(namespace.pid, command, args) : run(command, args);
   const hostName = hostVethName(containerId, endpoint.interfaceName);
   const peerName = peerVethName(containerId, endpoint.interfaceName);
-  await run('ip', ['link', 'add', hostName, 'type', 'veth', 'peer', 'name', peerName]);
-  await run('ip', ['link', 'set', hostName, 'master', endpoint.bridgeName]);
-  await run('ip', ['link', 'set', hostName, 'up']);
-  await run('ip', ['link', 'set', peerName, 'netns', String(pid)]);
+  await hostCommand('ip', ['link', 'add', hostName, 'type', 'veth', 'peer', 'name', peerName]);
+  try {
+    await hostCommand('ip', ['link', 'set', hostName, 'master', endpoint.bridgeName]);
+    await hostCommand('ip', ['link', 'set', hostName, 'up']);
+    await hostCommand('ip', ['link', 'set', peerName, 'netns', String(pid)]);
+  } catch (error) {
+    if (namespace) {await runInRootlessNamespace(namespace.pid, 'ip', ['link', 'del', hostName], true);}
+    else {await run('ip', ['link', 'del', hostName], true);}
+    throw error;
+  }
   await run('nsenter', ['--target', String(pid), '--net', 'ip', 'link', 'set', peerName, 'name', endpoint.interfaceName]);
   const ipamAddresses = endpoint.ipamAddresses ?? [
     ...(endpoint.ipAddress ? [{ family: 4 as const, address: endpoint.ipAddress, prefixLength: endpoint.prefixLength }] : []),
@@ -164,7 +243,7 @@ async function configureBridgeEndpoint(
   if (defaultIPv6Route && endpoint.ipv6Gateway) {
     await run('nsenter', ['--target', String(pid), '--net', 'ip', '-6', 'route', 'replace', 'default', 'via', endpoint.ipv6Gateway, 'dev', endpoint.interfaceName]);
   }
-  await configurePortBindings(endpoint);
+  if (!namespace) {await configurePortBindings(endpoint);}
 }
 
 async function configurePluginEndpoint(
@@ -373,6 +452,207 @@ async function ensureBridge(plan: ContainerNetworkEndpoint): Promise<void> {
   }
 }
 
+function runInRootlessNamespace(pid: number, command: string, args: readonly string[], allowFailure = false) {
+  return run('nsenter', ['--target', String(pid), '--net', command, ...args], allowFailure);
+}
+
+async function ensureRootlessBridge(endpoint: ContainerNetworkEndpoint, pid: number): Promise<void> {
+  const execute = (command: string, args: readonly string[], allowFailure = false) =>
+    runInRootlessNamespace(pid, command, args, allowFailure);
+  const bridge = endpoint.bridgeName;
+  if ((await execute('ip', ['link', 'show', 'dev', bridge], true)).code !== 0) {
+    const created = await execute('ip', ['link', 'add', bridge, 'type', 'bridge'], true);
+    if (created.code !== 0 && (await execute('ip', ['link', 'show', 'dev', bridge], true)).code !== 0) {
+      throw new Error('Could not create rootless bridge ' + bridge + ': ' + created.stderr.trim());
+    }
+  }
+  const pools = endpoint.ipamPools ?? [
+    ...(endpoint.subnet ? [{ family: 4 as const, subnet: endpoint.subnet, gateway: endpoint.gateway, prefixLength: endpoint.prefixLength }] : []),
+    ...(endpoint.ipv6Subnet ? [{ family: 6 as const, subnet: endpoint.ipv6Subnet, gateway: endpoint.ipv6Gateway ?? '', prefixLength: endpoint.ipv6PrefixLength ?? 0 }] : []),
+  ];
+  for (const pool of pools) {
+    if (!pool.gateway) {continue;}
+    await execute('ip', [...(pool.family === 6 ? ['-6'] : []), 'address', 'replace',
+      pool.gateway + '/' + pool.prefixLength, 'dev', bridge, ...(pool.family === 6 ? ['nodad'] : [])]);
+  }
+  await execute('ip', ['link', 'set', bridge, 'up']);
+  const ensureRule = async (command: string, table: string | undefined, chain: string, rule: readonly string[]): Promise<void> => {
+    const prefix = ['-w', ...(table ? ['-t', table] : [])];
+    if ((await execute(command, [...prefix, '-C', chain, ...rule], true)).code !== 0) {
+      await execute(command, [...prefix, '-A', chain, ...rule]);
+    }
+  };
+  for (const family of [4, 6]) {
+    const familyPools = pools.filter((pool) => pool.family === family);
+    if (!familyPools.length) {continue;}
+    const command = family === 4 ? 'iptables' : 'ip6tables';
+    await ensureRule(command, undefined, 'FORWARD', ['-i', bridge, '-o', bridge, '-j', 'ACCEPT']);
+    if (!endpoint.internal) {
+      await ensureRule(command, undefined, 'FORWARD', ['-i', bridge, '-o', 'tap0', '-j', 'ACCEPT']);
+      await ensureRule(command, undefined, 'FORWARD', ['-i', 'tap0', '-o', bridge, '-m', 'conntrack', '--ctstate', 'ESTABLISHED,RELATED', '-j', 'ACCEPT']);
+      for (const pool of familyPools) {
+        if (pool.subnet) {await ensureRule(command, 'nat', 'POSTROUTING', ['-s', pool.subnet, '-o', 'tap0', '-j', 'MASQUERADE']);}
+      }
+    }
+  }
+}
+
+export async function removeRootlessBridge(endpoint: ContainerNetworkEndpoint, pid: number): Promise<void> {
+  const execute = (command: string, args: readonly string[]) => runInRootlessNamespace(pid, command, args, true);
+  const pools = endpoint.ipamPools ?? [
+    ...(endpoint.subnet ? [{ family: 4, subnet: endpoint.subnet }] : []),
+    ...(endpoint.ipv6Subnet ? [{ family: 6, subnet: endpoint.ipv6Subnet }] : []),
+  ];
+  for (const family of [4, 6]) {
+    const familyPools = pools.filter((pool) => pool.family === family);
+    if (!familyPools.length) {continue;}
+    const command = family === 4 ? 'iptables' : 'ip6tables';
+    await execute(command, ['-w', '-D', 'FORWARD', '-i', endpoint.bridgeName, '-o', endpoint.bridgeName, '-j', 'ACCEPT']);
+    if (!endpoint.internal) {
+      await execute(command, ['-w', '-D', 'FORWARD', '-i', endpoint.bridgeName, '-o', 'tap0', '-j', 'ACCEPT']);
+      await execute(command, ['-w', '-D', 'FORWARD', '-i', 'tap0', '-o', endpoint.bridgeName, '-m', 'conntrack', '--ctstate', 'ESTABLISHED,RELATED', '-j', 'ACCEPT']);
+      for (const pool of familyPools) {
+        await execute(command, ['-w', '-t', 'nat', '-D', 'POSTROUTING', '-s', pool.subnet, '-o', 'tap0', '-j', 'MASQUERADE']);
+      }
+    }
+  }
+  await execute('ip', ['link', 'del', endpoint.bridgeName]);
+}
+
+type SharedForward = Readonly<{
+  endpointId: string;
+  protocol: 'tcp' | 'udp';
+  relayPort: number;
+  address: string;
+  containerPort: number;
+  proxy?: Readonly<{ hostIp: string; hostPort: number; loopbackPort: number }>;
+}>;
+
+function sharedForwardPath(slirpPidPath: string): string {
+  return join(dirname(slirpPidPath), 'shared-forwards.json');
+}
+
+async function readSharedForwards(slirpPidPath: string): Promise<SharedForward[]> {
+  const value = await readFile(sharedForwardPath(slirpPidPath), 'utf8').catch(() => '[]');
+  return JSON.parse(value) as SharedForward[];
+}
+
+async function writeSharedForwards(slirpPidPath: string, forwards: readonly SharedForward[]): Promise<void> {
+  const path = sharedForwardPath(slirpPidPath);
+  const temporary = path + '.tmp-' + process.pid + '-' + randomInt(0, 0x7fffffff);
+  try {
+    await writeFile(temporary, JSON.stringify(forwards), { flag: 'wx', mode: 0o600 });
+    await rename(temporary, path);
+  } finally {await rm(temporary, { force: true });}
+}
+
+export async function rootlessProxyTargets(slirpPidPath: string): Promise<readonly SharedForward[]> {
+  return (await readSharedForwards(slirpPidPath)).filter((forward) => forward.proxy !== undefined);
+}
+
+async function configureSharedPortBindings(
+  endpoint: ContainerNetworkEndpoint,
+  namespace: NonNullable<ContainerNetwork['rootlessNamespace']>,
+  slirpPidPath: string,
+): Promise<void> {
+  const socket = (await readFile(join(namespace.directory, 'slirp.pid.socket-path'), 'utf8')).trim();
+  const forwards = await readSharedForwards(slirpPidPath);
+  try {
+    for (const [port, bindings] of Object.entries(endpoint.ports)) {
+      const [portText, protocol] = port.split('/');
+      if (protocol !== 'tcp' && protocol !== 'udp') {throw new Error('Rootless networking publishes TCP and UDP ports');}
+      for (const binding of bindings) {
+        if (!endpoint.ipAddress) {throw new Error('Rootless port publishing requires an IPv4 container network');}
+        let relayPort = 0;
+        for (let attempt = 0; attempt < 100; attempt += 1) {
+          const candidate = randomInt(40000, 60000);
+          try {
+            const reservation = await open(join(namespace.directory, 'forward-' + protocol + '-' + candidate), 'wx', 0o600);
+            await reservation.close();
+            relayPort = candidate;
+            break;
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== 'EEXIST') {throw error;}
+          }
+        }
+        if (!relayPort) {throw new Error('Could not reserve a rootless forwarding port');}
+        let forward: SharedForward = {
+          endpointId: endpoint.endpointId, protocol, relayPort, address: endpoint.ipAddress, containerPort: Number(portText),
+        };
+        if (binding.HostIp.includes(':')) {
+          let loopbackPort = 0;
+          let failure: unknown;
+          for (let attempt = 0; attempt < 10; attempt += 1) {
+            const candidate = randomInt(40000, 60000);
+            try {
+              await slirpApi(socket, { execute: 'add_hostfwd', arguments: {
+                proto: protocol, host_addr: '127.0.0.1', host_port: candidate, guest_addr: '10.0.2.100', guest_port: relayPort,
+              } });
+              loopbackPort = candidate;
+              break;
+            } catch (error) {failure = error;}
+          }
+          if (!loopbackPort) {throw failure ?? new Error('Could not allocate a loopback forwarding port');}
+          forward = { ...forward, proxy: { hostIp: binding.HostIp, hostPort: Number(binding.HostPort), loopbackPort } };
+        }
+        forwards.push(forward);
+        await writeSharedForwards(slirpPidPath, forwards);
+        if (!forward.proxy) {await slirpApi(socket, {
+          execute: 'add_hostfwd',
+          arguments: {
+            proto: protocol, host_addr: binding.HostIp, host_port: Number(binding.HostPort),
+            guest_addr: '10.0.2.100', guest_port: relayPort,
+          },
+        });}
+        const destination = endpoint.ipAddress + ':' + portText;
+        await runInRootlessNamespace(namespace.pid, 'iptables', [
+          '-w', '-t', 'nat', '-A', 'PREROUTING', '-i', 'tap0', '-p', protocol,
+          '--dport', String(relayPort), '-j', 'DNAT', '--to-destination', destination,
+        ]);
+        await runInRootlessNamespace(namespace.pid, 'iptables', [
+          '-w', '-A', 'FORWARD', '-i', 'tap0', '-o', endpoint.bridgeName, '-p', protocol,
+          '-d', endpoint.ipAddress, '--dport', String(portText), '-j', 'ACCEPT',
+        ]);
+      }
+    }
+  } catch (error) {
+    await removeSharedPortBindings(endpoint, namespace, slirpPidPath).catch(() => undefined);
+    throw error;
+  }
+}
+
+export async function removeSharedPortBindings(
+  endpoint: ContainerNetworkEndpoint,
+  namespace: NonNullable<ContainerNetwork['rootlessNamespace']>,
+  slirpPidPath: string,
+): Promise<void> {
+  const forwards = await readSharedForwards(slirpPidPath);
+  const removing = forwards.filter((forward) => forward.endpointId === endpoint.endpointId);
+  if (removing.length === 0) {return;}
+  const socket = (await readFile(join(namespace.directory, 'slirp.pid.socket-path'), 'utf8').catch(() => '')).trim();
+  const listed = socket ? await slirpApi(socket, { execute: 'list_hostfwd' }).catch(() => undefined) : undefined;
+  const entries = isRecord(listed) && Array.isArray(listed.entries) ? listed.entries : [];
+  for (const forward of removing) {
+    const entry = entries.find((item: unknown) => isRecord(item) && item.proto === forward.protocol
+      && item.guest_port === forward.relayPort && item.guest_addr === '10.0.2.100');
+    if (socket && isRecord(entry) && typeof entry.id === 'number') {
+      await slirpApi(socket, { execute: 'remove_hostfwd', arguments: { id: entry.id } });
+    }
+    await runInRootlessNamespace(namespace.pid, 'iptables', [
+      '-w', '-t', 'nat', '-D', 'PREROUTING', '-i', 'tap0', '-p', forward.protocol,
+      '--dport', String(forward.relayPort), '-j', 'DNAT', '--to-destination', forward.address + ':' + forward.containerPort,
+    ], true);
+    await runInRootlessNamespace(namespace.pid, 'iptables', [
+      '-w', '-D', 'FORWARD', '-i', 'tap0', '-o', endpoint.bridgeName, '-p', forward.protocol,
+      '-d', forward.address, '--dport', String(forward.containerPort), '-j', 'ACCEPT',
+    ], true);
+    await rm(join(namespace.directory, 'forward-' + forward.protocol + '-' + forward.relayPort), { force: true });
+  }
+  const remaining = forwards.filter((forward) => forward.endpointId !== endpoint.endpointId);
+  if (remaining.length) {await writeSharedForwards(slirpPidPath, remaining);}
+  else {await rm(sharedForwardPath(slirpPidPath), { force: true });}
+}
+
 export async function ensureSwarmNetworkBridge(plan: ContainerNetworkEndpoint): Promise<void> {
   await ensureBridge(plan);
 }
@@ -389,8 +669,11 @@ async function configurePortBindings(plan: ContainerNetworkEndpoint): Promise<vo
       const base = ['-p', protocol];
       if (binding.HostIp !== '0.0.0.0' && binding.HostIp !== '::') {base.push('-d', binding.HostIp);}
       base.push('--dport', binding.HostPort, '-j', 'DNAT', '--to-destination', ipv6 ? '[' + address + ']:' + portValue : address + ':' + portValue);
-      await ensureIptables(command, ['-t', 'nat', '-C', 'PREROUTING', ...base], ['-t', 'nat', '-A', 'PREROUTING', ...base]);
-      await ensureIptables(command, ['-t', 'nat', '-C', 'OUTPUT', ...base], ['-t', 'nat', '-A', 'OUTPUT', ...base]);
+      const localBase = ['-m', 'addrtype', '--dst-type', 'LOCAL', ...base];
+      await run(command, ['-t', 'nat', '-D', 'PREROUTING', ...base], true);
+      await run(command, ['-t', 'nat', '-D', 'OUTPUT', ...base], true);
+      await ensureIptables(command, ['-t', 'nat', '-C', 'PREROUTING', ...localBase], ['-t', 'nat', '-A', 'PREROUTING', ...localBase]);
+      await ensureIptables(command, ['-t', 'nat', '-C', 'OUTPUT', ...localBase], ['-t', 'nat', '-A', 'OUTPUT', ...localBase]);
       await ensureIptables(command, ['-C', 'FORWARD', '-p', protocol, '-d', address, '--dport', String(portValue), '-j', 'ACCEPT'], ['-A', 'FORWARD', '-p', protocol, '-d', address, '--dport', String(portValue), '-j', 'ACCEPT']);
     }
   }
@@ -408,6 +691,8 @@ async function removePortBindings(endpoint: ContainerNetworkEndpoint): Promise<v
       const base = ['-p', protocol];
       if (binding.HostIp !== '0.0.0.0' && binding.HostIp !== '::') {base.push('-d', binding.HostIp);}
       base.push('--dport', binding.HostPort, '-j', 'DNAT', '--to-destination', ipv6 ? '[' + address + ']:' + portValue : address + ':' + portValue);
+      await run(command, ['-t', 'nat', '-D', 'PREROUTING', '-m', 'addrtype', '--dst-type', 'LOCAL', ...base], true);
+      await run(command, ['-t', 'nat', '-D', 'OUTPUT', '-m', 'addrtype', '--dst-type', 'LOCAL', ...base], true);
       await run(command, ['-t', 'nat', '-D', 'PREROUTING', ...base], true);
       await run(command, ['-t', 'nat', '-D', 'OUTPUT', ...base], true);
       await run(command, ['-D', 'FORWARD', '-p', protocol, '-d', address, '--dport', String(portValue), '-j', 'ACCEPT'], true);
@@ -415,10 +700,9 @@ async function removePortBindings(endpoint: ContainerNetworkEndpoint): Promise<v
   }
 }
 
-function hostVethName(containerId: string, interfaceName: string): string {
+export function hostVethName(containerId: string, interfaceName: string): string {
   if (interfaceName === 'eth0') {return 'v' + containerId.slice(0, 13);}
-  const suffix = Number(interfaceName.slice(3)).toString(36);
-  return 'v' + containerId.slice(0, 13 - suffix.length) + suffix;
+  return 'w' + createHash('sha256').update(containerId + '\0' + interfaceName).digest('hex').slice(0, 13);
 }
 
 function peerVethName(containerId: string, interfaceName: string): string {
@@ -427,23 +711,36 @@ function peerVethName(containerId: string, interfaceName: string): string {
 
 type SlirpNetworkPlan = Pick<NetworkPlan, 'ipAddress' | 'ipv6Address' | 'ipv6Gateway' | 'ipv6PrefixLength' | 'ports' | 'slirpPidPath'>;
 
-async function startSlirp(pid: number, plan: SlirpNetworkPlan): Promise<void> {
-  const apiSocket = join(dirname(plan.slirpPidPath), 'slirp.sock');
-  const args = ['--configure', '--mtu=65520', '--disable-host-loopback'];
+export async function startSlirp(pid: number, plan: SlirpNetworkPlan, allowHostLoopback = false): Promise<void> {
+  // Unix socket paths have a small platform limit even when the data root is long.
+  const socketDirectory = await mkdtemp('/tmp/docker-ts-slirp-');
+  const apiSocket = join(socketDirectory, 'api.sock');
+  const socketPathFile = plan.slirpPidPath + '.socket-path';
+  const args = ['--configure', '--mtu=65520', ...(!allowHostLoopback ? ['--disable-host-loopback'] : []), '--ready-fd=3'];
+  if ((process.getuid?.() ?? 0) !== 0) {args.push('--userns-path=/proc/' + pid + '/ns/user');}
   if (plan.ipv6Address) {args.push('--enable-ipv6');}
   args.push('--api-socket=' + apiSocket, String(pid), 'tap0');
-  const child = spawn('slirp4netns', args, { detached: true, stdio: 'ignore' });
-  await new Promise<void>((resolveSpawn, reject) => {
-    child.once('error', reject);
-    child.once('spawn', () => {child.off('error', reject); resolveSpawn();});
-  });
-  child.unref();
+  const logPath = join(dirname(plan.slirpPidPath), 'slirp.log');
+  let child: ReturnType<typeof spawn> | undefined;
   try {
+    await writeFile(socketPathFile, apiSocket, { mode: 0o600 });
+    const log = await open(logPath, 'w', 0o600);
+    try {
+      child = spawn('slirp4netns', args, { detached: true, stdio: ['ignore', 'ignore', log.fd, 'pipe'] });
+      const spawned = new Promise<void>((resolveSpawn, reject) => {
+        child!.once('error', reject);
+        child!.once('spawn', () => {child!.off('error', reject); resolveSpawn();});
+      });
+      await spawned;
+    } finally {await log.close();}
+    child.unref();
     if (child.pid) {await writeFile(plan.slirpPidPath, String(child.pid), { mode: 0o600 });}
+    await waitForSlirpReady(child, logPath);
     let ready = false;
     for (let attempt = 0; attempt < 100; attempt += 1) {
       if (child.exitCode !== null || child.signalCode !== null) {
-        throw new Error('slirp4netns exited before configuring container networking');
+        const details = (await readFile(logPath, 'utf8').catch(() => '')).trim();
+        throw new Error('slirp4netns exited before configuring container networking' + (details ? ': ' + details : ''));
       }
       try {
         await slirpApi(apiSocket, { execute: 'list_hostfwd' });
@@ -482,17 +779,51 @@ async function startSlirp(pid: number, plan: SlirpNetworkPlan): Promise<void> {
       }
     }
   } catch (error) {
-    if (child.pid && child.exitCode === null && child.signalCode === null) {child.kill('SIGTERM');}
+    if (child?.pid && child.exitCode === null && child.signalCode === null) {child.kill('SIGTERM');}
     await stopRootlessNetwork(plan.slirpPidPath, pid).catch(() => undefined);
+    await rm(socketDirectory, { recursive: true, force: true });
     throw error;
+  } finally {
+    await rm(logPath, { force: true });
   }
+}
+
+async function waitForSlirpReady(child: ReturnType<typeof spawn>, logPath: string): Promise<void> {
+  const ready = child.stdio[3];
+  if (!ready) {throw new Error('slirp4netns readiness pipe is unavailable');}
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => finish(new Error('slirp4netns did not become ready')), 5_000);
+    const onReady = (): void => finish();
+    const onExit = (): void => finish(new Error('slirp4netns exited before becoming ready'));
+    const onError = (error: Error): void => finish(error);
+    const finish = (error?: Error): void => {
+      clearTimeout(timer);
+      ready.off('data', onReady);
+      ready.off('end', onExit);
+      child.off('exit', onExit);
+      child.off('error', onError);
+      ready.destroy();
+      error ? reject(error) : resolve();
+    };
+    ready.once('data', onReady);
+    ready.once('end', onExit);
+    child.once('exit', onExit);
+    child.once('error', onError);
+    if (child.exitCode !== null || child.signalCode !== null) {onExit();}
+  }).catch(async (error: unknown) => {
+    const details = (await readFile(logPath, 'utf8').catch(() => '')).trim();
+    throw new Error(errorMessage(error) + (details ? ': ' + details : ''));
+  });
 }
 
 export async function stopRootlessNetwork(slirpPidPath: string, namespacePid?: number): Promise<void> {
   let helperPid = 0;
   try {helperPid = Number((await readFile(slirpPidPath, 'utf8')).trim());}
   catch {helperPid = 0;}
-  const apiSocket = join(dirname(slirpPidPath), 'slirp.sock');
+  const socketPathFile = slirpPidPath + '.socket-path';
+  const savedSocket = await readFile(socketPathFile, 'utf8').catch(() => '');
+  const temporarySocket = /^\/tmp\/docker-ts-slirp-[A-Za-z0-9]{6}\/api\.sock$/.test(savedSocket) ? savedSocket : undefined;
+  const apiSocket = temporarySocket ?? join(dirname(slirpPidPath), 'slirp.sock');
   if (Number.isSafeInteger(helperPid) && helperPid > 1 && helperPid !== process.pid) {
     let commandLine = '';
     try {commandLine = (await readFile('/proc/' + helperPid + '/cmdline')).toString('utf8').replaceAll('\0', ' ');}
@@ -511,7 +842,10 @@ export async function stopRootlessNetwork(slirpPidPath: string, namespacePid?: n
   if (namespacePid !== undefined && Number.isSafeInteger(namespacePid) && namespacePid > 1) {
     await run('nsenter', ['--target', String(namespacePid), '--net', 'ip', 'link', 'del', 'tap0'], true).catch(() => undefined);
   }
-  await Promise.all([rm(slirpPidPath, { force: true }), rm(apiSocket, { force: true })]);
+  await Promise.all([
+    rm(slirpPidPath, { force: true }), rm(socketPathFile, { force: true }),
+    temporarySocket ? rm(dirname(temporarySocket), { recursive: true, force: true }) : rm(apiSocket, { force: true }),
+  ]);
 }
 
 function isProcessGone(error: unknown): boolean {
@@ -523,7 +857,7 @@ async function processExists(pid: number): Promise<boolean> {
   catch (error) {if (isProcessGone(error)) {return false;} throw error;}
 }
 
-function slirpApi(path: string, value: Readonly<Record<string, unknown>>): Promise<unknown> {
+export function slirpApi(path: string, value: Readonly<Record<string, unknown>>): Promise<unknown> {
   return new Promise((resolveResponse, reject) => {
     const socket = createConnection(path);
     const chunks: Buffer[] = [];
@@ -552,7 +886,10 @@ function isIPv6Address(value: string): boolean {
   return value.includes(':');
 }
 
-function run(command: string, args: readonly string[], allowFailure = false): Promise<Readonly<{ code: number; stdout: string; stderr: string }>> {
+async function run(command: string, args: readonly string[], allowFailure = false): Promise<Readonly<{ code: number; stdout: string; stderr: string }>> {
+  if (command === 'nsenter' && args.includes('--target') && args.includes('--net')) {
+    args = await networkNamespaceArgs(args);
+  }
   return new Promise((resolveResult, reject) => {
     const child = spawn(command, args, { stdio: ['ignore', 'pipe', 'pipe'] });
     const stdout: Buffer[] = [];
@@ -571,6 +908,8 @@ function run(command: string, args: readonly string[], allowFailure = false): Pr
     });
   });
 }
+
+export { run as runNetworkCommand };
 
 async function readStateAndConfigure(): Promise<void> {
   const input: Buffer[] = [];

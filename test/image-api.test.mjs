@@ -183,6 +183,8 @@ test('pull, inspect, tag, list, and remove an OCI image through the Engine API',
       'COPY --from=base /opt/app/run-output.txt ./run-output.txt',
       'LABEL org.example.build=ready',
       'EXPOSE 8080/tcp',
+      'EXPOSE 8081-8082/udp',
+      'HEALTHCHECK --interval=5s --timeout=2s --retries=4 CMD ["check", "ready now"]',
       'CMD ["cat", "/opt/app/message.txt"]',
       '',
     ].join('\n'));
@@ -213,7 +215,10 @@ test('pull, inspect, tag, list, and remove an OCI image through the Engine API',
     assert.deepEqual(builtInspect.Config.Cmd, ['cat', '/opt/app/message.txt']);
     assert.ok(builtInspect.Config.Env.includes('APP_VERSION=2'));
     assert.equal(builtInspect.Config.Labels['org.example.build'], 'ready');
-    assert.deepEqual(Object.keys(builtInspect.Config.ExposedPorts), ['8080/tcp']);
+    assert.deepEqual(Object.keys(builtInspect.Config.ExposedPorts), ['8080/tcp', '8081/udp', '8082/udp']);
+    assert.deepEqual(builtInspect.Config.Healthcheck, {
+      Interval: 5_000_000_000, Timeout: 2_000_000_000, Retries: 4, Test: ['CMD', 'check', 'ready now'],
+    });
 
     const targetTag = registryAddress + '/acme/builder-stage:latest';
     const targetedBuild = await engineBinaryRequest(socketPath, 'POST', '/v1.57/build?target=base&networkmode=host&t='
@@ -243,7 +248,7 @@ test('pull, inspect, tag, list, and remove an OCI image through the Engine API',
     const textTag = registryAddress + '/acme/text-build:latest';
     const textBuild = await engineBinaryRequest(socketPath, 'POST', '/v1.57/build?t=' + encodeURIComponent(textTag),
       'FROM ' + registryAddress + '/acme/widget:latest\nLABEL org.example.input=text\n', 'text/plain');
-    assert.equal(textBuild.status, 200);
+    assert.equal(textBuild.status, 200, textBuild.body.toString());
     assert.match(textBuild.body.toString('utf8'), /Successfully built/);
     const textInspect = await engineRequest(socketPath, 'GET', '/v1.57/images/' + encodeURIComponent(textTag) + '/json');
     assert.equal(JSON.parse(textInspect.body).Config.Labels['org.example.input'], 'text');
@@ -280,6 +285,7 @@ test('pull, inspect, tag, list, and remove an OCI image through the Engine API',
 
     const created = await engineRequest(socketPath, 'POST', '/v1.57/containers/create?name=image-fixture', {
       Image: registryAddress + '/acme/widget:latest',
+      Labels: { 'com.docker.compose.project': 'fixture', 'com.docker.compose.service': 'web' },
       Cmd: ['/bin/sh', '-c', 'cat /app/message.txt'],
       HostConfig: { NetworkMode: 'host', Mounts: [{ Type: 'volume', Source: 'fixture-volume', Target: '/data' }] },
     });
@@ -313,6 +319,12 @@ test('pull, inspect, tag, list, and remove an OCI image through the Engine API',
     assert.equal(imageInUse.status, 409);
     const containerList = await engineRequest(socketPath, 'GET', '/v1.57/containers/json?all=1');
     assert.equal(JSON.parse(containerList.body).length, 1);
+    for (const [service, count] of [['web', 1], ['client', 0]]) {
+      const filters = encodeURIComponent(JSON.stringify({ label: ['com.docker.compose.project=fixture', 'com.docker.compose.service=' + service] }));
+      const filtered = await engineRequest(socketPath, 'GET', '/v1.57/containers/json?all=1&filters=' + filters);
+      assert.equal(filtered.status, 200);
+      assert.equal(JSON.parse(filtered.body).length, count);
+    }
     const diskUsage = await engineRequest(socketPath, 'GET', '/v1.57/system/df?verbose=1');
     assert.equal(diskUsage.status, 200);
     assert.equal(JSON.parse(diskUsage.body).ContainerUsage.TotalCount, 1);
@@ -325,10 +337,49 @@ test('pull, inspect, tag, list, and remove an OCI image through the Engine API',
     assert.match(events.body, /"Type":"container"/);
     assert.match(events.body, /"Action":"create"/);
     assert.match(events.body, /"Action":"pull"/);
+    const labelFilter = encodeURIComponent(JSON.stringify({ type: ['container'], label: ['com.docker.compose.project=fixture'] }));
+    const labelledEvents = await engineRequest(socketPath, 'GET', '/v1.57/events?since=0&until=' + eventUntil + '&filters=' + labelFilter);
+    const labelled = JSON.parse(labelledEvents.body.trim().split('\n')[0]);
+    assert.equal(labelled.Actor.Attributes['com.docker.compose.project'], 'fixture');
+    assert.equal(labelled.id, containerId);
+    assert.equal(labelled.status, 'create');
+    assert.equal(labelled.from, registryAddress + '/acme/widget:latest');
     const containerDelete = await engineRequest(socketPath, 'DELETE', '/v1.57/containers/' + containerId + '?v=1');
     assert.equal(containerDelete.status, 204);
     const volumeList = await engineRequest(socketPath, 'GET', '/v1.57/volumes');
     assert.equal(JSON.parse(volumeList.body).Volumes.length, 1);
+
+    const invalidLog = await engineRequest(socketPath, 'POST', '/v1.57/containers/create', {
+      Image: builtTag, Cmd: ['/bin/sh'], HostConfig: { NetworkMode: 'host', LogConfig: { Type: 'json-file', Config: { 'max-size': '0' } } },
+    });
+    assert.equal(invalidLog.status, 400);
+    const noLogCreate = await engineRequest(socketPath, 'POST', '/v1.57/containers/create', {
+      Image: builtTag, Cmd: ['/bin/sh'], HostConfig: { NetworkMode: 'host', LogConfig: { Type: 'none' } },
+    });
+    assert.equal(noLogCreate.status, 201);
+    const noLogId = JSON.parse(noLogCreate.body).Id;
+    const noLogInspect = JSON.parse((await engineRequest(socketPath, 'GET', '/v1.57/containers/' + noLogId + '/json')).body);
+    assert.equal(noLogInspect.HostConfig.LogConfig.Type, 'none');
+    assert.equal(noLogInspect.LogPath, '');
+    for (const follow of ['0', '1']) {
+      const unavailable = await engineRequest(socketPath, 'GET', '/v1.57/containers/' + noLogId + '/logs?stdout=1&follow=' + follow);
+      assert.equal(unavailable.status, 501);
+    }
+    await engineRequest(socketPath, 'DELETE', '/v1.57/containers/' + noLogId);
+
+    const localLogCreate = await engineRequest(socketPath, 'POST', '/v1.57/containers/create', {
+      Image: builtTag, Cmd: ['/bin/sh'], HostConfig: { NetworkMode: 'host', LogConfig: { Type: 'local', Config: { 'max-size': '1k' } } },
+    });
+    assert.equal(localLogCreate.status, 201);
+    const localLogId = JSON.parse(localLogCreate.body).Id;
+    assert.equal((await engineRequest(socketPath, 'POST', '/v1.57/containers/' + localLogId + '/start')).status, 204);
+    let localLogs = '';
+    for (let attempt = 0; attempt < 50 && !localLogs.includes('runtime-fixture-output'); attempt++) {
+      localLogs = (await engineRequest(socketPath, 'GET', '/v1.57/containers/' + localLogId + '/logs?stdout=1')).body;
+      if (!localLogs.includes('runtime-fixture-output')) {await new Promise((resolve) => setTimeout(resolve, 20));}
+    }
+    assert.match(localLogs, /runtime-fixture-output/);
+    await engineRequest(socketPath, 'DELETE', '/v1.57/containers/' + localLogId + '?force=1');
 
     const restartedCreate = await engineRequest(socketPath, 'POST', '/v1.57/containers/create?name=runtime-fixture', {
       Image: registryAddress + '/acme/widget:latest',
@@ -336,6 +387,9 @@ test('pull, inspect, tag, list, and remove an OCI image through the Engine API',
       HostConfig: { NetworkMode: 'host' },
     });
     const runtimeId = JSON.parse(restartedCreate.body).Id;
+    const stoppedStats = await engineRequest(socketPath, 'GET', '/v1.57/containers/' + runtimeId + '/stats?stream=false');
+    assert.equal(stoppedStats.status, 200);
+    assert.deepEqual(JSON.parse(stoppedStats.body), { id: runtimeId, name: '/runtime-fixture', os_type: 'linux' });
     const start = await engineRequest(socketPath, 'POST', '/v1.57/containers/' + runtimeId + '/start');
     assert.equal(start.status, 204);
     const runningInspect = await engineRequest(socketPath, 'GET', '/v1.57/containers/' + runtimeId + '/json');
@@ -346,13 +400,24 @@ test('pull, inspect, tag, list, and remove an OCI image through the Engine API',
     assert.equal(JSON.parse(stats.body).os_type, 'linux');
     assert.ok(JSON.parse(stats.body).cpu_stats);
     assert.ok(JSON.parse(stats.body).memory_stats);
+    assert.equal(JSON.parse(stats.body).networks, undefined);
+    assert.equal(JSON.parse(stats.body).preread, undefined);
+    const sampled = await engineRequest(socketPath, 'GET', '/v1.57/containers/' + runtimeId + '/stats?stream=false');
+    const sample = JSON.parse(sampled.body);
+    assert.equal(sampled.status, 200);
+    assert.ok(Date.parse(sample.preread) < Date.parse(sample.read));
+    assert.ok(sample.precpu_stats.system_cpu_usage < sample.cpu_stats.system_cpu_usage);
+    const samples = await readStatsSamples(socketPath, runtimeId, 2);
+    assert.equal(samples[0].preread, undefined);
+    assert.equal(samples[1].preread, samples[0].read);
+    assert.deepEqual(samples[1].precpu_stats, samples[0].cpu_stats);
     const top = await engineRequest(socketPath, 'GET', '/v1.57/containers/' + runtimeId + '/top?ps_args=-o%20pid%2Ccomm');
     assert.equal(top.status, 200, top.body);
     assert.ok(JSON.parse(top.body).Titles.includes('PID'));
     const commitTag = registryAddress + '/acme/commit-fixture';
     const committed = await engineRequest(socketPath, 'POST', '/v1.57/commit?container=' + runtimeId + '&pause=0&repo='
       + encodeURIComponent(commitTag) + '&tag=snapshot&author=Fixture&comment=Snapshot&changes='
-      + encodeURIComponent('ENV SNAPSHOT=ready\nLABEL org.example.snapshot=yes'), {});
+      + encodeURIComponent('ENV SNAPSHOT=ready') + '&changes=' + encodeURIComponent('LABEL org.example.snapshot=yes'), {});
     assert.equal(committed.status, 201, committed.body);
     const committedImageId = JSON.parse(committed.body).Id;
     const committedInspect = await engineRequest(socketPath, 'GET', '/v1.57/images/' + encodeURIComponent(commitTag + ':snapshot') + '/json');
@@ -435,7 +500,35 @@ test('pull, inspect, tag, list, and remove an OCI image through the Engine API',
     const scratchTar = execFileSync('tar', ['-cf', '-', '-C', scratchContext, '.']);
     const scratchBuild = await engineBinaryRequest(socketPath, 'POST', '/v1.57/build', scratchTar, 'application/x-tar');
     const scratchId = JSON.parse(scratchBuild.body.toString('utf8').trim().split('\n').at(-1)).aux.ID;
-    const imagePrune = await engineRequest(socketPath, 'POST', '/v1.57/images/prune');
+    for (const byDigest of [false, true]) {
+      const repository = registryAddress + '/acme/build-output-' + byDigest;
+      const outputs = JSON.stringify([{ Type: 'moby', Attrs: { name: repository + ':stable', push: 'true',
+        'push-by-digest': String(byDigest), 'name-canonical': 'true', 'registry.insecure': 'true' } }]);
+      const outputBuild = await engineBinaryRequest(socketPath, 'POST', '/v1.57/build?'
+        + new URLSearchParams({ version: '2', outputs, q: '1' }), scratchTar, 'application/x-tar');
+      assert.equal(outputBuild.status, 200, outputBuild.body.toString());
+      assert.doesNotMatch(outputBuild.body.toString(), /"error"/);
+      assert.ok(repositoryBlobs.get('acme/build-output-' + byDigest)?.size);
+      const result = await engineRequest(socketPath, 'GET', '/v1.57/images/' + encodeURIComponent(repository + ':stable') + '/json');
+      assert.ok(JSON.parse(result.body).RepoDigests.some((value) => value.startsWith(repository + '@sha256:')));
+    }
+    const importQuery = new URLSearchParams({ fromSrc: '-', repo: 'import-fixture', tag: 'stable',
+      message: 'fixture import', platform: 'linux/amd64' });
+    importQuery.append('changes', 'ENV MODE=imported');
+    importQuery.append('changes', 'LABEL example=imported');
+    const imported = await engineBinaryRequest(socketPath, 'POST', '/v1.57/images/create?' + importQuery, scratchTar, 'application/x-tar');
+    assert.equal(imported.status, 200, imported.body.toString());
+    const importedInfo = await engineRequest(socketPath, 'GET', '/v1.57/images/import-fixture:stable/json');
+    const importedConfig = JSON.parse(importedInfo.body).Config;
+    assert.ok(importedConfig.Env.includes('MODE=imported'));
+    assert.equal(importedConfig.Labels.example, 'imported');
+    assert.equal((await engineRequest(socketPath, 'POST', '/v1.57/images/create?fromSrc=-&fromImage=example')).status, 400);
+    assert.equal((await engineRequest(socketPath, 'POST', '/v1.57/images/create')).status, 400);
+    const defaultPrune = await engineRequest(socketPath, 'POST', '/v1.57/images/prune');
+    assert.equal(defaultPrune.status, 200);
+    assert.ok(!JSON.parse(defaultPrune.body).ImagesDeleted.some((image) => image.Deleted === scratchId));
+    const pruneFilters = encodeURIComponent(JSON.stringify({ dangling: ['false'] }));
+    const imagePrune = await engineRequest(socketPath, 'POST', '/v1.57/images/prune?filters=' + pruneFilters);
     assert.equal(imagePrune.status, 200);
     assert.ok(JSON.parse(imagePrune.body).ImagesDeleted.some((image) => image.Deleted === scratchId));
     assert.ok(JSON.parse(imagePrune.body).SpaceReclaimed > 0);
@@ -528,6 +621,28 @@ function engineRequest(socketPath, method, path, body) {
     });
     request.once('error', reject);
     request.end(content);
+  });
+}
+
+function readStatsSamples(socketPath, id, count) {
+  return new Promise((resolve, reject) => {
+    const request = httpRequest({ socketPath, path: '/v1.57/containers/' + id + '/stats?stream=true' }, (response) => {
+      let pending = '';
+      const samples = [];
+      response.setEncoding('utf8');
+      response.on('data', (chunk) => {
+        pending += chunk;
+        let newline;
+        while ((newline = pending.indexOf('\n')) >= 0) {
+          samples.push(JSON.parse(pending.slice(0, newline)));
+          pending = pending.slice(newline + 1);
+          if (samples.length === count) {clearTimeout(timer); resolve(samples); response.destroy(); request.destroy(); return;}
+        }
+      });
+    });
+    const timer = setTimeout(() => {request.destroy(); reject(new Error('Stats stream timed out'));}, 8000);
+    request.once('error', (error) => {clearTimeout(timer); reject(error);});
+    request.end();
   });
 }
 

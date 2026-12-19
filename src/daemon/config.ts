@@ -1,9 +1,16 @@
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { type ContainerdConfig } from '../containers/containerd-snapshotter.js';
 
 export type ListenTarget =
   | Readonly<{ kind: 'unix'; path: string }>
   | Readonly<{ kind: 'tcp'; host: string; port: number }>;
+
+export type EngineTlsConfig = Readonly<{
+  caCertPath: string;
+  certPath: string;
+  keyPath: string;
+}>;
 
 export type EngineConfig = Readonly<{
   host: string;
@@ -15,6 +22,9 @@ export type EngineConfig = Readonly<{
   serverVersion: string;
   buildTime: string;
   gitCommit: string;
+  logConfig?: Readonly<{ Type: string; Config: Readonly<Record<string, string>> }>;
+  containerd?: ContainerdConfig;
+  tls?: EngineTlsConfig;
 }>;
 
 export function defaultEngineConfig(): EngineConfig {
@@ -56,7 +66,9 @@ export function parseListenTarget(value: string): ListenTarget {
       throw new TypeError('TCP host must use tcp://host:port');
     }
     const port = Number(parsed.port);
-    if (!parsed.hostname || !Number.isInteger(port) || port < 1 || port > 65535) {
+    if (!parsed.hostname || parsed.username || parsed.password || parsed.search || parsed.hash
+      || (parsed.pathname !== '' && parsed.pathname !== '/')
+      || !Number.isInteger(port) || port < 1 || port > 65535) {
       throw new TypeError('TCP host must use tcp://host:port with a valid port');
     }
     const host = parsed.hostname.startsWith('[') && parsed.hostname.endsWith(']')

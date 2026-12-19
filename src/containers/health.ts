@@ -6,6 +6,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { type EngineEventBus } from '../engine/events.js';
 import { type ContainerStore, isJsonObject } from './store.js';
 import { type ContainerHealth, type ContainerHealthStatus, type StoredContainer } from './types.js';
+import { settleBeforeTimeout } from './timeout.js';
 
 const MAX_HEALTH_LOG_ENTRIES = 5;
 const MAX_HEALTH_OUTPUT_BYTES = 4096;
@@ -65,18 +66,24 @@ export class HealthcheckManager {
     const healthcheck = effectiveHealthcheck(container);
     if (!healthcheck || !container.state.running) {return;}
 
-    const savedHealth = restore ? container.state.health : undefined;
-    const previousHealth = container.state.health;
-    const health = savedHealth ?? {
+    const current = await this.containers.update(container.id, (latest) => {
+      if (!latest.state.running || (restore && latest.state.health)) {return latest;}
+      const health = {
+        status: 'starting' as const,
+        failingStreak: 0,
+        log: latest.state.health?.log ?? [],
+        probeSucceeded: false,
+      };
+      return { ...latest, state: { ...latest.state, health } };
+    });
+    if (!current.state.running) {return;}
+    const health = current.state.health ?? {
       status: 'starting' as const,
       failingStreak: 0,
-      log: previousHealth?.log ?? [],
+      log: [],
       probeSucceeded: false,
     };
-    if (!savedHealth) {
-      await this.containers.save({ ...container, state: { ...container.state, health } });
-    }
-    const startedAt = validTimestamp(container.state.startedAt) ?? Date.now();
+    const startedAt = validTimestamp(current.state.startedAt) ?? Date.now();
     const monitor: HealthMonitor = {
       healthcheck,
       startedAt,
@@ -103,6 +110,10 @@ export class HealthcheckManager {
     this.monitors.delete(id);
     if (monitor.timer) {clearTimeout(monitor.timer);}
     await this.terminateProbe(monitor);
+  }
+
+  async shutdown(): Promise<void> {
+    await Promise.all([...this.monitors.keys()].map((id) => this.stop(id)));
   }
 
   async remove(reference: string): Promise<void> {
@@ -150,32 +161,38 @@ export class HealthcheckManager {
     container = await this.containers.get(id).catch(() => undefined);
     if (!container || !container.state.running) {await this.stop(id); return;}
 
-    const previous = container.state.health ?? initialHealth();
     const passed = result.exitCode === 0;
     if (passed) {monitor.probeSucceeded = true;}
     const inStartPeriod = !monitor.probeSucceeded && Date.parse(started) < monitor.startPeriodEndsAt;
-    const failingStreak = passed ? 0 : inStartPeriod ? previous.failingStreak : previous.failingStreak + 1;
-    const status: ContainerHealthStatus = passed
-      ? 'healthy'
-      : inStartPeriod
-        ? 'starting'
-        : failingStreak >= monitor.healthcheck.retries
-          ? 'unhealthy'
-          : previous.status;
-    const health: ContainerHealth = {
-      status,
-      failingStreak,
-      log: [...previous.log, { start: started, end: ended, exitCode: result.exitCode, output: result.output }].slice(-MAX_HEALTH_LOG_ENTRIES),
-      probeSucceeded: monitor.probeSucceeded,
-    };
-    await this.containers.save({ ...container, state: { ...container.state, health } });
-    if (previous.status !== health.status) {
-      this.events?.emit('container', 'health_status: ' + health.status, id, {
-        name: container.name,
-        image: container.imageReference,
-        ...Object.fromEntries(Object.entries(asObject(container.config.Labels))
-          .filter((entry): entry is [string, string] => typeof entry[1] === 'string')
-          .map(([key, value]) => ['label:' + key, value])),
+    let previousStatus: ContainerHealthStatus | undefined;
+    let currentStatus: ContainerHealthStatus | undefined;
+    const updated = await this.containers.update(id, (latest) => {
+      if (!latest.state.running) {return latest;}
+      const previous = latest.state.health ?? initialHealth();
+      const failingStreak = passed ? 0 : inStartPeriod ? previous.failingStreak : previous.failingStreak + 1;
+      const health: ContainerHealth = {
+        status: passed
+          ? 'healthy'
+          : inStartPeriod
+            ? 'starting'
+            : failingStreak >= monitor.healthcheck.retries
+              ? 'unhealthy'
+              : previous.status,
+        failingStreak,
+        log: [...previous.log, { start: started, end: ended, exitCode: result.exitCode, output: result.output }].slice(-MAX_HEALTH_LOG_ENTRIES),
+        probeSucceeded: monitor.probeSucceeded,
+      };
+      previousStatus = previous.status;
+      currentStatus = health.status;
+      return { ...latest, state: { ...latest.state, health } };
+    });
+    if (!updated.state.running) {await this.stop(id); return;}
+    if (previousStatus !== undefined && currentStatus !== undefined && previousStatus !== currentStatus) {
+      this.events?.emit('container', 'health_status: ' + currentStatus, id, {
+        ...Object.fromEntries(Object.entries(asObject(updated.config.Labels))
+          .filter((entry): entry is [string, string] => typeof entry[1] === 'string')),
+        name: updated.name,
+        image: updated.imageReference,
       });
     }
     if (this.monitors.get(id) === monitor) {this.schedule(id, monitor, this.nextInterval(monitor));}
@@ -269,9 +286,9 @@ export class HealthcheckManager {
       try {process.kill(pid, 'SIGKILL');}
       catch (error) {if (!isMissingProcess(error)) {throw error;}}
     }
-    if (monitor.exited) {await Promise.race([monitor.exited, delay(250)]);}
+    if (monitor.exited) {await settleBeforeTimeout(monitor.exited, 250);}
     if (child.exitCode === null && child.signalCode === null) {child.kill('SIGKILL');}
-    if (monitor.exited) {await Promise.race([monitor.exited, delay(1_000)]);}
+    if (monitor.exited) {await settleBeforeTimeout(monitor.exited, 1_000);}
   }
 }
 

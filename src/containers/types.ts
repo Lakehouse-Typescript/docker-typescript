@@ -1,4 +1,4 @@
-import { type OciImageConfiguration } from '../images/types.js';
+import { type OciImageConfiguration, type StoredImage } from '../images/types.js';
 
 export type JsonObject = Record<string, unknown>;
 export type SwarmNetworkPeer = Readonly<{ nodeId: string; name: string; address: string }>;
@@ -68,6 +68,7 @@ export type ContainerNetwork = Readonly<{
   ipamPools?: readonly ContainerNetworkIPAMPool[];
   ipamAddresses?: readonly ContainerNetworkIPAMAddress[];
   rootless: boolean;
+  rootlessNamespace?: Readonly<{ pid: number; directory: string }>;
   namespacePath: string;
   ports: Readonly<Record<string, readonly Readonly<{ HostIp: string; HostPort: string }>[]>>;
   endpointId?: string;
@@ -143,7 +144,8 @@ export function defaultGatewayAttachment(
   endpoints: readonly ContainerNetworkEndpoint[],
   family: 4 | 6,
 ): ContainerNetworkEndpoint | undefined {
-  return defaultNetworkAttachment(endpoints.filter((endpoint) => family === 4 ? Boolean(endpoint.gateway) : Boolean(endpoint.ipv6Gateway)));
+  return defaultNetworkAttachment(endpoints.filter((endpoint) => !endpoint.internal
+    && (family === 4 ? Boolean(endpoint.gateway) : Boolean(endpoint.ipv6Gateway))));
 }
 
 export type ContainerMount = Readonly<{
@@ -191,6 +193,7 @@ export type ContainerState = Readonly<{
   finishedAt: string;
   restartCount?: number;
   manuallyStopped?: boolean;
+  restartAfterDaemonShutdown?: boolean;
   health?: ContainerHealth;
 }>;
 
@@ -198,9 +201,11 @@ export type StoredContainer = Readonly<{
   id: string;
   name: string;
   createdAt: string;
+  logPluginRead?: boolean;
   imageReference: string;
   imageId: string;
   imageConfig: OciImageConfiguration;
+  imageSnapshot?: StoredImage;
   path: string;
   args: readonly string[];
   config: JsonObject;
@@ -212,6 +217,7 @@ export type StoredContainer = Readonly<{
   swarmFileDirectory?: string;
   bundlePath: string;
   rootfsPath: string;
+  snapshotter?: 'containerd-native';
   stdoutPath: string;
   stderrPath: string;
   runtimeLogPath: string;

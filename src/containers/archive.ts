@@ -1,49 +1,68 @@
-import { createHash } from 'node:crypto';
-import { createReadStream, createWriteStream } from 'node:fs';
-import { lstat, mkdir, mkdtemp, readdir, readlink, rm } from 'node:fs/promises';
-import { dirname, join, posix, relative, resolve, sep } from 'node:path';
+import { createWriteStream, type Stats } from 'node:fs';
+import { lstat, mkdir, mkdtemp, readlink, realpath, rm } from 'node:fs/promises';
+import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import { spawn } from 'node:child_process';
-import { Readable } from 'node:stream';
+import { PassThrough, Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { ImageEngineError } from '../images/errors.js';
-import { type ImageStore } from '../images/store.js';
-import { prepareContainerRootfs } from './rootfs.js';
+import { applyArchiveOwnership, ownedTar, readOwnership, rootlessOwnership, writeOwnership, type Ownership } from '../images/root-ownership.js';
 import { type ContainerMount, type StoredContainer } from './types.js';
+
+export { containerFilesystemChanges, containerFilesystemSizes } from './diff.js';
 
 const MAX_ARCHIVE_INDEX_BYTES = 128 * 1024 * 1024;
 
 export type ContainerPathArchive = Readonly<{ source: Readable; finished: Promise<void> }>;
 
 export async function exportContainer(container: StoredContainer): Promise<ContainerPathArchive> {
-  return startTar(container.rootfsPath, ['.']);
+  return startTar(container.rootfsPath, container.rootfsPath, ['.']);
 }
 
-export async function getContainerPathArchive(container: StoredContainer, requestedPath: string): Promise<ContainerPathArchive> {
-  const resolved = await resolveContainerPath(container, requestedPath);
-  const info = await lstat(resolved.hostPath).catch((error: unknown) => {
-    if (isMissing(error)) {throw new ImageEngineError(404, 'Could not find the path ' + requestedPath + ' in the container');}
-    throw error;
-  });
-  if (resolved.containerPath === '/') {return startTar(container.rootfsPath, ['.']);}
-  const parent = dirname(resolved.hostPath);
-  const name = resolved.hostPath === parent ? '.' : resolved.containerPath === '/' ? '.' : posix.basename(resolved.containerPath);
-  return startTar(parent, [name], info.isSymbolicLink());
+export async function getContainerPathArchive(container: StoredContainer, requestedPath: string): Promise<ContainerPathArchive & Readonly<{ stat: string }>> {
+  const { resolved, info } = await statContainerPath(container, requestedPath);
+  const stat = await encodeContainerPathStat(requestedPath, resolved.hostPath, info);
+  const visiblePath = normalizedContainerPath(requestedPath);
+  let archive: ContainerPathArchive;
+  if (visiblePath === '/' || contentsOnlyPath(requestedPath)) {archive = await startTar(container.rootfsPath, resolved.hostPath, ['.']);}
+  else {
+    const name = posix.basename(visiblePath);
+    const parent = dirname(resolved.hostPath);
+    const hostName = basename(resolved.hostPath);
+    if (resolved.hostPath === container.rootfsPath || resolved.hostPath === parent) {
+      archive = await startTar(container.rootfsPath, resolved.hostPath, ['.'], false, name);
+    } else {
+      archive = await startTar(container.rootfsPath, parent, [hostName], info.isSymbolicLink(), hostName === name ? undefined : name);
+    }
+  }
+  return { ...archive, stat };
 }
 
 export async function containerPathStat(container: StoredContainer, requestedPath: string): Promise<string> {
+  const { resolved, info } = await statContainerPath(container, requestedPath);
+  return encodeContainerPathStat(requestedPath, resolved.hostPath, info);
+}
+
+async function encodeContainerPathStat(requestedPath: string, hostPath: string, info: Stats): Promise<string> {
+  const value = {
+    name: posix.basename(normalizedContainerPath(requestedPath)) || '/',
+    size: info.size,
+    mode: dockerFileMode(info),
+    mtime: info.mtime.toISOString(),
+    linkTarget: info.isSymbolicLink() ? await readlink(hostPath) : '',
+  };
+  return Buffer.from(JSON.stringify(value)).toString('base64');
+}
+
+async function statContainerPath(container: StoredContainer, requestedPath: string) {
   const resolved = await resolveContainerPath(container, requestedPath);
   const info = await lstat(resolved.hostPath).catch((error: unknown) => {
     if (isMissing(error)) {throw new ImageEngineError(404, 'Could not find the path ' + requestedPath + ' in the container');}
     throw error;
   });
-  const value = {
-    name: posix.basename(resolved.containerPath) || '/',
-    size: info.size,
-    mode: info.mode,
-    mtime: info.mtime.toISOString(),
-    ...(info.isSymbolicLink() ? { linkTarget: await readlink(resolved.hostPath) } : {}),
-  };
-  return Buffer.from(JSON.stringify(value)).toString('base64');
+  if ((contentsOnlyPath(requestedPath) || requestedPath.endsWith('/')) && !info.isDirectory()) {
+    throw new ImageEngineError(400, 'not a directory');
+  }
+  return { resolved, info };
 }
 
 export async function putContainerArchive(
@@ -92,51 +111,14 @@ export async function putContainerArchive(
     args.push('--same-permissions');
     if (copyUidGid && (process.getuid?.() ?? 1) === 0) {args.push('--same-owner');}
     else {args.push('--no-same-owner');}
+    let owners: Awaited<ReturnType<typeof readOwnership>> | undefined;
+    if (!mount && rootlessOwnership()) {
+      owners = await readOwnership(container.rootfsPath);
+      const prefix = relative(container.rootfsPath, resolved.hostPath).split(sep).join('/');
+      await applyArchiveOwnership(archive, owners, prefix, copyUidGid ? undefined : { uid: 0, gid: 0 });
+    }
     await runTar(args, 'Could not extract container archive');
-  } finally {
-    await rm(temporary, { recursive: true, force: true });
-  }
-}
-
-export async function containerFilesystemChanges(images: ImageStore, container: StoredContainer): Promise<readonly Readonly<{ Path: string; Kind: 0 | 1 | 2 }>[]> {
-  const temporary = await mkdtemp(join(images.dataRoot, '.container-diff-'));
-  const baseRoot = join(temporary, 'base');
-  try {
-    const image = await images.find(container.imageId);
-    await prepareContainerRootfs(images, image, baseRoot);
-    const [base, current] = await Promise.all([walkTree(baseRoot), walkTree(container.rootfsPath)]);
-    const changes: Array<Readonly<{ Path: string; Kind: 0 | 1 | 2 }>> = [];
-    const paths = new Set([...base.keys(), ...current.keys()]);
-    for (const path of [...paths].sort()) {
-      if (isMountedPath(path, container.mounts)) {continue;}
-      const left = base.get(path);
-      const right = current.get(path);
-      if (!left && right) {changes.push({ Path: '/' + path, Kind: 1 });}
-      else if (left && !right) {changes.push({ Path: '/' + path, Kind: 2 });}
-      else if (left && right && !sameEntry(left, right)) {changes.push({ Path: '/' + path, Kind: 0 });}
-    }
-    return changes;
-  } finally {
-    await rm(temporary, { recursive: true, force: true });
-  }
-}
-
-export async function containerFilesystemSizes(images: ImageStore, container: StoredContainer): Promise<Readonly<{ SizeRw: number; SizeRootFs: number }>> {
-  const temporary = await mkdtemp(join(images.dataRoot, '.container-size-'));
-  const baseRoot = join(temporary, 'base');
-  try {
-    const image = await images.find(container.imageId);
-    await prepareContainerRootfs(images, image, baseRoot);
-    const [base, current] = await Promise.all([walkTree(baseRoot), walkTree(container.rootfsPath)]);
-    let sizeRw = 0;
-    let sizeRootFs = 0;
-    for (const [path, entry] of current) {
-      if (isMountedPath(path, container.mounts) || entry.kind === 'directory') {continue;}
-      sizeRootFs += entry.size;
-      const original = base.get(path);
-      if (!original || !sameEntry(original, entry)) {sizeRw += entry.size;}
-    }
-    return { SizeRw: sizeRw, SizeRootFs: sizeRootFs };
+    if (owners) {await writeOwnership(container.rootfsPath, owners);}
   } finally {
     await rm(temporary, { recursive: true, force: true });
   }
@@ -149,25 +131,75 @@ async function resolveContainerPath(
 ): Promise<Readonly<{ containerPath: string; hostPath: string }>> {
   if (!requestedPath || requestedPath.includes('\0')) {throw new ImageEngineError(400, 'path must name a resource in the container');}
   if (requestedPath.split('/').some((part) => part === '..')) {throw new ImageEngineError(400, 'path escapes the container root filesystem');}
-  const containerPath = posix.normalize(requestedPath.startsWith('/') ? requestedPath : '/' + requestedPath);
-  const mount = deepestMount(containerPath, container.mounts);
-  let root = container.rootfsPath;
-  let path = containerPath.replace(/^\/+/, '');
-  if (mount && mount.type !== 'tmpfs' && mount.source.startsWith('/')) {
-    root = mount.source;
-    path = posix.relative(mount.destination, containerPath);
-  } else if (mount?.type === 'tmpfs' && container.state.running && container.state.pid > 0) {
-    root = '/proc/' + container.state.pid + '/root';
-    path = containerPath.replace(/^\/+/, '');
+  const roots = new Map<string, Promise<string>>();
+  const hostPathFor = async (path: string): Promise<string> => {
+    const mount = deepestMount(path, container.mounts);
+    let root = container.rootfsPath;
+    let relativePath = path.slice(1);
+    if (mount && mount.type !== 'tmpfs' && mount.source.startsWith('/')) {
+      let source = roots.get(mount.source);
+      if (!source) {
+        source = realpath(mount.source).catch((error: unknown) => {if (isMissing(error)) {return mount.source;} throw error;});
+        roots.set(mount.source, source);
+      }
+      root = await source;
+      relativePath = posix.relative(mount.destination, path);
+    } else if (mount?.type === 'tmpfs' && container.state.running && container.state.pid > 0) {
+      root = '/proc/' + container.state.pid + '/root';
+    }
+    const hostPath = relativePath ? resolve(root, relativePath) : root;
+    const within = relative(root, hostPath);
+    if (isAbsolute(within) || within === '..' || within.startsWith('..' + sep)) {
+      throw new ImageEngineError(400, 'path escapes the container root filesystem');
+    }
+    return hostPath;
+  };
+  const pending = normalizedContainerPath(requestedPath).split('/').filter(Boolean);
+  const parts: string[] = [];
+  const followFinal = requireDirectory || requestedPath.endsWith('/') || contentsOnlyPath(requestedPath);
+  let links = 0;
+  while (pending.length) {
+    const part = pending.shift()!;
+    if (!part || part === '.') {continue;}
+    if (part === '..') {parts.pop(); continue;}
+    const candidate = '/' + [...parts, part].join('/');
+    const path = await hostPathFor(candidate);
+    const info = await lstat(path).catch((error: unknown) => {if (isMissing(error)) {return undefined;} throw error;});
+    if (info?.isSymbolicLink() && (pending.length || followFinal)) {
+      if (++links > 40) {throw new ImageEngineError(400, 'too many symbolic links in container path');}
+      const target = await readlink(path);
+      if (target.startsWith('/')) {parts.length = 0;}
+      pending.unshift(...target.split('/'));
+      continue;
+    }
+    if (info && pending.length && !info.isDirectory()) {throw new ImageEngineError(400, 'path traverses a non-directory entry');}
+    parts.push(part);
   }
-  const hostPath = path ? resolve(root, path) : root;
-  if (hostPath !== root && !hostPath.startsWith(root + sep)) {throw new ImageEngineError(400, 'path escapes the container root filesystem');}
-  await ensureNoSymlinkParents(root, hostPath);
+  const containerPath = '/' + parts.join('/');
+  const hostPath = await hostPathFor(containerPath);
   if (requireDirectory) {
     const existing = await lstat(hostPath).catch((error: unknown) => {if (isMissing(error)) {return undefined;} throw error;});
     if (existing && (!existing.isDirectory() || existing.isSymbolicLink())) {throw new ImageEngineError(400, 'not a directory');}
   }
   return { containerPath, hostPath };
+}
+
+function normalizedContainerPath(path: string): string {return posix.normalize(path.startsWith('/') ? path : '/' + path);}
+function contentsOnlyPath(path: string): boolean {return /(?:^|\/)\.\/*$/.test(path);}
+
+function dockerFileMode(info: Stats): number {
+  // Docker's path stat uses Go's FileMode bits on the wire.
+  let mode = info.mode & 0o777;
+  if (info.mode & 0o4000) {mode |= 1 << 23;}
+  if (info.mode & 0o2000) {mode |= 1 << 22;}
+  if (info.mode & 0o1000) {mode |= 1 << 20;}
+  if (info.isDirectory()) {mode |= 1 << 31;}
+  else if (info.isSymbolicLink()) {mode |= 1 << 27;}
+  else if (info.isBlockDevice()) {mode |= 1 << 26;}
+  else if (info.isCharacterDevice()) {mode |= (1 << 26) | (1 << 21);}
+  else if (info.isFIFO()) {mode |= 1 << 25;}
+  else if (info.isSocket()) {mode |= 1 << 24;}
+  return mode >>> 0;
 }
 
 function deepestMount(path: string, mounts: readonly ContainerMount[]): ContainerMount | undefined {
@@ -215,17 +247,37 @@ async function listArchiveEntries(archive: string): Promise<Set<string>> {
   return result;
 }
 
-function startTar(directory: string, paths: readonly string[], symlink = false): ContainerPathArchive {
+async function startTar(root: string, directory: string, paths: readonly string[], symlink = false, rebase?: string): Promise<ContainerPathArchive> {
+  const prefix = relative(root, directory).split(sep).join('/');
+  const inRoot = !isAbsolute(prefix) && prefix !== '..' && !prefix.startsWith('../');
+  let owners: Ownership = inRoot ? await readOwnership(root) : new Map();
+  if (rebase && owners.size) {
+    const original = posix.join(prefix, paths[0] ?? '.');
+    const rebased: Ownership = new Map();
+    for (const [path, owner] of owners) {
+      if (original === '.') {rebased.set(posix.join(rebase, path), owner);}
+      else if (path === original || path.startsWith(original + '/')) {
+        rebased.set(posix.join(rebase, path.slice(original.length)), owner);
+      }
+    }
+    owners = rebased;
+  }
   const args = ['--create', '--file=-', '--directory=' + directory, '--numeric-owner'];
+  if (rootlessOwnership()) {args.push('--owner=0', '--group=0');}
   if (symlink) {args.push('--no-recursion');}
+  if (rebase) {
+    const replacement = rebase.replace(/[\\&|]/g, '\\$&');
+    args.push('--transform=flags=rh;s|^[^/]*|' + replacement + '|');
+  }
   args.push('--', ...paths);
   const child = spawn('tar', args, { stdio: ['ignore', 'pipe', 'pipe'] });
+  const source = child.stdout!.pipe(new PassThrough());
   const errors: Buffer[] = [];
   child.stderr?.on('data', (chunk: Buffer) => errors.push(Buffer.from(chunk)));
   const finished = waitForChild(child).then((code) => {
     if (code !== 0) {throw new ImageEngineError(500, Buffer.concat(errors).toString('utf8').trim() || 'Could not archive container filesystem');}
   });
-  return { source: child.stdout!, finished };
+  return { source: ownedTar(source, owners, rebase ? '' : prefix), finished };
 }
 
 async function runTar(args: readonly string[], failureMessage: string): Promise<void> {
@@ -234,50 +286,6 @@ async function runTar(args: readonly string[], failureMessage: string): Promise<
   child.stderr?.on('data', (chunk: Buffer) => errors.push(Buffer.from(chunk)));
   const code = await waitForChild(child);
   if (code !== 0) {throw new ImageEngineError(400, Buffer.concat(errors).toString('utf8').trim() || failureMessage);}
-}
-
-async function walkTree(root: string, directory = ''): Promise<Map<string, EntrySnapshot>> {
-  const result = new Map<string, EntrySnapshot>();
-  const current = directory ? join(root, directory) : root;
-  for (const entry of await readdir(current, { withFileTypes: true })) {
-    const relativePath = directory ? join(directory, entry.name) : entry.name;
-    const path = join(root, relativePath);
-    const info = await lstat(path);
-    const snapshot: EntrySnapshot = {
-      kind: info.isDirectory() ? 'directory' : info.isFile() ? 'file' : info.isSymbolicLink() ? 'symlink'
-        : info.isFIFO() ? 'fifo' : info.isCharacterDevice() ? 'character' : info.isBlockDevice() ? 'block' : 'other',
-      mode: info.mode & 0o7777,
-      size: info.size,
-      mtime: info.mtimeMs,
-      ...(info.isSymbolicLink() ? { link: await readlink(path) } : {}),
-      ...(info.isFile() ? { digest: await fileDigest(path) } : {}),
-    };
-    result.set(relativePath.split(sep).join('/'), snapshot);
-    if (info.isDirectory() && !info.isSymbolicLink()) {
-      const children = await walkTree(root, relativePath);
-      for (const [childPath, child] of children) {result.set(childPath, child);}
-    }
-  }
-  return result;
-}
-
-type EntrySnapshot = Readonly<{ kind: string; mode: number; size: number; mtime: number; digest?: string; link?: string }>;
-
-async function fileDigest(path: string): Promise<string> {
-  const hash = createHash('sha256');
-  for await (const chunk of createReadStream(path)) {hash.update(chunk);}
-  return hash.digest('hex');
-}
-
-function sameEntry(left: EntrySnapshot, right: EntrySnapshot): boolean {
-  if (left.kind !== right.kind || left.mode !== right.mode) {return false;}
-  if (left.kind === 'directory') {return true;}
-  return left.size === right.size && left.mtime === right.mtime && left.digest === right.digest && left.link === right.link;
-}
-
-function isMountedPath(path: string, mounts: readonly ContainerMount[]): boolean {
-  const target = '/' + path;
-  return mounts.some((mount) => target === mount.destination || target.startsWith(mount.destination.replace(/\/$/, '') + '/'));
 }
 
 function waitForChild(child: ReturnType<typeof spawn>): Promise<number> {

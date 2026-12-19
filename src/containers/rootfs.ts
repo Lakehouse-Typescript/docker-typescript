@@ -1,15 +1,19 @@
 import { createReadStream, type Stats } from 'node:fs';
-import { chmod, chown, copyFile, lstat, mkdir, mkdtemp, readlink, readdir, realpath, rename, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
+import { chmod, chown, copyFile, lchown, link, lstat, lutimes, mkdir, mkdtemp, readlink, readdir, realpath, rename, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { spawn } from 'node:child_process';
 import { createGunzip } from 'node:zlib';
 import { pipeline } from 'node:stream/promises';
 import { type Readable } from 'node:stream';
 import { ImageEngineError } from '../images/errors.js';
+import { normalizeDigest } from '../images/reference.js';
 import { type ImageStore } from '../images/store.js';
 import { type OciDescriptor, type StoredImage } from '../images/types.js';
+import { copyExtendedAttributes } from './xattrs.js';
+import { applyLayerOwnership, copyOwnership, hasOwnership, readOwnership, removeOwnership, removeOwnershipFile,
+  rootlessOwnership, setOwnership, writeOwnership, type Ownership } from '../images/root-ownership.js';
 
-type RootfsOptions = Readonly<{ tarBinary?: string; zstdBinary?: string }>;
+type RootfsOptions = Readonly<{ tarBinary?: string; zstdBinary?: string; containerId?: string }>;
 const rootfsLocks = new Map<string, Promise<void>>();
 
 export async function prepareContainerRootfs(
@@ -18,10 +22,22 @@ export async function prepareContainerRootfs(
   destination: string,
   options: RootfsOptions = {},
 ): Promise<void> {
-  const cacheDirectory = await ensureImageRootfsCache(images, image, options);
   await mkdir(dirname(destination), { recursive: true, mode: 0o700 });
   await rm(destination, { recursive: true, force: true });
-  await copyTree(cacheDirectory, destination);
+  await removeOwnershipFile(destination);
+  const copyRootfs = async (source: string): Promise<void> => {
+    await copyTree(source, destination);
+    await copyOwnership(source, destination);
+  };
+  if (images.snapshotter && options.containerId) {
+    await images.withBlobTransaction(() => images.snapshotter!.createContainerRootfs(images, image, destination, options.containerId!));
+    if (rootlessOwnership()) {await writeOwnership(destination, await imageOwnership(images, image, options));}
+  } else if (images.snapshotter && image.config.rootfs?.diff_ids.length) {
+    await images.withBlobTransaction(() => images.snapshotter!.withRootfs(images, image, copyRootfs));
+    if (rootlessOwnership()) {await writeOwnership(destination, await imageOwnership(images, image, options));}
+  } else {
+    await copyRootfs(await ensureImageRootfsCache(images, image, options));
+  }
   const volumes = image.config.config?.['Volumes'];
   if (isRecord(volumes)) {
     for (const volumePath of Object.keys(volumes)) {
@@ -31,6 +47,14 @@ export async function prepareContainerRootfs(
       await mkdir(target, { recursive: true, mode: 0o755 });
     }
   }
+}
+
+async function imageOwnership(images: ImageStore, image: StoredImage, options: RootfsOptions): Promise<Ownership> {
+  const owners: Ownership = new Map();
+  for (const layer of image.manifest.layers) {
+    await applyLayerOwnership(images.blobPath(layer.digest), layer.mediaType, owners, options.zstdBinary);
+  }
+  return owners;
 }
 
 export async function resolveImageRootfsSubpath(
@@ -43,14 +67,29 @@ export async function resolveImageRootfsSubpath(
     throw new ImageEngineError(400, 'Image mount Subpath must be relative and cannot contain back traversals');
   }
   const cacheDirectory = await ensureImageRootfsCache(images, image, options);
-  const target = safeRootPath(cacheDirectory, subpath || '.');
   try {
-    const [root, resolvedTarget] = await Promise.all([realpath(cacheDirectory), realpath(target)]);
-    const fromRoot = relative(root, resolvedTarget);
-    if (fromRoot === '..' || fromRoot.startsWith('..' + sep) || resolve(resolvedTarget) !== resolvedTarget) {
-      throw new ImageEngineError(400, 'Image mount Subpath resolves outside the image root filesystem');
+    const root = await realpath(cacheDirectory);
+    const pending = subpath.split('/').filter(Boolean);
+    const parts: string[] = [];
+    let links = 0;
+    while (pending.length) {
+      const part = pending.shift()!;
+      if (part === '.') {continue;}
+      if (part === '..') {parts.pop(); continue;}
+      parts.push(part);
+      const target = join(root, ...parts);
+      const info = await lstat(target);
+      if (info.isSymbolicLink()) {
+        if (++links > 40) {throw new ImageEngineError(400, 'Image mount Subpath contains too many symbolic links');}
+        const link = await readlink(target);
+        parts.pop();
+        if (link.startsWith('/')) {parts.length = 0;}
+        pending.unshift(...link.split('/').filter(Boolean));
+      } else if (pending.length && !info.isDirectory()) {
+        throw new ImageEngineError(400, 'Image mount Subpath traverses a non-directory');
+      }
     }
-    return resolvedTarget;
+    return join(root, ...parts);
   } catch (error) {
     if (isMissingFile(error)) {throw new ImageEngineError(400, 'Image mount Subpath does not exist: ' + subpath);}
     throw error;
@@ -58,14 +97,8 @@ export async function resolveImageRootfsSubpath(
 }
 
 async function ensureImageRootfsCache(images: ImageStore, image: StoredImage, options: RootfsOptions): Promise<string> {
-  const cacheDirectory = join(images.dataRoot, 'image-rootfs', image.manifestDigest.replace(':', '-'));
-  const previous = rootfsLocks.get(cacheDirectory) ?? Promise.resolve();
-  let release = (): void => undefined;
-  const lock = new Promise<void>((resolveLock) => {release = resolveLock;});
-  const queued = previous.then(() => lock);
-  rootfsLocks.set(cacheDirectory, queued);
-  await previous;
-  try {
+  const cacheDirectory = join(images.dataRoot, 'image-rootfs-v2', image.manifestDigest.replace(':', '-'));
+  return images.withBlobTransaction(() => withRootfsCacheLock(cacheDirectory, async () => {
     if (!await exists(cacheDirectory)) {
       const tempDirectory = await mkdtemp(join(images.dataRoot, '.unpack-'));
       const unpackedRoot = join(tempDirectory, 'rootfs');
@@ -77,14 +110,40 @@ async function ensureImageRootfsCache(images: ImageStore, image: StoredImage, op
           }
           await applyLayer(images, layer, unpackedRoot, tempDirectory, options);
         }
+        const owners = rootlessOwnership() ? await imageOwnership(images, image, options) : undefined;
         await mkdir(dirname(cacheDirectory), { recursive: true, mode: 0o700 });
         await rename(unpackedRoot, cacheDirectory);
+        if (owners) {await writeOwnership(cacheDirectory, owners);}
       } finally {
         await rm(tempDirectory, { recursive: true, force: true });
       }
+    } else if (rootlessOwnership() && !await hasOwnership(cacheDirectory)) {
+      await writeOwnership(cacheDirectory, await imageOwnership(images, image, options));
     }
     return cacheDirectory;
-  } finally {
+  }));
+}
+
+export async function removeImageRootfsCacheIfUnused(images: ImageStore, manifestDigest: string): Promise<void> {
+  const normalized = normalizeDigest(manifestDigest);
+  const cacheDirectory = join(images.dataRoot, 'image-rootfs-v2', normalized.replace(':', '-'));
+  await withRootfsCacheLock(cacheDirectory, async () => {
+    if ((await images.retainedManifestDigests()).has(normalized)) {return;}
+    await rm(cacheDirectory, { recursive: true, force: true });
+    await removeOwnershipFile(cacheDirectory);
+    await rm(join(images.dataRoot, 'image-rootfs', normalized.replace(':', '-')), { recursive: true, force: true });
+  });
+}
+
+async function withRootfsCacheLock<T>(cacheDirectory: string, operation: () => Promise<T>): Promise<T> {
+  const previous = rootfsLocks.get(cacheDirectory) ?? Promise.resolve();
+  let release = (): void => undefined;
+  const lock = new Promise<void>((resolveLock) => {release = resolveLock;});
+  const queued = previous.then(() => lock);
+  rootfsLocks.set(cacheDirectory, queued);
+  await previous;
+  try {return await operation();}
+  finally {
     release();
     if (rootfsLocks.get(cacheDirectory) === queued) {rootfsLocks.delete(cacheDirectory);}
   }
@@ -97,7 +156,9 @@ export async function ensureRootfsDestination(rootfs: string, destination: strin
   const parent = dirname(relativePath);
   await ensureSafeParents(rootfs, parent);
   const existing = await lstatOrUndefined(target);
-  if (existing && (directory ? !existing.isDirectory() || existing.isSymbolicLink() : existing.isDirectory())) {
+  if (existing && (directory
+    ? !existing.isDirectory() || existing.isSymbolicLink()
+    : !existing.isFile() || existing.isSymbolicLink())) {
     await rm(target, { recursive: true, force: true });
   }
   if (directory) {
@@ -127,10 +188,43 @@ async function applyLayer(
   }
 }
 
+export async function unpackImageLayer(images: ImageStore, descriptor: OciDescriptor, destination: string): Promise<void> {
+  if (!await images.hasBlob(descriptor.digest, descriptor.size)) {
+    throw new ImageEngineError(500, 'Image layer is missing from local storage: ' + descriptor.digest);
+  }
+  await mkdir(destination, { recursive: true });
+  await extractLayer(images.blobPath(descriptor.digest), destination, descriptor.mediaType, {});
+  if (rootlessOwnership()) {
+    const owners: Ownership = new Map();
+    await applyLayerOwnership(images.blobPath(descriptor.digest), descriptor.mediaType, owners);
+    await writeOwnership(destination, owners);
+  }
+}
+
+export async function applyImageLayerContents(layerDirectory: string, rootfs: string): Promise<void> {
+  const owners = rootlessOwnership() && await hasOwnership(layerDirectory) ? await readOwnership(rootfs) : undefined;
+  const layerOwners = owners ? await readOwnership(layerDirectory) : undefined;
+  if (owners && layerOwners) {
+    await walk(layerDirectory, async (_source, path, item) => {
+      const name = basename(path);
+      const parent = dirname(path) === '.' ? '' : dirname(path);
+      if (item.isFile() && name === '.wh..wh..opq') {removeOwnership(owners, parent, true);}
+      else if (item.isFile() && name.startsWith('.wh.')) {removeOwnership(owners, join(parent, name.slice(4)));}
+    });
+    await walk(layerDirectory, async (_source, path, item) => {
+      if (!basename(path).startsWith('.wh.')) {setOwnership(owners, path, layerOwners.get(path) ?? { uid: 0, gid: 0 }, item.isDirectory());}
+    });
+  }
+  await applyWhiteouts(layerDirectory, rootfs);
+  await mergeDirectory(layerDirectory, rootfs);
+  if (owners) {await writeOwnership(rootfs, owners);}
+}
+
 async function extractLayer(blobPath: string, destination: string, mediaType: string, options: RootfsOptions): Promise<void> {
   const tar = spawn(options.tarBinary ?? 'tar', [
     '--extract', '--file=-', '--directory', destination, '--numeric-owner',
-    '--same-permissions', '--delay-directory-restore', '--warning=no-unknown-keyword',
+    '--same-permissions', '--delay-directory-restore', '--ignore-zeros', '--warning=no-unknown-keyword',
+    '--xattrs', '--xattrs-include=*', '--acls', '--selinux',
   ], { stdio: ['pipe', 'ignore', 'pipe'] });
   const tarStderr = capture(tar.stderr);
   const tarClosed = waitForChild(tar, 'tar');
@@ -174,16 +268,19 @@ async function applyWhiteouts(layerRoot: string, rootfs: string): Promise<void> 
 
   for (const directory of opaqueDirectories) {
     const target = safeRootPath(rootfs, directory);
+    await ensureSafeParents(rootfs, directory);
     await removeDirectoryContents(target);
   }
   for (const whiteout of whiteouts) {
     const target = safeRootPath(rootfs, whiteout);
+    await ensureSafeParents(rootfs, dirname(whiteout));
     await rm(target, { recursive: true, force: true });
   }
 }
 
 async function mergeDirectory(sourceRoot: string, destinationRoot: string): Promise<void> {
   const directories: Array<Readonly<{ source: string; relativePath: string }>> = [];
+  const hardlinks = new Map<string, string>();
   await walk(sourceRoot, async (source, relativePath, item) => {
     const name = basename(relativePath);
     if (name.startsWith('.wh.')) {return;}
@@ -203,12 +300,20 @@ async function mergeDirectory(sourceRoot: string, destinationRoot: string): Prom
     if (existing) {await rm(destination, { recursive: true, force: true });}
     if (item.isSymbolicLink()) {
       await symlink(await readlink(source), destination);
+      if (process.getuid?.() === 0) {await lchown(destination, item.uid, item.gid);}
+      await lutimes(destination, item.atime, item.mtime);
       return;
     }
     if (item.isFile()) {
-      await copyFile(source, destination);
-      await chmod(destination, item.mode & 0o7777);
+      const key = item.nlink > 1 ? item.dev + ':' + item.ino : undefined;
+      const previous = key ? hardlinks.get(key) : undefined;
+      if (previous) {await link(previous, destination);}
+      else {
+        await copyFile(source, destination);
+        if (key) {hardlinks.set(key, destination);}
+      }
       if (process.getuid?.() === 0) {await chown(destination, item.uid, item.gid);}
+      await chmod(destination, item.mode & 0o7777);
       await utimes(destination, item.atime, item.mtime);
       return;
     }
@@ -228,10 +333,11 @@ async function mergeDirectory(sourceRoot: string, destinationRoot: string): Prom
   for (const directory of directories.reverse()) {
     const target = safeRootPath(destinationRoot, directory.relativePath);
     const metadata = await stat(directory.source);
-    await chmod(target, metadata.mode & 0o7777);
     if (process.getuid?.() === 0) {await chown(target, metadata.uid, metadata.gid);}
+    await chmod(target, metadata.mode & 0o7777);
     await utimes(target, metadata.atime, metadata.mtime);
   }
+  await copyExtendedAttributes(sourceRoot, destinationRoot);
 }
 
 async function walk(
@@ -253,25 +359,8 @@ async function walk(
 }
 
 async function copyTree(source: string, destination: string): Promise<void> {
-  const sourceStat = await lstat(source);
-  await mkdir(destination, { recursive: true, mode: sourceStat.mode & 0o7777 });
-  for (const entry of await readdir(source, { withFileTypes: true })) {
-    const from = join(source, entry.name);
-    const to = join(destination, entry.name);
-    const info = await lstat(from);
-    if (info.isDirectory()) {
-      await copyTree(from, to);
-      await chmod(to, info.mode & 0o7777);
-      if (process.getuid?.() === 0) {await chown(to, info.uid, info.gid);}
-      await utimes(to, info.atime, info.mtime);
-    } else if (info.isSymbolicLink()) {
-      await symlink(await readlink(from), to);
-    } else if (info.isFile()) {
-      await copyFile(from, to);
-      await chmod(to, info.mode & 0o7777);
-      if (process.getuid?.() === 0) {await chown(to, info.uid, info.gid);}
-    }
-  }
+  await mkdir(destination, { recursive: true });
+  await runSimpleCommand('cp', ['-a', '--reflink=auto', '--', source + '/.', destination]);
 }
 
 async function ensureSafeParents(root: string, relativeDirectory: string): Promise<void> {

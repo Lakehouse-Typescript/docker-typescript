@@ -7,7 +7,8 @@ import { isDeepStrictEqual } from 'node:util';
 import { ImageEngineError } from '../images/errors.js';
 import { defaultNetworkAttachment, networkAttachments, overlayVxlanInterfaceName, type ContainerNetwork, type ContainerNetworkEndpoint, type ContainerNetworkIPAMAddress, type ContainerNetworkIPAMPool, type JsonObject, type StoredContainer, type SwarmNetworkPeer } from './types.js';
 import { ContainerStore, isJsonObject } from './store.js';
-import { ensureSwarmNetworkBridge, stopRootlessNetwork } from './network-hook.js';
+import { ensureSwarmNetworkBridge, hostVethName, removeRootlessBridge, removeSharedPortBindings, runNetworkCommand as runHookNetworkCommand, stopRootlessNetwork } from './network-hook.js';
+import { RootlessNamespaceManager } from './rootless-namespace.js';
 
 type PortBinding = Readonly<{ HostIp: string; HostPort: string }>;
 type LeaseFile = Readonly<{ addresses: readonly string[] }>;
@@ -65,6 +66,7 @@ export interface NetworkPluginClient {
 }
 
 export class NetworkManager {
+  private readonly rootlessNamespaces: RootlessNamespaceManager;
   private readonly leasePath: string;
   private readonly recordsDirectory: string;
   private writeQueue: Promise<void> = Promise.resolve();
@@ -72,6 +74,7 @@ export class NetworkManager {
   private pluginClient: NetworkPluginClient | undefined;
 
   constructor(private readonly containers: ContainerStore, private readonly ipv6 = false) {
+    this.rootlessNamespaces = new RootlessNamespaceManager(containers.dataRoot);
     const networksDirectory = join(containers.dataRoot, 'networks');
     this.leasePath = join(networksDirectory, 'leases.json');
     this.recordsDirectory = join(networksDirectory, 'records');
@@ -145,7 +148,7 @@ export class NetworkManager {
     if (!isJsonObject(value)) {throw new ImageEngineError(400, 'Network configuration must be a JSON object');}
     const name = stringValue(value, 'Name');
     if (!name || !/^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(name)) {throw new ImageEngineError(400, 'Network Name must be a valid network name');}
-    if (value.ConfigOnly !== undefined && typeof value.ConfigOnly !== 'boolean') {
+    if (value.ConfigOnly != null && typeof value.ConfigOnly !== 'boolean') {
       throw new ImageEngineError(400, 'Network ConfigOnly must be a boolean');
     }
     const configOnly = booleanValue(value, 'ConfigOnly', false);
@@ -153,18 +156,18 @@ export class NetworkManager {
       throw new ImageEngineError(400, 'Network ConfigFrom must be an object');
     }
     const configFromValue = asObject(value.ConfigFrom);
-    if (configFromValue.Network !== undefined && typeof configFromValue.Network !== 'string') {
+    if (configFromValue.Network != null && typeof configFromValue.Network !== 'string') {
       throw new ImageEngineError(400, 'Network ConfigFrom.Network must be a string');
     }
     const configFromName = stringValue(configFromValue, 'Network') || undefined;
     for (const field of ['EnableIPv4', 'EnableIPv6', 'Internal', 'Attachable', 'Ingress'] as const) {
-      if (value[field] !== undefined && typeof value[field] !== 'boolean') {
+      if (value[field] != null && typeof value[field] !== 'boolean') {
         throw new ImageEngineError(400, 'Network ' + field + ' must be a boolean');
       }
     }
-    let driver = configOnly ? 'null' : stringValue(value, 'Driver') ?? 'bridge';
+    let driver = configOnly ? 'null' : stringValue(value, 'Driver') || 'bridge';
     const rawScope = stringValue(value, 'Scope');
-    if (value.Scope !== undefined && typeof value.Scope !== 'string') {throw new ImageEngineError(400, 'Network Scope must be a string');}
+    if (value.Scope != null && typeof value.Scope !== 'string') {throw new ImageEngineError(400, 'Network Scope must be a string');}
     if (rawScope && !['local', 'swarm', 'global'].includes(rawScope)) {
       throw new ImageEngineError(400, 'Network Scope must be local or swarm');
     }
@@ -222,7 +225,6 @@ export class NetworkManager {
     const enableIPv4 = inherited?.enableIPv4 ?? booleanValue(value, 'EnableIPv4', true);
     const enableIPv6 = inherited?.enableIPv6 ?? booleanValue(value, 'EnableIPv6', false);
     if (!enableIPv4 && !enableIPv6) {throw new ImageEngineError(400, 'Networks must enable IPv4 or IPv6');}
-    if (!configOnly && (process.getuid?.() ?? 0) !== 0 && enableIPv6) {throw new ImageEngineError(501, 'IPv6 networks require a rootful daemon');}
     const ingress = booleanValue(value, 'Ingress', false);
     if (ingress && driver !== 'overlay') {
       throw new ImageEngineError(400, 'Ingress networks require the overlay driver');
@@ -240,10 +242,10 @@ export class NetworkManager {
     if (driver === 'overlay' && /^(?:true|1)$/i.test(requestedOptions.encrypted ?? '')) {
       throw new ImageEngineError(501, 'Encrypted overlay networks are not available');
     }
-    const requestedIpamDriver = stringValue(asObject(value.IPAM), 'Driver') ?? 'default';
+    const requestedIpamDriver = stringValue(asObject(value.IPAM), 'Driver') || 'default';
     if (requestedIpamDriver !== 'default') {throw new ImageEngineError(501, 'Only the default IPAM driver is available');}
     const requestedIpam = asObject(value.IPAM);
-    if (requestedIpam.Config !== undefined && !Array.isArray(requestedIpam.Config)) {
+    if (requestedIpam.Config != null && !Array.isArray(requestedIpam.Config)) {
       throw new ImageEngineError(400, 'IPAM Config must be an array');
     }
     const requestedIpamConfigs = Array.isArray(requestedIpam.Config) ? requestedIpam.Config : [];
@@ -288,6 +290,12 @@ export class NetworkManager {
       }
       for (let index = 0; index < pools.length; index += 1) {
         const pool = pools[index]!;
+        if (!configOnly && (process.getuid?.() ?? 0) !== 0 && ipamPoolsOverlap(pool, {
+          family: pool.family, subnet: pool.family === 4 ? '10.0.2.0/24' : 'fd00::/64',
+          gateway: '', prefixLength: pool.family === 4 ? 24 : 64, auxiliaryAddresses: {},
+        })) {
+          throw new ImageEngineError(409, 'IPAM subnet overlaps the rootless network transport');
+        }
         if (pools.slice(index + 1).some((other) => ipamPoolsOverlap(pool, other))) {
           throw new ImageEngineError(400, 'IPAM pools on the same network cannot overlap');
         }
@@ -592,7 +600,7 @@ export class NetworkManager {
         for (const family of [4, 6] as const) {
           const matching = backends.filter((address) => isIP(address) === family);
           for (const backend of matching) {allowedBackends.get(family)!.add(backend);}
-          appendSwarmDnatRules(rules.get(family)!, ['-p', protocol, '--dport', String(target.publishedPort)], matching, target.targetPort);
+          appendSwarmDnatRules(rules.get(family)!, ['-m', 'addrtype', '--dst-type', 'LOCAL', '-p', protocol, '--dport', String(target.publishedPort)], matching, target.targetPort);
         }
       }
     }
@@ -637,6 +645,11 @@ export class NetworkManager {
       }
       await rm(this.recordPath(network.id), { force: true });
       await rm(join(this.recordsDirectory, network.id + '.leases.json'), { force: true });
+      if ((process.getuid?.() ?? 0) !== 0 && network.driver === 'bridge') {
+        const namespace = await this.rootlessNamespaces.current();
+        if (namespace) {await removeRootlessBridge(networkRecordEndpoint(network), namespace.pid);}
+        return;
+      }
       for (const target of network.routingTargets ?? []) {
         if (target.virtualIP && isIP(target.virtualIP) === 4) {
           await runQuietly('ip', ['address', 'del', target.virtualIP + '/32', 'dev', network.bridgeName]);
@@ -712,56 +725,15 @@ export class NetworkManager {
     const network = await this.findNetwork(reference);
     if (network.configOnly) {throw new ImageEngineError(403, 'Cannot create an endpoint on a configuration-only network');}
     if (!isJsonObject(config)) {throw new ImageEngineError(400, 'EndpointConfig must be a JSON object');}
-    if ((process.getuid?.() ?? 0) !== 0) {
-      if (network.driver !== 'bridge') {throw new ImageEngineError(501, 'This network driver requires a rootful daemon');}
-      if (network.name !== 'bridge') {throw new ImageEngineError(501, 'User-defined bridge networks require a rootful daemon');}
-      if (interfaceName !== 'eth0') {throw new ImageEngineError(501, 'Multiple bridge network attachments require a rootful daemon');}
-      if (config.Aliases !== undefined && (!Array.isArray(config.Aliases) || !config.Aliases.every((alias) => typeof alias === 'string'))) {
-        throw new ImageEngineError(400, 'EndpointConfig.Aliases must be an array of strings');
-      }
-      const ipamConfig = asObject(config.IPAMConfig);
-      if (stringValue(ipamConfig, 'IPv4Address') || stringValue(ipamConfig, 'IPv6Address')) {
-        throw new ImageEngineError(501, 'Static addresses are not available with rootless networking');
-      }
-      const requestedMacAddress = stringValue(config, 'MacAddress') ?? '';
-      if (requestedMacAddress && !/^(?:[0-9a-f]{2}:){5}[0-9a-f]{2}$/i.test(requestedMacAddress)) {
-        throw new ImageEngineError(400, 'EndpointConfig.MacAddress must be a six-byte MAC address');
-      }
-      if (requestedMacAddress) {throw new ImageEngineError(501, 'Static MAC addresses are not available with rootless networking');}
-      const ports = Object.keys(existingPorts).length > 0
-        ? existingPorts
-        : await normalizePortBindings(containerConfig, hostConfig);
-      const rootlessIPv6 = network.enableIPv6 ? {
-        ipv6Address: 'fd00::100',
-        ipv6Gateway: network.gateway6 ?? 'fd00::2',
-        ipv6PrefixLength: network.prefixLength6 ?? 64,
-        ipv6Subnet: network.subnet6 ?? 'fd00::/64',
-      } : {};
-      return {
-        endpointId: randomUUID().replaceAll('-', ''),
-        interfaceName,
-        aliases: stringArray(config, 'Aliases'),
-        links: endpointLinks(config),
-        gatewayPriority: endpointGatewayPriority(config),
-        networkName: network.name,
-        internal: network.internal,
-        ipAddress: '10.0.2.100',
-        ...rootlessIPv6,
-        gateway: '10.0.2.2',
-        prefixLength: 24,
-        networkId: network.id,
-        macAddress: '02:42:0a:00:02:64',
-        bridgeName: '',
-        subnet: '10.0.2.0/24',
-        rootless: true,
-        ports,
-      };
+    const rootless = (process.getuid?.() ?? 0) !== 0;
+    if (rootless && network.driver !== 'bridge') {
+      throw new ImageEngineError(501, 'This network driver requires a rootful daemon');
     }
     if (network.driver !== 'bridge' && network.driver !== 'overlay' && !this.pluginClient) {
       throw new ImageEngineError(501, 'Network driver plugins are not available');
     }
     if (!/^eth(?:0|[1-9][0-9]*)$/.test(interfaceName)) {throw new ImageEngineError(400, 'Network interface name is invalid');}
-    if (config.Aliases !== undefined && (!Array.isArray(config.Aliases) || !config.Aliases.every((alias) => typeof alias === 'string'))) {
+    if (config.Aliases != null && (!Array.isArray(config.Aliases) || !config.Aliases.every((alias) => typeof alias === 'string'))) {
       throw new ImageEngineError(400, 'EndpointConfig.Aliases must be an array of strings');
     }
     const links = endpointLinks(config);
@@ -836,7 +808,7 @@ export class NetworkManager {
         ipv6Subnet: primaryIPv6?.subnet ?? network.subnet6 ?? '',
         ipamPools: pools,
         ipamAddresses,
-        rootless: false,
+        rootless,
         ports: {},
       };
       if (builtinDriver) {return endpoint;}
@@ -878,7 +850,7 @@ export class NetworkManager {
       });
     }
     const addresses = new Set(endpointIPAMAddresses(endpoint));
-    if (endpoint.rootless || addresses.size === 0) {return;}
+    if ((endpoint.rootless && !endpoint.bridgeName) || addresses.size === 0) {return;}
     await this.withWriteLock(async () => {
       const leases = await this.readLeases(endpoint.networkId);
       await this.writeLeases(endpoint.networkId, { addresses: leases.addresses.filter((address) => !addresses.has(address)) });
@@ -895,7 +867,7 @@ export class NetworkManager {
   ): Promise<ContainerNetwork> {
     const endpointConfigs = asObject(networkingConfig.EndpointsConfig);
     const endpointNames = Object.keys(endpointConfigs);
-    const requested = stringValue(hostConfig, 'NetworkMode') ?? (booleanValue(config, 'NetworkDisabled', false) ? 'none' : 'bridge');
+    const requested = stringValue(hostConfig, 'NetworkMode') || (booleanValue(config, 'NetworkDisabled', false) ? 'none' : 'bridge');
     if (requested === 'host') {
       if (endpointNames.length > 0) {throw new ImageEngineError(400, 'Network endpoints cannot be configured with host networking');}
       return emptyNetwork('host');
@@ -928,13 +900,12 @@ export class NetworkManager {
       }
     }
     const configs = endpointReferences.map((reference) => ({
-      reference,
+      reference: reference === 'default' ? 'bridge' : reference,
       config: asObject(endpointConfigs[reference]),
     }));
     configs.sort((left, right) => endpointGatewayPriority(right.config) - endpointGatewayPriority(left.config)
       || (left.reference < right.reference ? -1 : left.reference > right.reference ? 1 : 0));
     const rootless = (process.getuid?.() ?? 0) !== 0;
-    if (rootless && configs.length > 1) {throw new ImageEngineError(501, 'Multiple bridge network attachments require a rootful daemon');}
     for (const endpoint of configs) {
       const record = await this.findNetwork(endpoint.reference);
       if (record.configOnly) {throw new ImageEngineError(403, 'Cannot create an endpoint on a configuration-only network');}
@@ -944,56 +915,11 @@ export class NetworkManager {
       if (record.driver !== 'bridge' && record.driver !== 'overlay') {
         if (rootless) {throw new ImageEngineError(501, 'Network driver plugins require a rootful daemon');}
         if (!this.pluginClient) {throw new ImageEngineError(501, 'Network driver plugins are not available');}
-      } else if (rootless && record.name !== 'bridge') {
-        throw new ImageEngineError(501, 'User-defined bridge networks require a rootful daemon');
+      } else if (rootless && record.driver !== 'bridge') {
+        throw new ImageEngineError(501, 'This network driver requires a rootful daemon');
       }
     }
     const portBindings = await normalizePortBindings(config, hostConfig);
-    if (rootless) {
-      const { config: endpointConfig } = configs[0]!;
-      const record = await this.findNetwork(configs[0]!.reference);
-      if (endpointConfig.Aliases !== undefined && (!Array.isArray(endpointConfig.Aliases) || !endpointConfig.Aliases.every((alias) => typeof alias === 'string'))) {
-        throw new ImageEngineError(400, 'EndpointConfig.Aliases must be an array of strings');
-      }
-      const links = endpointLinks(endpointConfig);
-      const ipamConfig = asObject(endpointConfig.IPAMConfig);
-      if (stringValue(ipamConfig, 'IPv4Address') || stringValue(ipamConfig, 'IPv6Address')) {
-        throw new ImageEngineError(501, 'Static addresses are not available with rootless networking');
-      }
-      const requestedMacAddress = stringValue(endpointConfig, 'MacAddress') ?? '';
-      if (requestedMacAddress && !/^(?:[0-9a-f]{2}:){5}[0-9a-f]{2}$/i.test(requestedMacAddress)) {
-        throw new ImageEngineError(400, 'EndpointConfig.MacAddress must be a six-byte MAC address');
-      }
-      if (requestedMacAddress) {throw new ImageEngineError(501, 'Static MAC addresses are not available with rootless networking');}
-      const rootlessIPv6 = record.enableIPv6 ? {
-        ipv6Address: 'fd00::100',
-        ipv6Gateway: record.gateway6 ?? 'fd00::2',
-        ipv6PrefixLength: record.prefixLength6 ?? 64,
-        ipv6Subnet: record.subnet6 ?? 'fd00::/64',
-      } : {};
-      return {
-        mode: 'bridge',
-        endpointId: randomUUID().replaceAll('-', ''),
-        interfaceName: 'eth0',
-        aliases: stringArray(endpointConfig, 'Aliases'),
-        links,
-        gatewayPriority: endpointGatewayPriority(endpointConfig),
-        networkName: record.name,
-        internal: record.internal,
-        ipAddress: '10.0.2.100',
-        ...rootlessIPv6,
-        gateway: '10.0.2.2',
-        prefixLength: 24,
-        networkId: record.id,
-        macAddress: '02:42:0a:00:02:64',
-        bridgeName: '',
-        subnet: '10.0.2.0/24',
-        rootless: true,
-        namespacePath: '',
-        ports: portBindings,
-      };
-    }
-
     const allocated: ContainerNetworkEndpoint[] = [];
     try {
       for (const [index, item] of configs.entries()) {
@@ -1041,7 +967,7 @@ export class NetworkManager {
       ...(primary.ipv6Subnet !== undefined ? { ipv6Subnet: primary.ipv6Subnet } : {}),
       ...(primary.ipamPools ? { ipamPools: primary.ipamPools } : {}),
       ...(primary.ipamAddresses ? { ipamAddresses: primary.ipamAddresses } : {}),
-      rootless: false,
+      rootless: primary.rootless,
       namespacePath: '',
       ports: portBindings,
       secondaryEndpoints,
@@ -1062,7 +988,7 @@ export class NetworkManager {
     await this.withWriteLock(async () => {
       const byNetwork = new Map<string, Set<string>>();
       for (const endpoint of attachments) {
-        if (endpoint.rootless) {continue;}
+        if (endpoint.rootless && !endpoint.bridgeName) {continue;}
         const addresses = byNetwork.get(endpoint.networkId) ?? new Set<string>();
         for (const address of endpointIPAMAddresses(endpoint)) {addresses.add(address);}
         if (addresses.size === 0) {continue;}
@@ -1081,6 +1007,16 @@ export class NetworkManager {
     if (container.network.mode !== 'bridge') {return;}
     if (container.network.rootless) {
       const pidPath = join(this.containers.dataRoot, 'containers', 'runtime-files', id, 'slirp.pid');
+      if (container.network.rootlessNamespace) {
+        const namespace = container.network.rootlessNamespace;
+        for (const endpoint of networkAttachments(container.network, id)) {
+          await removeSharedPortBindings(endpoint, namespace, pidPath).catch(() => undefined);
+          await runHookNetworkCommand('nsenter', [
+            '--target', String(namespace.pid), '--net', 'ip', 'link', 'del', hostVethName(id, endpoint.interfaceName),
+          ], true).catch(() => undefined);
+        }
+        return;
+      }
       await stopRootlessNetwork(pidPath);
       return;
     }
@@ -1183,8 +1119,8 @@ async function normalizePortBindings(config: JsonObject, hostConfig: JsonObject)
       const requestedPort = stringValue(entry, 'HostPort') || '';
       const hostPort = !requestedPort || requestedPort === '0' ? String(await reserveEphemeralPort(hostIp)) : requestedPort;
       validatePort(containerPort, hostIp, hostPort);
-      if ((process.getuid?.() ?? 0) !== 0 && (containerPort.endsWith('/sctp') || hostIp.includes(':'))) {
-        throw new ImageEngineError(400, 'Rootless port publishing supports IPv4 TCP and UDP');
+      if ((process.getuid?.() ?? 0) !== 0 && containerPort.endsWith('/sctp')) {
+        throw new ImageEngineError(400, 'Rootless port publishing supports TCP and UDP');
       }
       return { HostIp: hostIp, HostPort: hostPort };
     }));
@@ -1608,7 +1544,7 @@ function numberToIPv6(value: bigint): string {
 
 function macAddressFromIPv4(address: string): string {
   const octets = address.split('.').map(Number);
-  return '02:42:' + octets.slice(-3).map((part) => part.toString(16).padStart(2, '0')).join(':');
+  return '02:42:' + octets.map((part) => part.toString(16).padStart(2, '0')).join(':');
 }
 
 function macAddressFromIPv6(address: string): string {
@@ -1627,9 +1563,8 @@ function numberToIp(value: number): string {
 function builtinNetworks(ipv6Enabled: boolean): readonly NetworkRecord[] {
   const createdAt = '0001-01-01T00:00:00Z';
   const bridgeSubnet = parseSubnet('172.31.0.0/16', '172.31.0.1');
-  const rootless = (process.getuid?.() ?? 0) !== 0;
   const bridgeSubnet6 = ipv6Enabled
-    ? parseSubnet6(rootless ? 'fd00::/64' : 'fd00:dead:beef::/64', rootless ? 'fd00::2' : undefined)
+    ? parseSubnet6('fd00:dead:beef::/64')
     : undefined;
   return [
     {
@@ -1767,7 +1702,7 @@ function stringArray(value: JsonObject, key: string): readonly string[] {
 }
 
 function endpointLinks(config: JsonObject): readonly string[] {
-  if (config.Links !== undefined && (!Array.isArray(config.Links) || !config.Links.every((link) => typeof link === 'string'))) {
+  if (config.Links != null && (!Array.isArray(config.Links) || !config.Links.every((link) => typeof link === 'string'))) {
     throw new ImageEngineError(400, 'EndpointConfig.Links must be an array of strings');
   }
   const links = stringArray(config, 'Links');
@@ -1923,12 +1858,6 @@ function runNetworkCommand(command: string, args: readonly string[]): Promise<Re
   });
 }
 
-function hostVethName(containerId: string, interfaceName: string): string {
-  if (interfaceName === 'eth0') {return 'v' + containerId.slice(0, 13);}
-  const suffix = Number(interfaceName.slice(3)).toString(36);
-  return 'v' + containerId.slice(0, 13 - suffix.length) + suffix;
-}
-
 async function removePortBindings(endpoint: ContainerNetworkEndpoint): Promise<void> {
   for (const [containerPort, bindings] of Object.entries(endpoint.ports)) {
     const [portValue, protocolValue] = containerPort.split('/');
@@ -1941,6 +1870,8 @@ async function removePortBindings(endpoint: ContainerNetworkEndpoint): Promise<v
       const base = ['-p', protocol];
       if (binding.HostIp !== '0.0.0.0' && binding.HostIp !== '::') {base.push('-d', binding.HostIp);}
       base.push('--dport', binding.HostPort, '-j', 'DNAT', '--to-destination', ipv6 ? '[' + address + ']:' + portValue : address + ':' + portValue);
+      await runQuietly(command, ['-t', 'nat', '-D', 'PREROUTING', '-m', 'addrtype', '--dst-type', 'LOCAL', ...base]);
+      await runQuietly(command, ['-t', 'nat', '-D', 'OUTPUT', '-m', 'addrtype', '--dst-type', 'LOCAL', ...base]);
       await runQuietly(command, ['-t', 'nat', '-D', 'PREROUTING', ...base]);
       await runQuietly(command, ['-t', 'nat', '-D', 'OUTPUT', ...base]);
       await runQuietly(command, ['-D', 'FORWARD', '-p', protocol, '-d', address, '--dport', String(portValue), '-j', 'ACCEPT']);

@@ -1,0 +1,108 @@
+import assert from 'node:assert/strict';
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { ContainerEngine } from '../dist/containers/engine.js';
+import { ContainerStore } from '../dist/containers/store.js';
+import { initialContainerState } from '../dist/containers/types.js';
+import { EngineEventBus } from '../dist/engine/events.js';
+
+async function fixture(t) {
+  const root = await mkdtemp(join(tmpdir(), 'docker-ts-container-filters-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const store = new ContainerStore(root);
+  await store.initialize();
+  const images = {
+    setContainerImages() {},
+    async list() {return [{ id: 'base' }, { id: 'child', parentId: 'base' }];},
+    async find(id) {
+      const image = (await this.list()).find((item) => item.id === id);
+      if (!image) {throw new Error('missing image');}
+      return image;
+    },
+  };
+  const network = { mode: 'bridge', networkName: 'appnet', networkId: 'network123', endpointId: 'endpoint',
+    internal: false, ipAddress: '172.28.10.2', gateway: '172.28.10.1', prefixLength: 24, macAddress: '02:42:ac:1c:0a:02',
+    bridgeName: 'bridge', subnet: '172.28.10.0/24', rootless: false, namespacePath: '',
+    aliases: ['web'], links: [], ports: { '80/tcp': [{ HostIp: '127.0.0.1', HostPort: '18080' }] } };
+  for (const [index, name] of ['alpha', 'beta', 'gamma'].entries()) {
+    const running = name !== 'beta';
+    const bundlePath = join(root, name);
+    await mkdir(bundlePath);
+    await writeFile(join(bundlePath, 'config.json'), JSON.stringify({ linux: { resources: {} } }));
+    await store.create({
+      id: name, name, createdAt: '2025-01-0' + (index + 1) + 'T00:00:00.000Z',
+      imageReference: name === 'alpha' ? 'base' : 'child', imageId: name === 'alpha' ? 'base' : 'child',
+      imageConfig: {}, bundlePath, rootfsPath: root, stdoutPath: '', stderrPath: '', runtimeLogPath: '', pidPath: '',
+      path: '/app', args: [], links: [], network: name === 'alpha' ? network : { mode: 'none', ports: {} },
+      mounts: name === 'alpha' ? [{ type: 'volume', name: 'data', destination: '/data' }] : [],
+      config: { Labels: { team: name === 'alpha' ? 'blue' : 'green' }, Annotations: { owner: 'ops' },
+        ExposedPorts: name === 'alpha' ? { '80/tcp': {}, '53/udp': {} } : {},
+        Healthcheck: { Test: ['CMD', 'check'] } }, hostConfig: {}, networkingConfig: {},
+      state: { ...initialContainerState(), running, status: running ? 'running' : 'exited', exitCode: running ? 0 : 7,
+        ...(running ? { health: { status: name === 'alpha' ? 'healthy' : 'unhealthy', failingStreak: 0, log: [] } } : {}) },
+    });
+  }
+  const events = new EngineEventBus();
+  const engine = new ContainerEngine(images, store, { events });
+  engine.runtime.refreshState = store.get.bind(store);
+  return { root, store, engine, events };
+}
+
+test('Container listing combines lifecycle, network, port, health and image filters', async (t) => {
+  const { engine } = await fixture(t);
+  const list = async (filters = {}, options = {}) => {
+    const query = new URLSearchParams({ all: '1', filters: JSON.stringify(filters), ...options });
+    return (await engine.list(query)).map((item) => item.Id).sort();
+  };
+  assert.deepEqual((await engine.list(new URLSearchParams())).map((item) => item.Id).sort(), ['alpha', 'gamma']);
+  assert.deepEqual(await list({ id: ['a'], name: ['/alpha'], label: ['team=blue'], annotation: ['owner=ops'],
+    network: ['network1'], volume: ['/data'], expose: ['79-81/tcp'], publish: ['18080/tcp'], health: ['healthy'] }), ['alpha']);
+  assert.deepEqual(await list({ expose: ['53/udp'] }), ['alpha']);
+  assert.deepEqual(await list({ status: ['exited'], exited: ['7'], health: ['none'] }), ['beta']);
+  assert.deepEqual(await list({ ancestor: ['base'], since: ['alpha'] }), ['beta', 'gamma']);
+  assert.deepEqual(await list({ before: ['gamma'], isolation: ['default'], 'is-task': ['false'] }), ['alpha', 'beta']);
+  assert.deepEqual(await list({ 'is-task': ['true'] }), []);
+  assert.deepEqual(await list({ isolation: ['hyperv'] }), []);
+  assert.equal((await list({}, { limit: '1' })).length, 1);
+  for (const filters of [{ health: ['bad'] }, { exited: ['bad'] }, { 'is-task': ['maybe'] },
+    { isolation: ['bad'] }, { before: ['missing'] }, { ancestor: ['missing'] }]) {
+    await assert.rejects(list(filters), { statusCode: 400 }, JSON.stringify(filters));
+  }
+  await assert.rejects(engine.list(new URLSearchParams('limit=-1')), { statusCode: 400 });
+  await assert.rejects(engine.list(new URLSearchParams('all=invalid')), { statusCode: 400 });
+  await assert.rejects(engine.list(new URLSearchParams('filters=%7B')), { statusCode: 400 });
+});
+
+test('Container updates apply resources atomically and validate restart policies', async (t) => {
+  const { root, store, engine, events } = await fixture(t);
+  const updates = [];
+  engine.runtime.runRunc = async (args) => {
+    assert.equal(args[0], 'update');
+    const resources = JSON.parse(await readFile(args[3], 'utf8'));
+    updates.push(resources);
+  };
+  assert.deepEqual(await engine.update('alpha', { NanoCpus: 1500000000, CpuPeriod: 100000, Memory: 1048576,
+    CpusetCpus: '0-1', PidsLimit: 10, OomKillDisable: false,
+    RestartPolicy: { Name: 'on-failure', MaximumRetryCount: 3 } }), { Warnings: [] });
+  assert.equal(updates[0].cpu.quota, 150000);
+  const updated = await store.get('alpha');
+  assert.equal(updated.hostConfig.CpuQuota, 150000);
+  assert.equal(updated.hostConfig.RestartPolicy.MaximumRetryCount, 3);
+  assert.equal(JSON.parse(await readFile(join(root, 'alpha', 'config.json'), 'utf8')).linux.resources.memory.limit, 1048576);
+  assert.ok(events.since(0).some((event) => event.Action === 'update'));
+  await engine.update('beta', { NanoCpus: 0, RestartPolicy: { Name: 'always' } });
+  assert.equal(updates.length, 1);
+  assert.equal((await store.get('beta')).hostConfig.CpuQuota, 0);
+  for (const body of [null, { Memory: -1 }, { Memory: 1.5 }, { MemorySwappiness: 101 },
+    { MemorySwap: -2 }, { CpuQuota: -2 }, { BlkioWeight: 2 }, { CpusetCpus: 1 },
+    { BlkioWeightDevice: 'bad' }, { OomKillDisable: 1 }, { RestartPolicy: { Name: 'bad' } },
+    { RestartPolicy: { Name: 'always', MaximumRetryCount: 1 } }]) {
+    await assert.rejects(engine.update('alpha', body), { statusCode: 400 }, JSON.stringify(body));
+  }
+  engine.runtime.runRunc = async () => {throw new Error('runtime failed');};
+  await assert.rejects(engine.update('alpha', { Memory: 2097152 }), /runtime failed/);
+  assert.equal((await store.get('alpha')).hostConfig.Memory, 1048576);
+  assert.deepEqual((await readdir(join(root, 'alpha'))).sort(), ['config.json']);
+});

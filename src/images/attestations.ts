@@ -1,5 +1,6 @@
 import { arch as hostArchitecture, platform as hostOperatingSystem } from 'node:os';
 import { ImageEngineError } from './errors.js';
+import { matchesOciPlatform } from './platform.js';
 import { normalizeDigest } from './reference.js';
 import { type ImageStore } from './store.js';
 import { type OciDescriptor, type OciPlatform, type StoredImage } from './types.js';
@@ -23,10 +24,7 @@ export async function getImageAttestations(
 ): Promise<readonly Record<string, unknown>[]> {
   const image = await store.find(reference);
   const target = options.platform === undefined ? defaultPlatform() : parsePlatform(options.platform);
-  const images = await store.list();
-  const variants = image.indexDigest
-    ? images.filter((candidate) => candidate.indexDigest === image.indexDigest)
-    : images.filter((candidate) => candidate.id === image.id);
+  const variants = image.indexDigest ? await store.indexVariants(image.indexDigest) : [image];
   const selected = selectVariant(variants, target);
   if (!selected) {
     throw new ImageEngineError(404, 'No image manifest found for platform ' + formatPlatform(target));
@@ -65,8 +63,7 @@ export async function getImageAttestations(
 }
 
 async function attestationDescriptors(store: ImageStore, image: StoredImage): Promise<readonly OciDescriptor[]> {
-  if (image.attestationManifests) {return image.attestationManifests;}
-  if (!image.indexDigest) {return [];}
+  if (!image.indexDigest) {return image.attestationManifests ?? [];}
   const indexBytes = await store.readBlob(image.indexDigest, MAX_INDEX_BYTES);
   const index = parseJsonObject(indexBytes, 'image index');
   if (!Array.isArray(index.manifests)) {return [];}
@@ -78,9 +75,7 @@ async function attestationDescriptors(store: ImageStore, image: StoredImage): Pr
 
 function selectVariant(images: readonly StoredImage[], target: OciPlatform): StoredImage | undefined {
   return [...images].sort((left, right) => Number(Boolean(left.platform.variant)) - Number(Boolean(right.platform.variant)))
-    .find((image) => image.platform.os === target.os
-      && image.platform.architecture === target.architecture
-      && (target.variant === undefined || image.platform.variant === target.variant));
+    .find((image) => matchesOciPlatform(image.platform, target));
 }
 
 function parsePlatform(value: string): OciPlatform {
@@ -94,7 +89,7 @@ function parsePlatform(value: string): OciPlatform {
   }
   return {
     os: parsed.os.toLowerCase(),
-    architecture: normalizeArchitecture(parsed.architecture.toLowerCase()),
+    architecture: parsed.architecture.toLowerCase(),
     ...(typeof parsed.variant === 'string' && parsed.variant ? { variant: parsed.variant } : {}),
   };
 }
@@ -102,12 +97,8 @@ function parsePlatform(value: string): OciPlatform {
 function defaultPlatform(): OciPlatform {
   return {
     os: hostOperatingSystem(),
-    architecture: normalizeArchitecture(hostArchitecture()),
+    architecture: hostArchitecture(),
   };
-}
-
-function normalizeArchitecture(value: string): string {
-  return ({ x64: 'amd64', x86_64: 'amd64', aarch64: 'arm64', i386: '386', i686: '386' } as Record<string, string>)[value] ?? value;
 }
 
 function formatPlatform(platform: OciPlatform): string {

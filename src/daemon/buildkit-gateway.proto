@@ -1,0 +1,104 @@
+syntax = "proto3";
+package moby.buildkit.v1.frontend;
+import "buildkit.proto";
+
+service LLBBridge {
+  rpc Ping(Empty) returns (Pong);
+  rpc Solve(SolveRequest) returns (SolveResponse);
+  rpc Return(ReturnRequest) returns (Empty);
+  rpc ResolveImageConfig(ResolveImageConfigRequest) returns (ResolveImageConfigResponse);
+  rpc ResolveSourceMeta(PolicyMetaRequest) returns (PolicyMetaResponse);
+  rpc ReadFile(ReadFileRequest) returns (ReadFileResponse);
+  rpc ReadDir(ReadDirRequest) returns (ReadDirResponse);
+  rpc StatFile(StatFileRequest) returns (StatFileResponse);
+  rpc Evaluate(EvaluateRequest) returns (Empty);
+  rpc Warn(WarnRequest) returns (Empty);
+}
+
+service PolicyCodec { rpc CheckPolicy(PolicyCheckRequest) returns (PolicyCheckResponse); }
+service ContentCodec {
+  rpc Info(ContentInfoRequest) returns (ContentInfoResponse);
+  rpc Read(ContentReadRequest) returns (stream ContentReadResponse);
+  rpc Write(stream ContentWriteRequest) returns (stream ContentWriteResponse);
+}
+message ContentInfoRequest { string digest = 1; }
+message ContentInfo { string digest = 1; int64 size = 2; }
+message ContentInfoResponse { ContentInfo info = 1; }
+message ContentReadRequest { string digest = 1; int64 offset = 2; int64 size = 3; }
+message ContentReadResponse { int64 offset = 1; bytes data = 2; }
+message ContentWriteRequest { int32 action = 1; string ref = 2; int64 total = 3; string expected = 4; int64 offset = 5; bytes data = 6; }
+message ContentWriteResponse { int32 action = 1; int64 offset = 4; int64 total = 5; string digest = 6; }
+message PolicySource { string identifier = 1; map<string, string> attrs = 2; }
+message PolicyPlatform { string architecture = 1; string os = 2; string variant = 3; string osVersion = 4; repeated string osFeatures = 5; }
+message PolicyImageRequest { bool noConfig = 1; bool attestationChain = 2; repeated string resolveAttestations = 3; }
+message PolicyGitRequest { bool returnObject = 1; }
+message PolicyChecksumRequest { int32 algo = 1; bytes suffix = 2; }
+message PolicyHttpRequest { PolicyChecksumRequest checksumRequest = 1; }
+message PolicyMetaRequest {
+  PolicySource source = 1; PolicyPlatform platform = 2; string logName = 3; string resolveMode = 4;
+  PolicyGitRequest git = 5; PolicyImageRequest image = 6; PolicyHttpRequest http = 7;
+  repeated moby.buildkit.v1.SourcePolicy sourcePolicies = 8;
+}
+message PolicyDescriptor { string mediaType = 1; string digest = 2; int64 size = 3; map<string, string> annotations = 5; }
+message PolicyBlob { PolicyDescriptor descriptor = 1; bytes data = 2; }
+message PolicyAttestationChain {
+  string root = 1; string imageManifest = 2; string attestationManifest = 3;
+  repeated string signatureManifests = 4; map<string, PolicyBlob> blobs = 5;
+}
+message PolicyImageResponse { string digest = 1; bytes config = 2; PolicyAttestationChain attestationChain = 3; }
+message PolicyGitResponse { string checksum = 1; string ref = 2; string commitChecksum = 3; bytes commitObject = 4; bytes tagObject = 5; }
+message PolicyChecksumResponse { string digest = 1; bytes suffix = 2; }
+message PolicyTimestamp { int64 seconds = 1; int32 nanos = 2; }
+message PolicyHttpResponse { string checksum = 1; string filename = 2; PolicyTimestamp lastModified = 3; PolicyChecksumResponse checksumResponse = 4; }
+message PolicyMetaResponse { PolicySource source = 1; PolicyImageResponse image = 2; PolicyGitResponse git = 3; PolicyHttpResponse http = 4; }
+message PolicyCheckRequest { PolicyPlatform platform = 1; PolicyMetaResponse source = 2; map<string, bool> caps = 3; }
+message PolicyDecision { int32 action = 1; repeated PolicyDenyMessage denyMessages = 2; PolicySource update = 3; }
+message PolicyDenyMessage { string message = 1; }
+message PolicyCheckResponse { oneof result { PolicyDecision decision = 1; PolicyMetaRequest request = 2; } }
+
+message Empty {}
+message WarnRequest {
+  string digest = 1; int64 level = 2; bytes short = 3; repeated bytes detail = 4; string url = 5;
+  moby.buildkit.v1.WarningSourceInfo info = 6; repeated moby.buildkit.v1.WarningRange ranges = 7;
+}
+message Capability { string id = 1; bool enabled = 2; }
+message Pong { repeated Capability frontendAPICaps = 1; repeated Capability llbCaps = 2; }
+message SolveRequest {
+  bytes definition = 1;
+  string frontend = 2;
+  map<string, string> frontendOpt = 3;
+  bool allowResultReturn = 5;
+  bool allowResultArrayRef = 6;
+  bool final = 10;
+  repeated moby.buildkit.v1.CacheOptionsEntry cacheImports = 12;
+  bytes exporterAttr = 11;
+  bool evaluate = 14;
+  repeated moby.buildkit.v1.SourcePolicy sourcePolicies = 15;
+}
+message Ref { string id = 1; }
+message RefMapDeprecated { map<string, string> refs = 1; }
+message RefMap { map<string, Ref> refs = 1; }
+message Result { string refDeprecated = 1; RefMapDeprecated refsDeprecated = 2; Ref ref = 3; RefMap refs = 4; map<string, bytes> metadata = 10; }
+message SolveResponse { string ref = 1; Result result = 3; }
+message RpcStatus { int32 code = 1; string message = 2; }
+message ReturnRequest { Result result = 1; RpcStatus error = 2; }
+message Platform { string architecture = 1; string os = 2; string variant = 3; string osVersion = 4; }
+message ResolveImageConfigRequest {
+  string ref = 1; Platform platform = 2; string resolveMode = 3; string logName = 4;
+  int32 resolverType = 5; string sessionID = 6; string storeID = 7;
+  repeated moby.buildkit.v1.SourcePolicy sourcePolicies = 8;
+}
+message ResolveImageConfigResponse { string digest = 1; bytes config = 2; string ref = 3; }
+message FileRange { int64 offset = 1; int64 length = 2; }
+message ReadFileRequest { string ref = 1; string filePath = 2; FileRange range = 3; int32 mountIndex = 4; }
+message ReadFileResponse { bytes data = 1; }
+message ReadDirRequest { string ref = 1; string dirPath = 2; string includePattern = 3; int32 mountIndex = 4; }
+message ReadDirResponse { repeated FileStat entries = 1; }
+message StatFileRequest { string ref = 1; string path = 2; int32 mountIndex = 3; }
+message FileStat {
+  string path = 1; uint32 mode = 2; uint32 uid = 3; uint32 gid = 4;
+  int64 size = 5; int64 modTime = 6; string linkname = 7;
+  int64 devmajor = 8; int64 devminor = 9; map<string, bytes> xattrs = 10;
+}
+message StatFileResponse { FileStat stat = 1; }
+message EvaluateRequest { string ref = 1; }

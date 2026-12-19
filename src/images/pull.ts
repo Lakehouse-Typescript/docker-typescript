@@ -1,5 +1,11 @@
+import { createHash } from 'node:crypto';
+import { createReadStream } from 'node:fs';
+import { spawn } from 'node:child_process';
 import { arch as hostArchitecture, platform as hostPlatform } from 'node:os';
+import { createGunzip } from 'node:zlib';
+import { pipeline } from 'node:stream/promises';
 import { ImageEngineError } from './errors.js';
+import { matchesOciPlatform, normalizeOciPlatform } from './platform.js';
 import { getRegistryOrigin, imageReferenceDigest, imageReferenceTag, normalizeDigest, parseImageReference, type ParsedImageReference } from './reference.js';
 import { RegistryClient } from './registry-client.js';
 import { ImageStore } from './store.js';
@@ -30,6 +36,14 @@ export async function pullImage(
   store: ImageStore,
   fromImage: string,
   options: PullImageOptions = {},
+): Promise<readonly StoredImage[]> {
+  return store.withBlobTransaction(() => pullImageTransaction(store, fromImage, options));
+}
+
+async function pullImageTransaction(
+  store: ImageStore,
+  fromImage: string,
+  options: PullImageOptions,
 ): Promise<readonly StoredImage[]> {
   const reference = parseImageReference(fromImage, options.tag);
   const origin = getRegistryOrigin(reference, options.insecureRegistries ?? []);
@@ -70,6 +84,7 @@ async function pullSingle(
   let selectedPlatform: OciPlatform | undefined;
   let indexDigest: string | null = null;
   const sourceIndexes: OciImageIndex[] = [];
+  const indexBlobs: OciDescriptor[] = [];
   let imageDocument: OciManifest | OciImageIndex = parseManifestOrIndex(topResponse.body, topResponse.mediaType);
 
   if (isImageIndex(imageDocument)) {
@@ -78,6 +93,8 @@ async function pullSingle(
     for (let depth = 0; isImageIndex(imageDocument); depth += 1) {
       if (depth >= 32) {throw new ImageEngineError(502, 'Registry image indexes exceeded the maximum nesting depth');}
       sourceIndexes.push(imageDocument);
+      indexBlobs.push({ mediaType: imageDocument.mediaType ?? selectedResponse.mediaType,
+        digest: selectedResponse.digest, size: selectedResponse.bytes.byteLength });
       const selected = selectPlatformManifest(imageDocument, targetPlatform, reference.familiarName);
       if (visited.has(selected.digest)) {throw new ImageEngineError(502, 'Registry image indexes contain a reference cycle');}
       visited.add(selected.digest);
@@ -107,7 +124,7 @@ async function pullSingle(
   assertPlatformMatches(configPlatform, targetPlatform, reference.familiarName);
   const imagePlatform = selectedPlatform ?? configPlatform;
   const diffIds = imageConfig.rootfs?.diff_ids ?? [];
-  if (diffIds.length > 0 && diffIds.length !== manifest.layers.length) {
+  if (imageConfig.rootfs && diffIds.length !== manifest.layers.length) {
     throw new ImageEngineError(502, 'Image config rootfs does not match the layer count in its manifest');
   }
 
@@ -136,6 +153,12 @@ async function pullSingle(
     await report(options, { status: 'Pull complete', id });
   }
 
+  for (let index = 0; index < diffIds.length; index += 1) {
+    const layer = manifest.layers[index];
+    const expectedDiffId = diffIds[index];
+    if (layer && expectedDiffId) {await verifyLayerDiffId(store, layer, expectedDiffId, options.signal);}
+  }
+
   const repoTags = reference.tag === undefined ? [] : [imageReferenceTag(reference, reference.tag)];
   const repoDigests = [imageReferenceDigest(reference, topResponse.digest)];
   const record: StoredImage = {
@@ -143,6 +166,7 @@ async function pullSingle(
     configDigest: manifest.config.digest,
     manifestDigest: selectedResponse.digest,
     indexDigest,
+    ...(indexBlobs.length > 0 ? { indexBlobs } : {}),
     ...(attestations.manifests.length > 0 ? { attestationManifests: attestations.manifests } : {}),
     ...(attestations.blobs.length > 0 ? { attestationBlobs: attestations.blobs } : {}),
     registry: reference.registry,
@@ -159,6 +183,58 @@ async function pullSingle(
   await report(options, { status: 'Digest: ' + topResponse.digest });
   await report(options, { status: 'Status: Downloaded newer image for ' + (repoTags[0] ?? imageReferenceDigest(reference, topResponse.digest)) });
   return saved;
+}
+
+export async function verifyLayerDiffId(
+  store: ImageStore,
+  layer: OciDescriptor,
+  expectedValue: string,
+  signal?: AbortSignal,
+): Promise<void> {
+  let expected: string;
+  try {expected = normalizeDigest(expectedValue);}
+  catch (error) {throw new ImageEngineError(502, 'Image config contains an invalid layer diff ID', { cause: error });}
+  const actual = await layerDiffId(store, layer, expected.slice(0, expected.indexOf(':')), signal);
+  if (actual !== expected) {
+    throw new ImageEngineError(502, 'Image layer content does not match its config diff ID: ' + layer.digest);
+  }
+}
+
+export async function layerDiffId(store: ImageStore, layer: OciDescriptor, algorithm = 'sha256', signal?: AbortSignal): Promise<string> {
+  const hash = createHash(algorithm);
+  const path = store.blobPath(layer.digest);
+  const mediaType = layer.mediaType.toLowerCase();
+  try {
+    if (mediaType.includes('zstd')) {
+      const decoder = spawn('zstd', ['-d', '-c', '--quiet', path], { stdio: ['ignore', 'pipe', 'pipe'] });
+      const errors: Buffer[] = [];
+      decoder.stderr?.on('data', (chunk: Buffer) => errors.push(Buffer.from(chunk)));
+      const decoderClosed = waitForChild(decoder);
+      try {
+        await pipeline(decoder.stdout!, hash, signal ? { signal } : {});
+      } catch (error) {
+        decoder.kill('SIGTERM');
+        await decoderClosed.catch(() => undefined);
+        throw error;
+      }
+      const exitCode = await decoderClosed;
+      if (exitCode !== 0) {throw new Error(Buffer.concat(errors).toString('utf8').trim() || 'zstd could not decode the image layer');}
+    } else if (mediaType.includes('gzip')) {
+      await pipeline(createReadStream(path), createGunzip(), hash, signal ? { signal } : {});
+    } else {
+      await pipeline(createReadStream(path), hash, signal ? { signal } : {});
+    }
+  } catch (error) {
+    throw new ImageEngineError(502, 'Could not verify image layer diff ID for ' + layer.digest, { cause: error });
+  }
+  return algorithm + ':' + hash.digest('hex');
+}
+
+function waitForChild(child: ReturnType<typeof spawn>): Promise<number> {
+  return new Promise((resolveCode, reject) => {
+    child.once('error', reject);
+    child.once('close', (code) => resolveCode(code ?? 1));
+  });
 }
 
 async function getBlobBytes(
@@ -231,7 +307,7 @@ async function ensureBlobAvailable(
   await store.putBlobResponse(descriptor.digest, descriptor.size, response, options.signal ? { signal: options.signal } : {});
 }
 
-function parseManifestOrIndex(value: unknown, responseMediaType: string): OciManifest | OciImageIndex {
+export function parseManifestOrIndex(value: unknown, responseMediaType: string): OciManifest | OciImageIndex {
   if (!isRecord(value)) {
     throw new ImageEngineError(502, 'Registry returned a manifest that is not a JSON object');
   }
@@ -285,10 +361,11 @@ function parseDescriptor(value: unknown): OciDescriptor {
     const os = stringValue(value.platform.os);
     const architecture = stringValue(value.platform.architecture);
     if (os && architecture) {
+      const variant = platformVariant(architecture, stringValue(value.platform.variant));
       platform = {
         os: os.toLowerCase(),
         architecture: normalizeArchitecture(architecture.toLowerCase()),
-        ...(stringValue(value.platform.variant) ? { variant: stringValue(value.platform.variant)! } : {}),
+        ...(variant ? { variant } : {}),
         ...(stringValue(value.platform['os.version']) ? { osVersion: stringValue(value.platform['os.version'])! } : {}),
         ...(stringArray(value.platform['os.features']) ? { osFeatures: stringArray(value.platform['os.features'])! } : {}),
       };
@@ -307,7 +384,7 @@ function parseDescriptor(value: unknown): OciDescriptor {
   };
 }
 
-function parseImageConfiguration(bytes: Buffer): OciImageConfiguration {
+export function parseImageConfiguration(bytes: Buffer): OciImageConfiguration {
   let value: unknown;
   try {
     value = JSON.parse(bytes.toString('utf8')) as unknown;
@@ -338,13 +415,14 @@ function parseImageConfiguration(bytes: Buffer): OciImageConfiguration {
       ...(typeof entry.empty_layer === 'boolean' ? { empty_layer: entry.empty_layer } : {}),
     }))
     : undefined;
+  const variant = platformVariant(architecture, stringValue(value.variant));
 
   return {
     architecture: normalizeArchitecture(architecture.toLowerCase()),
     os: os.toLowerCase(),
     ...(stringValue(value.created) ? { created: stringValue(value.created)! } : {}),
     ...(stringValue(value.author) ? { author: stringValue(value.author)! } : {}),
-    ...(stringValue(value.variant) ? { variant: stringValue(value.variant)! } : {}),
+    ...(variant ? { variant } : {}),
     ...(stringValue(value['os.version']) ? { osVersion: stringValue(value['os.version'])! } : {}),
     ...(isRecord(value.config) ? { config: value.config } : {}),
     ...(rootfs ? { rootfs } : {}),
@@ -352,12 +430,10 @@ function parseImageConfiguration(bytes: Buffer): OciImageConfiguration {
   };
 }
 
-function selectPlatformManifest(index: OciImageIndex, target: OciPlatform, imageName: string): OciDescriptor {
-  const candidates = index.manifests.filter((descriptor) => descriptor.platform
-    && descriptor.platform.os === target.os
-    && descriptor.platform.architecture === target.architecture);
+export function selectPlatformManifest(index: OciImageIndex, target: OciPlatform, imageName: string): OciDescriptor {
+  const candidates = index.manifests.filter((descriptor) => descriptor.platform && matchesOciPlatform(descriptor.platform, target));
   const selected = target.variant
-    ? candidates.find((item) => item.platform?.variant === target.variant)
+    ? candidates[0]
     : candidates.find((item) => !item.platform?.variant) ?? candidates[0];
   if (selected) {return selected;}
   const nested = index.manifests.filter((descriptor) => !descriptor.platform && isImageIndexMediaType(descriptor.mediaType));
@@ -373,7 +449,7 @@ function isImageIndexMediaType(mediaType: string): boolean {
     || mediaType === 'application/vnd.docker.distribution.manifest.list.v2+json';
 }
 
-function parsePlatform(value: string | undefined): OciPlatform {
+export function parsePlatform(value: string | undefined): OciPlatform {
   const defaultPlatform = {
     os: hostPlatform() === 'linux' ? 'linux' : hostPlatform(),
     architecture: normalizeArchitecture(hostArchitecture()),
@@ -385,16 +461,16 @@ function parsePlatform(value: string | undefined): OciPlatform {
   if (parts.length < 2 || parts.length > 3 || !parts[0] || !parts[1]) {
     throw new ImageEngineError(400, 'Platform must use os/architecture[/variant] format');
   }
+  const variant = platformVariant(parts[1], parts[2]);
   return {
     os: parts[0],
     architecture: normalizeArchitecture(parts[1]),
-    ...(parts[2] ? { variant: parts[2] } : {}),
+    ...(variant ? { variant } : {}),
   };
 }
 
-function assertPlatformMatches(actual: OciPlatform, expected: OciPlatform, imageName: string): void {
-  if (actual.os !== expected.os || actual.architecture !== expected.architecture
-    || (expected.variant !== undefined && actual.variant !== expected.variant)) {
+export function assertPlatformMatches(actual: OciPlatform, expected: OciPlatform, imageName: string): void {
+  if (!matchesOciPlatform(actual, expected)) {
     throw new ImageEngineError(404, 'Image ' + imageName + ' does not provide platform ' + expected.os + '/' + expected.architecture + (expected.variant ? '/' + expected.variant : ''));
   }
 }
@@ -421,16 +497,16 @@ function isImageIndex(value: OciManifest | OciImageIndex): value is OciImageInde
 }
 
 function normalizeArchitecture(value: string): string {
-  const aliases: Record<string, string> = {
-    x64: 'amd64',
-    x86_64: 'amd64',
-    aarch64: 'arm64',
-    i386: '386',
-    i686: '386',
-    armhf: 'arm',
-    ppc64: 'ppc64le',
-  };
-  return aliases[value] ?? value;
+  const architecture = normalizeOciPlatform({ os: '', architecture: value }).architecture;
+  return architecture === 'ppc64' ? 'ppc64le' : architecture;
+}
+
+function platformVariant(architecture: string, variant: string | undefined): string | undefined {
+  const input = architecture.toLowerCase();
+  if (input === 'armhf' || input === 'armel' || input === 'armv7l') {
+    return normalizeOciPlatform({ os: '', architecture: input }).variant;
+  }
+  return variant;
 }
 
 async function report(options: PullImageOptions, event: ImagePullProgress): Promise<void> {

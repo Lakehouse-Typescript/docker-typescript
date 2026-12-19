@@ -17,6 +17,18 @@ export type OciDescriptor = Readonly<{
   annotations?: Readonly<Record<string, string>>;
 }>;
 
+export function asOciLayerDescriptor(layer: OciDescriptor): OciDescriptor {
+  const mediaTypes: Readonly<Record<string, string>> = {
+    'application/vnd.docker.image.rootfs.diff.tar': 'application/vnd.oci.image.layer.v1.tar',
+    'application/vnd.docker.image.rootfs.diff.tar.gzip': 'application/vnd.oci.image.layer.v1.tar+gzip',
+    'application/vnd.docker.image.rootfs.diff.tar.zstd': 'application/vnd.oci.image.layer.v1.tar+zstd',
+    'application/vnd.docker.image.rootfs.foreign.diff.tar': 'application/vnd.oci.image.layer.nondistributable.v1.tar',
+    'application/vnd.docker.image.rootfs.foreign.diff.tar.gzip': 'application/vnd.oci.image.layer.nondistributable.v1.tar+gzip',
+    'application/vnd.docker.image.rootfs.foreign.diff.tar.zstd': 'application/vnd.oci.image.layer.nondistributable.v1.tar+zstd',
+  };
+  return { ...layer, mediaType: mediaTypes[layer.mediaType] ?? layer.mediaType };
+}
+
 export type OciManifest = Readonly<{
   schemaVersion: number;
   mediaType?: string;
@@ -59,6 +71,8 @@ export type StoredImage = Readonly<{
   manifestDigest: string;
   parentId?: string;
   indexDigest: string | null;
+  indexBlobs?: readonly OciDescriptor[];
+  tagImages?: Readonly<Record<string, StoredImage>>;
   attestationManifests?: readonly OciDescriptor[];
   attestationBlobs?: readonly OciDescriptor[];
   registry: string;
@@ -70,6 +84,15 @@ export type StoredImage = Readonly<{
   config: OciImageConfiguration;
   size: number;
   lastTagTime: string | null;
+}>;
+
+export type StoredImageIndex = Readonly<{
+  digest: string;
+  members: readonly string[];
+  tags: readonly string[];
+  repoDigests: readonly string[];
+  blobs: readonly OciDescriptor[];
+  images?: readonly StoredImage[];
 }>;
 
 export type ImagePullProgress = Readonly<{

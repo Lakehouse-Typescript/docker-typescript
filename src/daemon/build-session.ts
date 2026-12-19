@@ -3,10 +3,20 @@ import type { IncomingMessage } from 'node:http';
 import { createServer, type Server, type Socket } from 'node:net';
 import { chmod, chown } from 'node:fs/promises';
 import { ImageEngineError } from '../images/errors.js';
+import { receiveBuildkitFiles, sendBuildkitBytes, sendBuildkitFiles } from './buildkit-files.js';
+import type { Ownership } from '../images/root-ownership.js';
+import { bytesCodec, credentialsCodec, grpcMessages, policyCodec } from './buildkit-codec.js';
+import { SourcePolicyError } from './buildkit-source-policy.js';
+import { SessionContentStore } from './buildkit-content-store.js';
+import type { RegistryAuth } from '../images/types.js';
 
 const SECRET_METHOD = '/moby.buildkit.secrets.v1.Secrets/GetSecret';
 const SSH_CHECK_METHOD = '/moby.sshforward.v1.SSH/CheckAgent';
 const SSH_FORWARD_METHOD = '/moby.sshforward.v1.SSH/ForwardAgent';
+const CREDENTIALS_METHOD = '/moby.filesync.v1.Auth/Credentials';
+const FILE_SEND_METHOD = '/moby.filesync.v1.FileSend/DiffCopy';
+const UPLOAD_METHOD = '/moby.upload.v1.Upload/Pull';
+const POLICY_METHOD = '/moby.buildkit.v1.sourcepolicy.policysession.PolicyVerifier/CheckPolicy';
 const MAX_GRPC_MESSAGE_BYTES = 4 * 1024 * 1024;
 const SECRET_TIMEOUT_MS = 30_000;
 
@@ -19,6 +29,7 @@ type BuildSession = {
 
 export class BuildSessionManager {
   private readonly sessions = new Map<string, BuildSession>();
+  private readonly sessionWaiters = new Map<string, Set<() => void>>();
   private readonly reservedIds = new Set<string>();
   private closed = false;
 
@@ -53,6 +64,7 @@ export class BuildSessionManager {
         closed: false,
       };
       this.sessions.set(id, session);
+      for (const wake of this.sessionWaiters.get(id) ?? []) {wake();}
       session.connection.on('error', () => session.connection.destroy());
       session.connection.once('close', () => this.removeSession(session));
       socket.once('close', () => this.removeSession(session));
@@ -78,6 +90,63 @@ export class BuildSessionManager {
     };
   }
 
+  async receiveFiles(sessionId: string, name: string, destination: string, followPaths: readonly string[], signal?: AbortSignal,
+    patterns?: Readonly<{ include?: readonly string[]; exclude?: readonly string[] }>): Promise<void> {
+    const session = await this.waitForSession(sessionId, signal);
+    if (!session || session.closed || session.connection.destroyed
+      || !session.methods.has('/moby.filesync.v1.FileSync/DiffCopy'.toLowerCase())) {
+      throw new ImageEngineError(400, 'Build session does not provide local files');
+    }
+    await receiveBuildkitFiles(session.connection, name, destination, followPaths, signal, patterns);
+  }
+
+  async *receiveUpload(sessionId: string, url: URL, signal?: AbortSignal): AsyncGenerator<Buffer> {
+    const session = this.sessions.get(normalizeSessionId(sessionId));
+    if (!session || session.closed || session.connection.destroyed || !session.methods.has(UPLOAD_METHOD.toLowerCase())) {
+      throw new ImageEngineError(400, 'Build session does not provide uploads');
+    }
+    const stream = session.connection.request({ ':method': 'POST', ':path': UPLOAD_METHOD,
+      'content-type': 'application/grpc', te: 'trailers', urlpath: decodeURIComponent(url.pathname), urlhost: url.host });
+    const abort = (): void => {stream.destroy(new Error('Build upload cancelled'));};
+    if (signal?.aborted) {abort();} else {signal?.addEventListener('abort', abort, { once: true });}
+    let httpStatus: number | undefined;
+    let grpcStatus: string | undefined;
+    stream.on('response', (headers) => {
+      httpStatus = Number(headers[':status']);
+      if (headers['grpc-status'] !== undefined) {grpcStatus = String(headers['grpc-status']);}
+    });
+    stream.on('trailers', (headers) => {grpcStatus = String(headers['grpc-status'] ?? '');});
+    stream.end();
+    try {
+      for await (const message of grpcMessages(stream)) {
+        const packet = bytesCodec.requestDeserialize(message) as { data?: Buffer };
+        if (packet.data?.length) {yield packet.data;}
+      }
+      if (httpStatus !== 200 || grpcStatus !== '0') {
+        throw new Error('Build upload failed' + (grpcStatus ? ' (gRPC ' + grpcStatus + ')' : ''));
+      }
+    } finally {
+      signal?.removeEventListener('abort', abort);
+      stream.close();
+    }
+  }
+
+  async sendFiles(sessionId: string, root: string, exporterId: number, signal?: AbortSignal, owners?: Ownership): Promise<void> {
+    const session = this.sessions.get(normalizeSessionId(sessionId));
+    if (!session || session.closed || session.connection.destroyed || !session.methods.has(FILE_SEND_METHOD.toLowerCase())) {
+      throw new ImageEngineError(400, 'Build session does not accept local output');
+    }
+    await sendBuildkitFiles(session.connection, root, exporterId, signal, owners);
+  }
+
+  async sendBytes(sessionId: string, source: AsyncIterable<Buffer | string>, exporterId: number, signal?: AbortSignal): Promise<void> {
+    const session = this.sessions.get(normalizeSessionId(sessionId));
+    if (!session || session.closed || session.connection.destroyed || !session.methods.has(FILE_SEND_METHOD.toLowerCase())) {
+      throw new ImageEngineError(400, 'Build session does not accept archive output');
+    }
+    await sendBuildkitBytes(session.connection, source, exporterId, signal);
+  }
+
   async getSecret(sessionId: string, secretId: string): Promise<Buffer | undefined> {
     const session = this.sessions.get(normalizeSessionId(sessionId));
     if (!session || session.closed || session.connection.destroyed
@@ -89,6 +158,34 @@ export class BuildSessionManager {
     if (result.status === 5 || result.status === 12) {return undefined;}
     if (result.status !== 0) {throw new Error('Build session secret request failed with gRPC status ' + result.status);}
     return decodeBytesField(decodeGrpcFrame(result.frame), 1);
+  }
+
+  async checkPolicy(sessionId: string, request: object, signal: AbortSignal): Promise<unknown> {
+    const session = this.sessions.get(normalizeSessionId(sessionId));
+    if (!session || session.closed || session.connection.destroyed || !session.methods.has(POLICY_METHOD.toLowerCase())) {
+      throw new SourcePolicyError(14, 'Build session does not provide a policy verifier');
+    }
+    const result = await requestGrpcUnary(session.connection, POLICY_METHOD, policyCodec.requestSerialize(request), signal);
+    if (result.status !== 0) {throw new SourcePolicyError(result.status, result.message || 'Build session policy request failed');}
+    return policyCodec.responseDeserialize(decodeGrpcFrame(result.frame));
+  }
+
+  contentStore(sessionId: string, storeId: string, signal: AbortSignal): SessionContentStore {
+    const session = this.sessions.get(normalizeSessionId(sessionId));
+    if (!session || session.closed || session.connection.destroyed) {throw new ImageEngineError(400, 'Build session does not provide a content store');}
+    return new SessionContentStore(session.connection, session.methods, storeId, signal);
+  }
+
+  async registryAuth(sessionId: string, host: string): Promise<RegistryAuth | undefined> {
+    const session = this.sessions.get(normalizeSessionId(sessionId));
+    if (!session || session.closed || session.connection.destroyed || !session.methods.has(CREDENTIALS_METHOD.toLowerCase())) {return undefined;}
+    const result = await requestGrpcUnary(session.connection, CREDENTIALS_METHOD, credentialsCodec.requestSerialize({ host }));
+    if (result.status === 5 || result.status === 12) {return undefined;}
+    if (result.status !== 0) {throw new Error('Build session credentials request failed with gRPC status ' + result.status);}
+    const credentials = credentialsCodec.responseDeserialize(decodeGrpcFrame(result.frame)) as { username?: string; secret?: string };
+    if (!credentials.secret && !credentials.username) {return undefined;}
+    return credentials.username ? { username: credentials.username, password: credentials.secret ?? '' }
+      : { identityToken: credentials.secret ?? '' };
   }
 
   async listenSshAgent(
@@ -142,6 +239,7 @@ export class BuildSessionManager {
 
   closeAll(): void {
     this.closed = true;
+    for (const waiters of [...this.sessionWaiters.values()]) {for (const wake of [...waiters]) {wake();}}
     for (const session of this.sessions.values()) {
       session.closed = true;
       session.connection.destroy();
@@ -154,13 +252,40 @@ export class BuildSessionManager {
     session.closed = true;
     if (this.sessions.get(session.id) === session) {this.sessions.delete(session.id);}
   }
+
+  private async waitForSession(sessionId: string, signal?: AbortSignal): Promise<BuildSession | undefined> {
+    const id = normalizeSessionId(sessionId);
+    signal?.throwIfAborted();
+    const current = this.sessions.get(id);
+    if (current && !current.closed && !current.connection.destroyed) {return current;}
+    if (this.closed || !id) {return undefined;}
+    await new Promise<void>((resolve, reject) => {
+      const waiters = this.sessionWaiters.get(id) ?? new Set<() => void>();
+      this.sessionWaiters.set(id, waiters);
+      const finish = (error?: unknown): void => {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', abort);
+        waiters.delete(wake);
+        if (!waiters.size) {this.sessionWaiters.delete(id);}
+        if (error) {reject(error);} else {resolve();}
+      };
+      const wake = (): void => finish();
+      const abort = (): void => finish(signal?.reason ?? new Error('Build session request cancelled'));
+      const timer = setTimeout(wake, SECRET_TIMEOUT_MS);
+      waiters.add(wake);
+      signal?.addEventListener('abort', abort, { once: true });
+    });
+    signal?.throwIfAborted();
+    return this.sessions.get(id);
+  }
 }
 
 async function requestGrpcUnary(
   connection: ClientHttp2Session,
   method: string,
   requestMessage: Buffer,
-): Promise<Readonly<{ status: number; frame: Buffer }>> {
+  signal?: AbortSignal,
+): Promise<Readonly<{ status: number; frame: Buffer; message?: string }>> {
   const frame = encodeGrpcFrame(requestMessage);
   return new Promise((resolve, reject) => {
     const stream = connection.request({
@@ -175,15 +300,18 @@ async function requestGrpcUnary(
     let length = 0;
     let httpStatus: number | undefined;
     let grpcStatus: number | undefined;
+    let grpcMessage: string | undefined;
     let settled = false;
     const timer = setTimeout(() => {
       stream.close(http2Constants.NGHTTP2_CANCEL);
       finish(new Error('Build session gRPC request timed out'));
     }, SECRET_TIMEOUT_MS);
-    const finish = (error?: Error, value?: Readonly<{ status: number; frame: Buffer }>): void => {
+    const abort = (): void => {stream.close(http2Constants.NGHTTP2_CANCEL); finish(new Error('Build session request cancelled'));};
+    const finish = (error?: Error, value?: Readonly<{ status: number; frame: Buffer; message?: string }>): void => {
       if (settled) {return;}
       settled = true;
       clearTimeout(timer);
+      signal?.removeEventListener('abort', abort);
       if (error) {reject(error);}
       else {resolve(value!);}
     };
@@ -192,10 +320,12 @@ async function requestGrpcUnary(
       httpStatus = typeof status === 'number' ? status : Number(status);
       const directStatus = headers['grpc-status'];
       if (directStatus !== undefined) {grpcStatus = Number(directStatus);}
+      if (headers['grpc-message'] !== undefined) {grpcMessage = String(headers['grpc-message']);}
     });
     stream.once('trailers', (headers) => {
       const status = headers['grpc-status'];
       if (status !== undefined) {grpcStatus = Number(status);}
+      if (headers['grpc-message'] !== undefined) {grpcMessage = String(headers['grpc-message']);}
     });
     stream.on('data', (chunk: Buffer | string) => {
       const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
@@ -218,11 +348,16 @@ async function requestGrpcUnary(
         return;
       }
       const responseBytes = Buffer.concat(chunks, length);
-      try {finish(undefined, { status: grpcStatus, frame: responseBytes });}
+      try {finish(undefined, { status: grpcStatus, frame: responseBytes, ...(grpcMessage ? { message: decodeGrpcMessage(grpcMessage) } : {}) });}
       catch (error) {finish(error instanceof Error ? error : new Error(String(error)));}
     });
-    stream.end(frame);
+    if (signal?.aborted) {abort();}
+    else {signal?.addEventListener('abort', abort, { once: true }); stream.end(frame);}
   });
+}
+
+function decodeGrpcMessage(value: string): string {
+  try {return decodeURIComponent(value);} catch {return value;}
 }
 
 function encodeStringField(field: number, value: string): Buffer {

@@ -2,6 +2,14 @@
   "name": "docker-typescript",
   "version": "0.1.0",
   "description": "A TypeScript implementation of the Docker Engine API and container runtime control plane.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Lakehouse-Typescript/docker-typescript.git"
+  },
+  "homepage": "https://github.com/Lakehouse-Typescript/docker-typescript#readme",
+  "bugs": {
+    "url": "https://github.com/Lakehouse-Typescript/docker-typescript/issues"
+  },
   "license": "Apache-2.0",
   "type": "module",
   "engines": {
@@ -30,21 +38,31 @@
     }
   },
   "scripts": {
+    "prepack": "npm run build",
     "build": "tsc -p tsconfig.json && node scripts/copy-assets.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "start": "node dist/cli.js",
-    "test": "npm run build && node --test"
+    "test": "npm run build && node --test",
+    "coverage": "npm run build && node --test --test-concurrency=4 --experimental-test-coverage --test-coverage-include='dist/**/*.js'",
+    "coverage:check": "npm run build && node --test --test-concurrency=4 --experimental-test-coverage --test-coverage-include='dist/**/*.js' --test-coverage-lines=99"
   },
   "devDependencies": {
-    "@types/node": "^22.20.8",
-    "typescript": "^5.9.3"
+    "@types/node": ">=22.20.8",
+    "typescript": ">=5.9.3"
   },
   "dependencies": {
-    "@grpc/grpc-js": "^1.14.7",
-    "@grpc/proto-loader": "^0.8.1",
-    "@peculiar/x509": "^1.14.3",
-    "@promptctl/go-template-js": "^0.16.0",
-    "selfsigned": "^5.5.0",
-    "yaml": "^2.9.1"
+    "@aws-sdk/client-cloudwatch-logs": ">=3.1190.0",
+    "@aws-sdk/credential-provider-http": ">=3.973.0",
+    "@aws-sdk/credential-provider-imds": ">=3.370.0",
+    "@grpc/grpc-js": ">=1.14.7",
+    "@grpc/proto-loader": ">=0.8.1",
+    "@msgpack/msgpack": ">=3.1.3",
+    "@peculiar/x509": ">=1.14.3",
+    "@promptctl/go-template-js": ">=0.16.0",
+    "gcp-metadata": ">=9.3.0",
+    "google-auth-library": ">=11.4.1",
+    "re2-wasm": ">=1.0.2",
+    "selfsigned": ">=5.5.0",
+    "yaml": ">=2.9.1"
   }
 }

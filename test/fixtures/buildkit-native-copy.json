@@ -1,0 +1,54 @@
+{
+  "manifest": {
+    "schemaVersion": 2,
+    "mediaType": "application/vnd.oci.image.manifest.v1+json",
+    "config": {
+      "mediaType": "application/vnd.buildkit.cacheconfig.v0",
+      "digest": "sha256:2f921c7de47ac2009c016fa314042125d145c17f2e89f6709a5542a77d740e7d",
+      "size": 386
+    },
+    "layers": [
+      {
+        "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+        "digest": "sha256:5ad5de66c228f17e5754307c449ed924a6df51b70eead9bddb2ec0498b09481a",
+        "size": 104,
+        "annotations": {
+          "buildkit/createdat": "2026-12-15T15:51:09.221020353+01:00",
+          "containerd.io/uncompressed": "sha256:f51dbe87ae0cbb2000abed139345e1ce10b8b3d2c3840a00312736bba28076e5"
+        }
+      }
+    ]
+  },
+  "config": {
+    "layers": [
+      {
+        "blob": "sha256:5ad5de66c228f17e5754307c449ed924a6df51b70eead9bddb2ec0498b09481a",
+        "parent": -1
+      }
+    ],
+    "records": [
+      {
+        "layers": [
+          {
+            "layer": 0,
+            "createdAt": "2026-12-15T15:51:09.221780931+01:00"
+          }
+        ],
+        "digest": "sha256:1e90d50ad872721484b285e52a9af9e36d81c74353d394cd3eb7720d71fe3717",
+        "inputs": [
+          [
+            {
+              "link": 1
+            }
+          ]
+        ]
+      },
+      {
+        "digest": "sha256:dc48c3db4a930316d546527ed967be138ac4a08cd29ae08e6db9c5171dda3ede"
+      }
+    ]
+  },
+  "blobs": {
+    "sha256:5ad5de66c228f17e5754307c449ed924a6df51b70eead9bddb2ec0498b09481a": "H4sIAAAAAAAA/8pIzcnJZ6AtMDAwMDAzMwHTBgYG6DRIlsHQ1NjQwMjU0NzYlMHA0MDI3IhBwYDG7gKD0uKSxCIGA4rtQvfcEAHg+OcaaFeMglEwCkbBKKA3AAQAAP//h/qMhwAIAAA="
+  }
+}

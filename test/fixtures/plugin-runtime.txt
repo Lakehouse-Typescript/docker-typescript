@@ -1,0 +1,35 @@
+#!/usr/bin/env node
+import { createServer } from 'node:http';
+import { readFile, writeFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
+
+const args = process.argv.slice(2);
+const value = (flag) => args[args.indexOf(flag) + 1];
+const root = value('--root');
+
+if (args.includes('run')) {
+  const spec = JSON.parse(await readFile(join(value('--bundle'), 'config.json'), 'utf8'));
+  const socketDirectory = spec.mounts.find((mount) => mount.destination === '/run/docker/plugins').source;
+  const server = createServer(async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) {chunks.push(chunk);}
+    const payload = JSON.parse(Buffer.concat(chunks).toString() || '{}');
+    response.setHeader('content-type', 'application/json');
+    if (request.url === '/Plugin.Activate') {
+      response.end(JSON.stringify({ Implements: ['docker.volumedriver/1.0', 'docker.logdriver/1.0'] }));
+    } else if (request.url === '/VolumeDriver.Fail') {
+      response.end(JSON.stringify({ Err: 'operation failed' }));
+    } else if (request.url === '/VolumeDriver.Invalid') {
+      response.end('invalid');
+    } else {
+      response.end(JSON.stringify({ ...payload, method: request.url }));
+    }
+  });
+  await writeFile(value('--pid-file'), String(process.pid));
+  server.listen(join(socketDirectory, 'plugin.sock'));
+  process.on('SIGTERM', () => server.close(() => process.exit(0)));
+} else if (args.includes('kill')) {
+  const id = args[args.indexOf('kill') + 1];
+  const pid = Number(await readFile(join(dirname(root), id, 'init.pid'), 'utf8'));
+  process.kill(pid, 'SIGTERM');
+}

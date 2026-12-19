@@ -1,136 +1,200 @@
-import { availableParallelism, totalmem } from 'node:os';
+import { totalmem } from 'node:os';
 import { readFile } from 'node:fs/promises';
-import { resolve, sep } from 'node:path';
+import { posix } from 'node:path';
 import { type StoredContainer } from './types.js';
 
 type CpuStats = Readonly<Record<string, unknown>>;
+export type ContainerCpuSample = Readonly<{ read: string; cpu_stats: CpuStats }>;
+export type CgroupPaths = Readonly<{ unified?: string; controllers: Readonly<Record<string, string>> }>;
 
-export async function containerStats(container: StoredContainer, previous?: CpuStats): Promise<Record<string, unknown>> {
+export async function containerStats(container: StoredContainer, previous?: ContainerCpuSample): Promise<Record<string, unknown>> {
   const pid = container.state.running ? container.state.pid : 0;
-  const cgroup = pid > 0 ? await cgroupV2Path(pid) : undefined;
-  const [cpu, memory, processes, io, network] = await Promise.all([
-    readCpuStats(cgroup),
-    readMemoryStats(cgroup),
-    readPidsStats(cgroup),
-    readIoStats(cgroup),
-    pid > 0 && container.network.mode !== 'none' ? readNetworkStats(pid) : Promise.resolve(undefined),
+  const paths = pid > 0 ? await containerCgroupPaths(pid) : { controllers: {} };
+  const managedNetwork = container.network.mode === 'bridge'
+    || (container.network.mode === 'container' && !['host', 'none'].includes(container.network.networkId));
+  const interfaces = managedNetwork
+    ? [container.network.interfaceName ?? 'eth0', ...(container.network.secondaryEndpoints ?? []).map((endpoint) => endpoint.interfaceName)] : [];
+  const [metrics, system, network] = await Promise.all([
+    readCgroupMetrics(paths),
+    systemCpuUsage(),
+    pid > 0 && interfaces.length ? readNetworkStats(pid, interfaces) : Promise.resolve(undefined),
   ]);
-  const cpuStats: CpuStats = {
-    cpu_usage: cpu.usage,
-    system_cpu_usage: await systemCpuUsage(),
-    online_cpus: availableParallelism(),
-    throttling_data: cpu.throttling,
-  };
+  const cpuStats = { ...metrics.cpu, system_cpu_usage: system.usage, online_cpus: system.cpus };
   return {
-    id: container.id,
-    name: container.name,
-    os_type: 'linux',
-    read: new Date().toISOString(),
-    cpu_stats: cpuStats,
-    precpu_stats: previous ?? cpuStats,
-    memory_stats: memory,
-    pids_stats: processes,
-    blkio_stats: io,
+    id: container.id, name: '/' + container.name, os_type: 'linux', read: new Date().toISOString(),
+    cpu_stats: cpuStats, precpu_stats: previous?.cpu_stats ?? {},
+    ...(previous ? { preread: previous.read } : {}),
+    memory_stats: metrics.memory, pids_stats: metrics.pids, blkio_stats: metrics.io,
     ...(network ? { networks: network } : {}),
   };
 }
 
-export async function previousCpuStats(container: StoredContainer): Promise<CpuStats> {
-  const cgroup = container.state.running ? await cgroupV2Path(container.state.pid) : undefined;
-  const cpu = await readCpuStats(cgroup);
-  return {
-    cpu_usage: cpu.usage,
-    system_cpu_usage: await systemCpuUsage(),
-    online_cpus: availableParallelism(),
-    throttling_data: cpu.throttling,
-  };
+export async function previousCpuStats(container: StoredContainer): Promise<ContainerCpuSample> {
+  const paths = container.state.running && container.state.pid > 0
+    ? await containerCgroupPaths(container.state.pid) : { controllers: {} };
+  const [cpu, system] = await Promise.all([readCpuStats(paths), systemCpuUsage()]);
+  return { read: new Date().toISOString(), cpu_stats: { ...cpu, system_cpu_usage: system.usage, online_cpus: system.cpus } };
 }
 
-async function cgroupV2Path(pid: number): Promise<string | undefined> {
-  const content = await readText('/proc/' + pid + '/cgroup');
-  const unified = content.split(/\r?\n/).map((line) => /^0::(.+)$/.exec(line)?.[1]).find(Boolean);
-  if (!unified) {return undefined;}
-  const path = resolve('/sys/fs/cgroup', unified.replace(/^\/+/, ''));
-  return path === '/sys/fs/cgroup' || path.startsWith('/sys/fs/cgroup' + sep) ? path : undefined;
+async function containerCgroupPaths(pid: number): Promise<CgroupPaths> {
+  const [membership, mounts] = await Promise.all([readText('/proc/' + pid + '/cgroup'), readText('/proc/self/mountinfo')]);
+  return resolveCgroupPaths(membership, mounts);
 }
 
-async function readCpuStats(cgroup: string | undefined): Promise<Readonly<{
-  usage: Readonly<Record<string, unknown>>;
-  throttling: Readonly<Record<string, number>>;
-}>> {
-  const values = await readKeyValues(cgroup ? cgroup + '/cpu.stat' : undefined);
-  return {
-    usage: {
-      total_usage: (values.get('usage_usec') ?? 0) * 1_000,
-      usage_in_kernelmode: (values.get('system_usec') ?? 0) * 1_000,
-      usage_in_usermode: (values.get('user_usec') ?? 0) * 1_000,
-    },
-    throttling: {
-      periods: values.get('nr_periods') ?? 0,
-      throttled_periods: values.get('nr_throttled') ?? 0,
-      throttled_time: (values.get('throttled_usec') ?? 0) * 1_000,
-    },
-  };
-}
-
-async function readMemoryStats(cgroup: string | undefined): Promise<Record<string, unknown>> {
-  const [usageText, limitText, statsText] = await Promise.all([
-    readText(cgroup ? cgroup + '/memory.current' : undefined),
-    readText(cgroup ? cgroup + '/memory.max' : undefined),
-    readText(cgroup ? cgroup + '/memory.stat' : undefined),
-  ]);
-  const usage = numeric(usageText) ?? 0;
-  const limit = numeric(limitText) ?? totalmem();
-  const stats: Record<string, number> = {};
-  for (const line of statsText.split(/\r?\n/)) {
-    const match = /^(\S+)\s+(\d+)$/.exec(line.trim());
-    if (match?.[1] && match[2]) {stats[match[1]] = Number(match[2]);}
+// Mount roots can be subtrees, including in a cgroup namespace.
+export function resolveCgroupPaths(membership: string, mountinfo: string): CgroupPaths {
+  const groups = new Map<string, string>();
+  let unifiedGroup: string | undefined;
+  for (const line of membership.split('\n')) {
+    const match = /^\d+:([^:]*):(\/.*)$/.exec(line);
+    if (!match || !match[2] || match[2].split('/').includes('..')) {continue;}
+    if (!match[1]) {unifiedGroup = match[2];}
+    else {for (const controller of match[1].split(',')) {groups.set(controller, match[2]);}}
   }
-  return { usage, limit, stats };
+  const controllers: Record<string, string> = {};
+  const roots = new Map<string, number>();
+  let unified: string | undefined, unifiedRoot = -1;
+  const unescape = (value: string) => value.replace(/\\([0-7]{3})/g, (_, octal: string) => String.fromCharCode(parseInt(octal, 8)));
+  for (const line of mountinfo.split('\n')) {
+    const [left, right] = line.split(' - ');
+    if (!left || !right) {continue;}
+    const fields = left.split(' '), fs = right.split(' ');
+    if (!fields[3] || !fields[4] || !fs[0] || !fs[2] || !['cgroup', 'cgroup2'].includes(fs[0])) {continue;}
+    const root = unescape(fields[3]), mount = unescape(fields[4]);
+    const location = (group: string | undefined): string | undefined => {
+      if (!group || !root.startsWith('/') || !mount.startsWith('/')) {return undefined;}
+      const suffix = posix.relative(root, group);
+      if (suffix === '..' || suffix.startsWith('../') || posix.isAbsolute(suffix)) {return undefined;}
+      return posix.join(mount, suffix);
+    };
+    if (fs[0] === 'cgroup2') {
+      const path = location(unifiedGroup);
+      if (path && root.length > unifiedRoot) {unified = path; unifiedRoot = root.length;}
+    } else {
+      for (const controller of fs[2].split(',')) {
+        const path = location(groups.get(controller));
+        if (path && root.length > (roots.get(controller) ?? -1)) {controllers[controller] = path; roots.set(controller, root.length);}
+      }
+    }
+  }
+  return { ...(unified ? { unified } : {}), controllers };
 }
 
-async function readPidsStats(cgroup: string | undefined): Promise<Record<string, number>> {
-  const [currentText, limitText] = await Promise.all([
-    readText(cgroup ? cgroup + '/pids.current' : undefined),
-    readText(cgroup ? cgroup + '/pids.max' : undefined),
+export async function readCgroupMetrics(paths: CgroupPaths): Promise<{
+  cpu: Record<string, unknown>; memory: Record<string, unknown>; pids: Record<string, number>; io: Record<string, unknown>;
+}> {
+  const [cpu, memory, pids, io] = await Promise.all([
+    readCpuStats(paths), readMemoryStats(paths), readPidsStats(paths), readIoStats(paths),
   ]);
-  return { current: numeric(currentText) ?? 0, limit: numeric(limitText) ?? 0 };
+  return { cpu, memory, pids, io };
 }
 
-async function readIoStats(cgroup: string | undefined): Promise<Record<string, unknown>> {
-  const content = await readText(cgroup ? cgroup + '/io.stat' : undefined);
+async function readCpuStats(paths: CgroupPaths): Promise<Record<string, unknown>> {
+  const acct = paths.controllers.cpuacct;
+  const cpu = paths.controllers.cpu;
+  if (acct) {
+    const [total, perCpu, usage, throttle] = await Promise.all([
+      readNumber(acct, 'cpuacct.usage'), readText(acct + '/cpuacct.usage_percpu'),
+      readKeyValues(acct + '/cpuacct.stat'), readKeyValues(cpu ? cpu + '/cpu.stat' : undefined),
+    ]);
+    const perCpuValues = perCpu.trim().split(/\s+/).filter((v) => /^\d+$/.test(v)).map(Number);
+    return { cpu_usage: { total_usage: total ?? 0, usage_in_kernelmode: (usage.system ?? 0) * 10_000_000,
+      usage_in_usermode: (usage.user ?? 0) * 10_000_000, ...(perCpuValues.length ? { percpu_usage: perCpuValues } : {}) },
+    throttling_data: { periods: throttle.nr_periods ?? 0, throttled_periods: throttle.nr_throttled ?? 0,
+      throttled_time: throttle.throttled_time ?? 0 } };
+  }
+  const values = await readKeyValues(paths.unified ? paths.unified + '/cpu.stat' : undefined);
+  return { cpu_usage: { total_usage: (values.usage_usec ?? 0) * 1000,
+    usage_in_kernelmode: (values.system_usec ?? 0) * 1000, usage_in_usermode: (values.user_usec ?? 0) * 1000 },
+  throttling_data: { periods: values.nr_periods ?? 0, throttled_periods: values.nr_throttled ?? 0,
+    throttled_time: (values.throttled_usec ?? 0) * 1000 } };
+}
+
+async function readMemoryStats(paths: CgroupPaths): Promise<Record<string, unknown>> {
+  const legacy = paths.controllers.memory;
+  const dir = legacy ?? paths.unified;
+  if (!dir) {return { usage: 0, limit: 0, stats: {} };}
+  const [usage, limit, stats, extra, fail] = await Promise.all([
+    readNumber(dir, legacy ? 'memory.usage_in_bytes' : 'memory.current'),
+    readNumber(dir, legacy ? 'memory.limit_in_bytes' : 'memory.max'),
+    readKeyValues(dir + '/memory.stat'),
+    legacy ? readNumber(dir, 'memory.max_usage_in_bytes') : Promise.resolve(undefined),
+    legacy ? readNumber(dir, 'memory.failcnt') : readKeyValues(dir + '/memory.events').then((v) => v.oom),
+  ]);
+  return { usage: usage ?? 0, limit: Math.min(limit ?? totalmem(), totalmem()), stats,
+    ...(legacy && extra !== undefined ? { max_usage: extra } : {}),
+    ...(fail !== undefined ? { failcnt: fail } : {}) };
+}
+
+async function readPidsStats(paths: CgroupPaths): Promise<Record<string, number>> {
+  const dir = paths.controllers.pids ?? paths.unified;
+  const [current, limit] = await Promise.all([readNumber(dir, 'pids.current'), readNumber(dir, 'pids.max')]);
+  return { current: current ?? 0, limit: limit ?? 0 };
+}
+
+function parseBlockEntries(content: string): Array<Record<string, number | string>> {
+  const entries: Array<Record<string, number | string>> = [];
+  for (const line of content.split('\n')) {
+    const match = /^(\d+):(\d+)\s+(?:(\S+)\s+)?(\d+)\s*$/.exec(line.trim());
+    if (match) {entries.push({ major: Number(match[1]), minor: Number(match[2]), op: match[3] ?? '', value: Number(match[4]) });}
+  }
+  return entries;
+}
+
+async function readIoStats(paths: CgroupPaths): Promise<Record<string, unknown>> {
+  const legacy = paths.controllers.blkio;
+  if (legacy) {
+    const names = {
+      io_service_bytes_recursive: 'io_service_bytes_recursive', io_serviced_recursive: 'io_serviced_recursive',
+      io_queue_recursive: 'io_queued_recursive', io_service_time_recursive: 'io_service_time_recursive',
+      io_wait_time_recursive: 'io_wait_time_recursive', io_merged_recursive: 'io_merged_recursive',
+      io_time_recursive: 'time_recursive', sectors_recursive: 'sectors_recursive',
+    };
+    const result: Record<string, unknown> = {};
+    for (const [key, file] of Object.entries(names)) {
+      const content = await readText(legacy + '/blkio.' + file);
+      if (content) {result[key] = parseBlockEntries(content);}
+    }
+    const bytes = result.io_service_bytes_recursive as unknown[] | undefined;
+    const ops = result.io_serviced_recursive as unknown[] | undefined;
+    if (!bytes?.length && !ops?.length) {
+      for (const [key, file] of [['io_service_bytes_recursive', 'io_service_bytes'], ['io_serviced_recursive', 'io_serviced']] as const) {
+        const content = await readText(legacy + '/blkio.throttle.' + file);
+        if (content) {result[key] = parseBlockEntries(content);}
+      }
+    }
+    return result;
+  }
+  const content = await readText(paths.unified ? paths.unified + '/io.stat' : undefined);
   const bytes: Array<Record<string, number | string>> = [];
-  const operations: Array<Record<string, number | string>> = [];
-  for (const line of content.split(/\r?\n/)) {
+  for (const line of content.split('\n')) {
     const [device, ...fields] = line.trim().split(/\s+/);
     if (!device || !/^\d+:\d+$/.test(device)) {continue;}
     const [major, minor] = device.split(':').map(Number);
     const values = new Map(fields.map((field) => {
       const [key, value] = field.split('=');
-      return [key ?? '', Number(value)] as const;
+      return [key ?? '', numeric(value ?? '') ?? 0] as const;
     }));
-    for (const [operation, key] of [['Read', 'rbytes'], ['Write', 'wbytes']] as const) {
-      const value = values.get(key);
-      if (value !== undefined) {bytes.push({ major: major!, minor: minor!, op: operation, value });}
-    }
-    for (const [operation, key] of [['Read', 'rios'], ['Write', 'wios']] as const) {
-      const value = values.get(key);
-      if (value !== undefined) {operations.push({ major: major!, minor: minor!, op: operation, value });}
-    }
+    bytes.push({ major: major!, minor: minor!, op: 'read', value: values.get('rbytes') ?? 0 },
+      { major: major!, minor: minor!, op: 'write', value: values.get('wbytes') ?? 0 });
   }
-  return { io_service_bytes_recursive: bytes, io_serviced_recursive: operations };
+  return { io_service_bytes_recursive: bytes };
 }
 
-async function readNetworkStats(pid: number): Promise<Record<string, unknown> | undefined> {
+async function readNetworkStats(pid: number, interfaces: readonly string[]): Promise<Record<string, unknown> | undefined> {
   const content = await readText('/proc/' + pid + '/net/dev');
   if (!content) {return undefined;}
+  return parseNetworkStats(content, interfaces);
+}
+
+export function parseNetworkStats(content: string, interfaces: readonly string[]): Record<string, unknown> {
   const result: Record<string, unknown> = {};
   for (const line of content.split(/\r?\n/).slice(2)) {
     const separator = line.indexOf(':');
     if (separator < 0) {continue;}
     const name = line.slice(0, separator).trim();
     const values = line.slice(separator + 1).trim().split(/\s+/).map(Number);
-    if (!name || values.length < 16) {continue;}
+    if (!interfaces.includes(name) || values.length < 16) {continue;}
     result[name] = {
       rx_bytes: values[0],
       rx_packets: values[1],
@@ -145,20 +209,33 @@ async function readNetworkStats(pid: number): Promise<Record<string, unknown> | 
   return result;
 }
 
-async function systemCpuUsage(): Promise<number> {
-  const firstLine = (await readText('/proc/stat')).split(/\r?\n/, 1)[0] ?? '';
-  const values = firstLine.trim().split(/\s+/).slice(1).map(Number).filter(Number.isFinite);
-  return values.reduce((sum, value) => sum + value, 0) * 10_000_000;
+export function parseSystemCpuUsage(content: string): { usage: number; cpus: number } {
+  const lines = content.split('\n');
+  const fields = (lines[0] ?? '').trim().split(/\s+/);
+  const ticks = fields[0] === 'cpu' ? fields.slice(1, 8).map(Number).filter(Number.isFinite).reduce((sum, n) => sum + n, 0) : 0;
+  let cpus = 0;
+  for (const line of lines.slice(1)) {
+    if (/^cpu\d+\s/.test(line)) {cpus++;}
+    else {break;}
+  }
+  return { usage: ticks * 10_000_000, cpus };
 }
 
-async function readKeyValues(path: string | undefined): Promise<Map<string, number>> {
-  const result = new Map<string, number>();
-  const content = await readText(path);
-  for (const line of content.split(/\r?\n/)) {
+async function systemCpuUsage(): Promise<{ usage: number; cpus: number }> {
+  return parseSystemCpuUsage(await readText('/proc/stat'));
+}
+
+async function readKeyValues(path: string | undefined): Promise<Record<string, number>> {
+  const result: Record<string, number> = {};
+  for (const line of (await readText(path)).split('\n')) {
     const match = /^(\S+)\s+(\d+)$/.exec(line.trim());
-    if (match?.[1] && match[2]) {result.set(match[1], Number(match[2]));}
+    if (match?.[1] && match[2]) {result[match[1]] = Number(match[2]);}
   }
   return result;
+}
+
+async function readNumber(dir: string | undefined, file: string): Promise<number | undefined> {
+  return numeric(await readText(dir ? dir + '/' + file : undefined));
 }
 
 async function readText(path: string | undefined): Promise<string> {
@@ -168,6 +245,8 @@ async function readText(path: string | undefined): Promise<string> {
 }
 
 function numeric(value: string): number | undefined {
-  const result = Number(value.trim());
-  return Number.isFinite(result) && result >= 0 ? result : undefined;
+  const text = value.trim();
+  if (!/^\d+$/.test(text)) {return undefined;}
+  const result = Number(text);
+  return Number.isFinite(result) ? result : undefined;
 }

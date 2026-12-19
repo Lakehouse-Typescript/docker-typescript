@@ -7,6 +7,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { Transform, type TransformCallback } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { createGzip } from 'node:zlib';
+import { tmpdir } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
 import { type EngineConfig } from '../daemon/config.js';
 import { EngineEventBus } from '../engine/events.js';
@@ -79,10 +80,14 @@ export class PluginEngine {
   private readonly pluginDirectory: string;
   private readonly recordsDirectory: string;
   private readonly runtimeDirectory: string;
+  private readonly socketDirectoryParent: string;
+  private execDirectoryRoot = '';
   private readonly bundleDirectory: string;
   private readonly temporaryDirectory: string;
   private readonly records = new Map<string, PluginRecord>();
   private readonly processes = new Map<string, PluginRuntime>();
+  private readonly restarting = new Map<string, Promise<void>>();
+  private readonly stoppingPlugins = new Set<string>();
   private shuttingDown = false;
   private writeQueue: Promise<void> = Promise.resolve();
   private swarmTaskQueue: Promise<void> = Promise.resolve();
@@ -96,11 +101,13 @@ export class PluginEngine {
     this.pluginDirectory = join(config.dataRoot, 'plugins');
     this.recordsDirectory = join(this.pluginDirectory, 'records');
     this.runtimeDirectory = join(this.pluginDirectory, 'runc');
+    this.socketDirectoryParent = tmpdir().length <= 48 ? tmpdir() : '/tmp';
     this.bundleDirectory = join(this.pluginDirectory, 'bundles');
     this.temporaryDirectory = join(this.pluginDirectory, 'tmp');
   }
 
   async initialize(): Promise<void> {
+    this.execDirectoryRoot = await mkdtemp(join(this.socketDirectoryParent, 'dts-'));
     await Promise.all([
       mkdir(this.recordsDirectory, { recursive: true, mode: 0o700 }),
       mkdir(this.runtimeDirectory, { recursive: true, mode: 0o700 }),
@@ -129,11 +136,13 @@ export class PluginEngine {
     this.shuttingDown = true;
     for (const record of this.records.values()) {
       if (record.plugin.Enabled) {
+        await this.restarting.get(record.plugin.Id)?.catch(() => undefined);
         await this.stopRuntime(record).catch((error: unknown) => {
           console.error('Plugin shutdown failed:', record.plugin.Name, errorMessage(error));
         });
       }
     }
+    if (this.execDirectoryRoot) {await rm(this.execDirectoryRoot, { recursive: true, force: true });}
   }
 
   async list(filters: Readonly<Record<string, readonly string[]>> = {}): Promise<readonly PluginObject[]> {
@@ -179,23 +188,25 @@ export class PluginEngine {
         await this.upgrade(name, remote, privileges);
         record = this.records.get(record.plugin.Id)!;
       } else {
-        const pulled = await this.fetchPlugin(remote, undefined, true);
-        validatePrivileges(pluginPrivileges(pulled.config), normalizePrivileges(privileges));
-        const rootfs = await this.unpackPulledRootfs(pulled);
-        try {
-          record = await this.createRecord(
-            name,
-            pulled.pluginReference,
-            pulled.config,
-            pulled.configDigest,
-            pulled.manifestDigest,
-            pulled.layers,
-            rootfs,
-            { swarmServiceId: serviceId },
-          );
-        } finally {
-          await rm(rootfs, { recursive: true, force: true });
-        }
+        record = await this.images.withBlobTransaction(async () => {
+          const pulled = await this.fetchPlugin(remote, undefined, true);
+          validatePrivileges(pluginPrivileges(pulled.config), normalizePrivileges(privileges));
+          const rootfs = await this.unpackPulledRootfs(pulled);
+          try {
+            return await this.createRecord(
+              name,
+              pulled.pluginReference,
+              pulled.config,
+              pulled.configDigest,
+              pulled.manifestDigest,
+              pulled.layers,
+              rootfs,
+              { swarmServiceId: serviceId },
+            );
+          } finally {
+            await rm(rootfs, { recursive: true, force: true });
+          }
+        });
       }
 
       record = this.records.get(record.plugin.Id)!;
@@ -260,7 +271,14 @@ export class PluginEngine {
     if (!socketName || socketName.startsWith('/') || socketName.split(/[\\/]/).includes('..')) {
       throw new ImageEngineError(500, 'Plugin socket path is invalid');
     }
-    return join(this.execDirectory(record.plugin.Id), socketName);
+    const socketPath = join(this.execDirectory(record.plugin.Id), socketName);
+    assertUnixSocketPath(socketPath);
+    return socketPath;
+  }
+
+  loggingDirectoryForCapability(reference: string): string {
+    this.socketPathForCapability(reference, 'logdriver');
+    return join(this.execDirectory(this.resolve(reference).plugin.Id), 'logging');
   }
 
   referencedBlobDigests(): readonly string[] {
@@ -277,103 +295,109 @@ export class PluginEngine {
   }
 
   async pull(remote: string, localName: string | undefined, privileges: unknown, authValue?: string): Promise<void> {
-    const pulled = await this.fetchPlugin(remote, authValue, true);
-    validatePrivileges(pluginPrivileges(pulled.config), normalizePrivileges(privileges));
-    const name = normalizePluginName(localName ?? imageReferenceTag(pulled.reference));
-    const rootfs = await this.unpackPulledRootfs(pulled);
-    try {
-      const record = await this.createRecord(name, pulled.pluginReference, pulled.config, pulled.configDigest, pulled.manifestDigest, pulled.layers, rootfs);
-      this.events.emit('plugin', 'install', record.plugin.Id, { name: record.plugin.Name });
-    } finally {
-      await rm(rootfs, { recursive: true, force: true });
-    }
+    return this.images.withBlobTransaction(async () => {
+      const pulled = await this.fetchPlugin(remote, authValue, true);
+      validatePrivileges(pluginPrivileges(pulled.config), normalizePrivileges(privileges));
+      const name = normalizePluginName(localName ?? imageReferenceTag(pulled.reference));
+      const rootfs = await this.unpackPulledRootfs(pulled);
+      try {
+        const record = await this.createRecord(name, pulled.pluginReference, pulled.config, pulled.configDigest, pulled.manifestDigest, pulled.layers, rootfs);
+        this.events.emit('plugin', 'install', record.plugin.Id, { name: record.plugin.Name });
+      } finally {
+        await rm(rootfs, { recursive: true, force: true });
+      }
+    });
   }
 
   async createFromArchive(nameValue: string, request: NodeJS.ReadableStream): Promise<void> {
-    const name = normalizePluginName(nameValue);
-    const temp = await mkdtemp(join(this.temporaryDirectory, 'create-'));
-    const archivePath = join(temp, 'plugin.tar');
-    const unpacked = join(temp, 'unpacked');
-    const rootfs = join(temp, 'rootfs');
-    await mkdir(unpacked, { recursive: true, mode: 0o700 });
-    try {
-      const lengthValue = Number((request as NodeJS.ReadableStream & { headers?: Record<string, unknown> }).headers?.['content-length'] ?? 0);
-      if (Number.isFinite(lengthValue) && lengthValue > MAX_PLUGIN_ARCHIVE_BYTES) {
-        throw new ImageEngineError(413, 'Plugin archive exceeds the 32 GiB limit');
-      }
-      await pipeline(request, new SizeLimitTransform(MAX_PLUGIN_ARCHIVE_BYTES), createWriteStream(archivePath, { flags: 'wx', mode: 0o600 }));
-      const entries = await listTarEntries(archivePath);
-      let configMember: string | undefined;
-      let hasRootfs = false;
-      for (const member of entries) {
-        const normalized = normalizeArchiveMember(member);
-        if (normalized === 'config.json') {
-          if (configMember !== undefined) {throw new ImageEngineError(400, 'Plugin archive contains more than one config.json');}
-          configMember = member;
-        } else if (normalized === 'rootfs' || normalized.startsWith('rootfs/')) {
-          hasRootfs = true;
-        } else if (normalized !== '.') {
-          throw new ImageEngineError(400, 'Plugin archive contains an unsupported path: ' + member);
+    return this.images.withBlobTransaction(async () => {
+      const name = normalizePluginName(nameValue);
+      const temp = await mkdtemp(join(this.temporaryDirectory, 'create-'));
+      const archivePath = join(temp, 'plugin.tar');
+      const unpacked = join(temp, 'unpacked');
+      const rootfs = join(temp, 'rootfs');
+      await mkdir(unpacked, { recursive: true, mode: 0o700 });
+      try {
+        const lengthValue = Number((request as NodeJS.ReadableStream & { headers?: Record<string, unknown> }).headers?.['content-length'] ?? 0);
+        if (Number.isFinite(lengthValue) && lengthValue > MAX_PLUGIN_ARCHIVE_BYTES) {
+          throw new ImageEngineError(413, 'Plugin archive exceeds the 32 GiB limit');
         }
+        await pipeline(request, new SizeLimitTransform(MAX_PLUGIN_ARCHIVE_BYTES), createWriteStream(archivePath, { flags: 'wx', mode: 0o600 }));
+        const entries = await listTarEntries(archivePath);
+        let configMember: string | undefined;
+        let hasRootfs = false;
+        for (const member of entries) {
+          const normalized = normalizeArchiveMember(member);
+          if (normalized === 'config.json') {
+            if (configMember !== undefined) {throw new ImageEngineError(400, 'Plugin archive contains more than one config.json');}
+            configMember = member;
+          } else if (normalized === 'rootfs' || normalized.startsWith('rootfs/')) {
+            hasRootfs = true;
+          } else if (normalized !== '.') {
+            throw new ImageEngineError(400, 'Plugin archive contains an unsupported path: ' + member);
+          }
+        }
+        if (!configMember) {throw new ImageEngineError(400, 'Plugin archive does not contain config.json');}
+        if (!hasRootfs) {throw new ImageEngineError(400, 'Plugin archive does not contain a rootfs directory');}
+        const configBytes = await readTarEntry(archivePath, configMember, MAX_PLUGIN_CONFIG_BYTES);
+        const config = normalizePluginConfig(parseJson(configBytes, 'Plugin config.json'));
+        await extractPluginArchive(archivePath, unpacked);
+        const extractedRoot = join(unpacked, 'rootfs');
+        const rootStat = await lstat(extractedRoot).catch((error: unknown) => {
+          if (isMissingFile(error)) {throw new ImageEngineError(400, 'Plugin archive does not contain a rootfs directory');}
+          throw error;
+        });
+        if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) {
+          throw new ImageEngineError(400, 'Plugin rootfs must be a directory');
+        }
+        await rename(extractedRoot, rootfs);
+        await ensurePluginDestination(rootfs, '/run/docker/plugins', true);
+        const artifact = await this.createArtifact(config, rootfs);
+        const record = await this.createRecord(name, name, artifact.config, artifact.configDigest, artifact.manifestDigest, artifact.layers, rootfs);
+        this.events.emit('plugin', 'create', record.plugin.Id, { name: record.plugin.Name });
+      } finally {
+        await rm(temp, { recursive: true, force: true });
       }
-      if (!configMember) {throw new ImageEngineError(400, 'Plugin archive does not contain config.json');}
-      if (!hasRootfs) {throw new ImageEngineError(400, 'Plugin archive does not contain a rootfs directory');}
-      const configBytes = await readTarEntry(archivePath, configMember, MAX_PLUGIN_CONFIG_BYTES);
-      const config = normalizePluginConfig(parseJson(configBytes, 'Plugin config.json'));
-      await extractPluginArchive(archivePath, unpacked);
-      const extractedRoot = join(unpacked, 'rootfs');
-      const rootStat = await lstat(extractedRoot).catch((error: unknown) => {
-        if (isMissingFile(error)) {throw new ImageEngineError(400, 'Plugin archive does not contain a rootfs directory');}
-        throw error;
-      });
-      if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) {
-        throw new ImageEngineError(400, 'Plugin rootfs must be a directory');
-      }
-      await rename(extractedRoot, rootfs);
-      await ensurePluginDestination(rootfs, '/run/docker/plugins', true);
-      const artifact = await this.createArtifact(config, rootfs);
-      const record = await this.createRecord(name, name, artifact.config, artifact.configDigest, artifact.manifestDigest, artifact.layers, rootfs);
-      this.events.emit('plugin', 'create', record.plugin.Id, { name: record.plugin.Name });
-    } finally {
-      await rm(temp, { recursive: true, force: true });
-    }
+    });
   }
 
   async upgrade(reference: string, remote: string, privileges: unknown, authValue?: string): Promise<void> {
-    const previous = this.resolve(reference);
-    if (previous.plugin.Enabled) {throw new ImageEngineError(409, 'Plugin must be disabled before it can be upgraded');}
-    const pulled = await this.fetchPlugin(remote, authValue, true);
-    validatePrivileges(pluginPrivileges(pulled.config), normalizePrivileges(privileges));
-    const rootfs = await this.unpackPulledRootfs(pulled);
-    const pluginRoot = this.pluginRoot(previous.plugin.Id);
-    const currentRoot = join(pluginRoot, 'rootfs');
-    const backupRoot = join(pluginRoot, 'rootfs-upgrade-backup');
-    try {
-      await rm(backupRoot, { recursive: true, force: true });
-      await rename(currentRoot, backupRoot);
-      try {await rename(rootfs, currentRoot);}
-      catch (error) {
-        await rename(backupRoot, currentRoot).catch(() => undefined);
-        throw error;
+    return this.images.withBlobTransaction(async () => {
+      const previous = this.resolve(reference);
+      if (previous.plugin.Enabled) {throw new ImageEngineError(409, 'Plugin must be disabled before it can be upgraded');}
+      const pulled = await this.fetchPlugin(remote, authValue, true);
+      validatePrivileges(pluginPrivileges(pulled.config), normalizePrivileges(privileges));
+      const rootfs = await this.unpackPulledRootfs(pulled);
+      const pluginRoot = this.pluginRoot(previous.plugin.Id);
+      const currentRoot = join(pluginRoot, 'rootfs');
+      const backupRoot = join(pluginRoot, 'rootfs-upgrade-backup');
+      try {
+        await rm(backupRoot, { recursive: true, force: true });
+        await rename(currentRoot, backupRoot);
+        try {await rename(rootfs, currentRoot);}
+        catch (error) {
+          await rename(backupRoot, currentRoot).catch(() => undefined);
+          throw error;
+        }
+        const updatedPlugin = {
+          ...previous.plugin,
+          PluginReference: pulled.pluginReference,
+          Config: cloneJson(pulled.config),
+          Settings: initializeSettings(pulled.config),
+        };
+        const updated = { ...previous, plugin: updatedPlugin, configDigest: pulled.configDigest, manifestDigest: pulled.manifestDigest, layers: pulled.layers };
+        try {await this.save(updated);}
+        catch (error) {
+          await rm(currentRoot, { recursive: true, force: true });
+          await rename(backupRoot, currentRoot);
+          throw error;
+        }
+        await rm(backupRoot, { recursive: true, force: true });
+        this.records.set(updated.plugin.Id, updated);
+      } finally {
+        await rm(rootfs, { recursive: true, force: true });
       }
-      const updatedPlugin = {
-        ...previous.plugin,
-        PluginReference: pulled.pluginReference,
-        Config: cloneJson(pulled.config),
-        Settings: initializeSettings(pulled.config),
-      };
-      const updated = { ...previous, plugin: updatedPlugin, configDigest: pulled.configDigest, manifestDigest: pulled.manifestDigest, layers: pulled.layers };
-      try {await this.save(updated);}
-      catch (error) {
-        await rm(currentRoot, { recursive: true, force: true });
-        await rename(backupRoot, currentRoot);
-        throw error;
-      }
-      await rm(backupRoot, { recursive: true, force: true });
-      this.records.set(updated.plugin.Id, updated);
-    } finally {
-      await rm(rootfs, { recursive: true, force: true });
-    }
+    });
   }
 
   async enable(reference: string, timeoutSeconds = 0): Promise<void> {
@@ -394,26 +418,34 @@ export class PluginEngine {
     const record = this.resolve(reference);
     if (!record.plugin.Enabled) {throw new ImageEngineError(409, 'Plugin is already disabled: ' + record.plugin.Name);}
     if (!force && await this.usageChecker?.(record.plugin.Name)) {
-      throw new ImageEngineError(409, 'Plugin is in use by a volume: ' + record.plugin.Name);
+      throw new ImageEngineError(409, 'Plugin is in use: ' + record.plugin.Name);
     }
-    await this.stopRuntime(record);
-    const disabled = { ...record, plugin: { ...record.plugin, Enabled: false } };
-    try {await this.save(disabled);}
-    catch (error) {
-      try {await this.startRuntime(record, 0);}
-      catch (restartError) {
-        console.error('Plugin rollback restart failed:', record.plugin.Name, errorMessage(restartError));
+    const id = record.plugin.Id;
+    if (this.stoppingPlugins.has(id)) {throw new ImageEngineError(409, 'Plugin is being disabled: ' + record.plugin.Name);}
+    this.stoppingPlugins.add(id);
+    try {
+      await this.restarting.get(id)?.catch(() => undefined);
+      await this.stopRuntime(record);
+      const disabled = { ...record, plugin: { ...record.plugin, Enabled: false } };
+      try {await this.save(disabled);}
+      catch (error) {
+        try {await this.startRuntime(record, 0);}
+        catch (restartError) {
+          console.error('Plugin rollback restart failed:', record.plugin.Name, errorMessage(restartError));
+        }
+        throw error;
       }
-      throw error;
+      this.records.set(disabled.plugin.Id, disabled);
+      this.events.emit('plugin', 'disable', disabled.plugin.Id, { name: disabled.plugin.Name });
+    } finally {
+      this.stoppingPlugins.delete(id);
     }
-    this.records.set(disabled.plugin.Id, disabled);
-    this.events.emit('plugin', 'disable', disabled.plugin.Id, { name: disabled.plugin.Name });
   }
 
   async remove(reference: string, force = false): Promise<PluginObject> {
     let record = this.resolve(reference);
     if (!force && await this.usageChecker?.(record.plugin.Name)) {
-      throw new ImageEngineError(409, 'Plugin is in use by a volume: ' + record.plugin.Name);
+      throw new ImageEngineError(409, 'Plugin is in use: ' + record.plugin.Name);
     }
     if (record.plugin.Enabled) {
       if (!force) {throw new ImageEngineError(409, 'Plugin is active: ' + record.plugin.Name);}
@@ -529,7 +561,10 @@ export class PluginEngine {
   }
 
   info(): Record<string, readonly string[]> {
-    const groups: Record<string, string[]> = { Volume: ['local'], Network: ['bridge', 'host', 'null'], Authorization: [] };
+    const groups: Record<string, string[]> = {
+      Volume: ['local'], Network: ['bridge', 'host', 'null'], Authorization: [],
+      Log: ['awslogs', 'fluentd', 'gcplogs', 'gelf', 'journald', 'json-file', 'local', 'splunk', 'syslog'],
+    };
     for (const record of this.records.values()) {
       if (!record.plugin.Enabled) {continue;}
       for (const capability of pluginCapabilities(record.plugin.Config)) {
@@ -728,6 +763,7 @@ export class PluginEngine {
     await rm(bundle, { recursive: true, force: true });
     await rm(runDirectory, { recursive: true, force: true });
     await mkdir(runDirectory, { recursive: true, mode: 0o700 });
+    await mkdir(join(runDirectory, 'logging'), { mode: 0o700 });
     await mkdir(bundle, { recursive: true, mode: 0o700 });
     await this.writeRuntimeSpec(record, bundle, rootfs, runDirectory);
     await this.runRunc(['delete', '--force', record.plugin.Id]).catch(() => undefined);
@@ -766,32 +802,34 @@ export class PluginEngine {
   }
 
   private async restartAfterExit(record: PluginRecord): Promise<void> {
-    const current = this.records.get(record.plugin.Id);
-    if (!current?.plugin.Enabled || this.shuttingDown || this.processes.has(record.plugin.Id)) {return;}
-    try {await this.startRuntime(current, 0);}
+    const id = record.plugin.Id;
+    const current = this.records.get(id);
+    if (!current?.plugin.Enabled || this.shuttingDown || this.processes.has(id) || this.stoppingPlugins.has(id) || this.restarting.has(id)) {return;}
+    const restart = this.startRuntime(current, 0);
+    this.restarting.set(id, restart);
+    try {await restart;}
     catch (error) {
       console.error('Plugin restart failed:', current.plugin.Name, errorMessage(error));
       const timer = setTimeout(() => {void this.restartAfterExit(current);}, 5_000);
       timer.unref();
-    }
+    } finally {this.restarting.delete(id);}
   }
 
   private async stopRuntime(record: PluginRecord): Promise<void> {
     const runtime = this.processes.get(record.plugin.Id);
-    if (!runtime) {
-      await this.runRunc(['delete', '--force', record.plugin.Id]).catch(() => undefined);
-      return;
+    if (runtime) {
+      runtime.stopping.value = true;
+      await this.runRunc(['kill', record.plugin.Id, 'SIGTERM']).catch(() => undefined);
+      const terminated = runtime.exited.then(() => true, () => true);
+      let exited = await Promise.race([terminated, delay(10_000, false, { ref: false })]);
+      if (!exited) {
+        await this.runRunc(['kill', record.plugin.Id, 'SIGKILL']).catch(() => undefined);
+        runtime.child.kill('SIGTERM');
+        exited = await Promise.race([terminated, delay(2_000, false, { ref: false })]);
+      }
+      if (!exited) {runtime.child.kill('SIGKILL'); await Promise.race([terminated, delay(2_000, false, { ref: false })]);}
+      if (this.processes.get(record.plugin.Id) === runtime) {this.processes.delete(record.plugin.Id);}
     }
-    runtime.stopping.value = true;
-    await this.runRunc(['kill', record.plugin.Id, 'SIGTERM']).catch(() => undefined);
-    let exited = await Promise.race([runtime.exited.then(() => true), delay(10_000).then(() => false)]);
-    if (!exited) {
-      await this.runRunc(['kill', record.plugin.Id, 'SIGKILL']).catch(() => undefined);
-      runtime.child.kill('SIGTERM');
-      exited = await Promise.race([runtime.exited.then(() => true), delay(2_000).then(() => false)]);
-    }
-    if (!exited) {runtime.child.kill('SIGKILL'); await Promise.race([runtime.exited, delay(2_000)]);}
-    this.processes.delete(record.plugin.Id);
     await this.runRunc(['delete', '--force', record.plugin.Id]).catch(() => undefined);
     await rm(this.bundlePath(record.plugin.Id), { recursive: true, force: true });
     await rm(this.execDirectory(record.plugin.Id), { recursive: true, force: true });
@@ -830,6 +868,7 @@ export class PluginEngine {
       throw new ImageEngineError(500, 'Plugin socket path is invalid');
     }
     const socketPath = join(this.execDirectory(record.plugin.Id), socketName);
+    assertUnixSocketPath(socketPath);
     return new Promise((resolvePromise, rejectPromise) => {
       const request = httpRequest({
         socketPath,
@@ -874,6 +913,7 @@ export class PluginEngine {
     const config = record.plugin.Config;
     const socketPath = join(rootfs, 'run', 'docker', 'plugins');
     await ensurePluginDestination(rootfs, '/run/docker/plugins', true);
+    await ensurePluginDestination(rootfs, '/run/docker/logging', true);
     await mkdir(socketPath, { recursive: true, mode: 0o755 });
     for (const destination of ['/proc', '/dev', '/dev/pts', '/dev/shm', '/dev/mqueue', '/sys', '/dev/null', '/dev/zero', '/dev/full', '/dev/random', '/dev/urandom']) {
       await ensurePluginDestination(rootfs, destination, destination !== '/dev/null' && destination !== '/dev/zero'
@@ -887,6 +927,7 @@ export class PluginEngine {
       { destination: '/dev/mqueue', type: 'mqueue', source: 'mqueue', options: ['nosuid', 'noexec', 'nodev'] },
       { destination: '/sys', type: 'sysfs', source: 'sysfs', options: ['nosuid', 'noexec', 'nodev', 'ro'] },
       { destination: '/run/docker/plugins', type: 'bind', source: runDirectory, options: ['rbind', 'rw', 'rshared'] },
+      { destination: '/run/docker/logging', type: 'bind', source: join(runDirectory, 'logging'), options: ['bind', 'rw'] },
       ...['/dev/null', '/dev/zero', '/dev/full', '/dev/random', '/dev/urandom'].map((path) =>
         ({ destination: path, type: 'bind', source: path, options: ['rbind', 'rw'] })),
     ];
@@ -938,6 +979,7 @@ export class PluginEngine {
     if (!socketName || socketName.startsWith('/') || socketName.split(/[\\/]/).includes('..')) {
       throw new ImageEngineError(400, 'Plugin interface socket must be a relative path');
     }
+    assertUnixSocketPath(join(runDirectory, socketName));
     await mkdir(dirname(join(runDirectory, socketName)), { recursive: true, mode: 0o700 });
     const args = [...stringArray(config.Entrypoint), ...record.plugin.Settings.Args];
     if (args.length === 0) {throw new ImageEngineError(400, 'Plugin config requires a non-empty Entrypoint');}
@@ -1004,7 +1046,10 @@ export class PluginEngine {
   private pluginRoot(id: string): string {return join(this.pluginDirectory, id);}
   private recordPath(id: string): string {return join(this.recordsDirectory, id + '.json');}
   private bundlePath(id: string): string {return join(this.bundleDirectory, id);}
-  private execDirectory(id: string): string {return join(this.pluginDirectory, 'exec', id);}
+  private execDirectory(id: string): string {
+    const pluginKey = createHash('sha256').update(id).digest('hex').slice(0, 16);
+    return join(this.execDirectoryRoot, pluginKey);
+  }
 
   private async save(record: PluginRecord): Promise<void> {
     const previous = this.writeQueue;
@@ -1014,7 +1059,10 @@ export class PluginEngine {
     const path = this.recordPath(record.plugin.Id);
     const temp = path + '.tmp-' + process.pid + '-' + randomBytes(8).toString('hex');
     try {await writeFile(temp, JSON.stringify(record), { flag: 'wx', mode: 0o600 }); await rename(temp, path);}
-    finally {await rm(temp, { force: true }); release();}
+    finally {
+      try {await rm(temp, { force: true });}
+      finally {release();}
+    }
   }
 
   private async releaseSwarmTaskLocked(taskId: string): Promise<void> {
@@ -1359,6 +1407,12 @@ function pluginCapabilities(config: Record<string, unknown>): string[] {
 function normalizeCapabilityType(value: string): string {
   const capability = value.split('/', 1)[0]!.split('.').at(-1) ?? value;
   return capability.toLowerCase();
+}
+
+function assertUnixSocketPath(path: string): void {
+  if (Buffer.byteLength(path) >= 108) {
+    throw new ImageEngineError(400, 'Plugin interface socket path exceeds the Unix socket path limit');
+  }
 }
 
 function pluginPrivileges(config: Record<string, unknown>): Record<string, unknown>[] {

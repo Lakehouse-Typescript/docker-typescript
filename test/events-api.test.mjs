@@ -1,0 +1,144 @@
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { EventEmitter, once } from 'node:events';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { request } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { promisify } from 'node:util';
+import { defaultEngineConfig } from '../dist/daemon/config.js';
+import { createEngineRequestHandler } from '../dist/daemon/routes.js';
+import { startEngine } from '../dist/daemon/server.js';
+import { EngineEventBus, eventMatches } from '../dist/engine/events.js';
+
+function call(socketPath, method, path, body) {
+  const data = body === undefined ? undefined : Buffer.from(JSON.stringify(body));
+  return new Promise((resolve, reject) => {
+    const req = request({ socketPath, method, path, headers: data ? { 'content-length': data.length } : {} }, (res) => {
+      const chunks = [];
+      res.on('data', (chunk) => chunks.push(chunk));
+      res.once('error', reject);
+      res.once('end', () => resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString(), headers: res.headers }));
+    });
+    req.once('error', reject);
+    req.end(data);
+  });
+}
+
+test('Event history, subscriptions and filters follow Docker event attributes', () => {
+  const events = new EngineEventBus();
+  const received = [];
+  const unsubscribe = events.subscribe((event) => received.push(event));
+  const first = events.emit('container', 'health_status: healthy', 'abc123', {
+    name: 'app', image: 'docker.io/library/alpine:latest', team: 'blue',
+  });
+  assert.equal(events.listenerCount, 1);
+  assert.equal(eventMatches(first, { type: ['container'], event: ['health_status'], container: ['/app'],
+    image: ['alpine'], label: ['team=blue', 'name'] }), true);
+  assert.equal(eventMatches(first, { label: ['team=red', 'name'] }), false);
+  assert.equal(eventMatches(first, { network: ['abc'] }), false);
+  assert.equal(eventMatches(first, { scope: ['local'], custom: ['abc123'] }), true);
+  unsubscribe();
+  for (let i = 0; i < 512; i += 1) {events.emit('volume', 'create', String(i), { name: String(i) });}
+  assert.equal(received.length, 1);
+  assert.equal(events.listenerCount, 0);
+  assert.equal(events.since(0).length, 512);
+  assert.equal(events.since(0)[0].Actor.ID, '0');
+});
+
+test('Event API streams matching events, replays history and validates query parameters', { timeout: 15000 }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'docker-ts-events-'));
+  const socketPath = join(root, 'engine.sock');
+  let engine;
+  let stream;
+  t.after(async () => {
+    stream?.destroy();
+    await engine?.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  engine = await startEngine({ ...defaultEngineConfig(), host: 'unix://' + socketPath, dataRoot: join(root, 'data'), cdiSpecDirs: [] });
+  const api = (method, path, body) => call(socketPath, method, '/v1.57' + path, body);
+  const filters = encodeURIComponent(JSON.stringify({ type: ['volume'], label: ['team=blue'] }));
+  stream = request({ socketPath, path: '/v1.57/events?filters=' + filters });
+  const responsePromise = once(stream, 'response');
+  stream.end();
+  const [response] = await responsePromise;
+  assert.equal(response.statusCode, 200);
+  assert.equal(response.headers['content-type'], 'application/jsonl');
+  const message = once(response, 'data');
+  assert.equal((await api('POST', '/volumes/create', { Name: 'red', Labels: { team: 'red' } })).status, 201);
+  assert.equal((await api('POST', '/volumes/create', { Name: 'blue', Labels: { team: 'blue' } })).status, 201);
+  const event = JSON.parse((await message)[0].toString());
+  assert.equal(event.Actor.ID, 'blue');
+  assert.equal(event.Action, 'create');
+  response.destroy();
+  const replay = await api('GET', '/events?since=0&until=' + Date.now() + '&filters=' + filters);
+  assert.equal(replay.status, 200);
+  assert.deepEqual(replay.body.trim().split('\n').map((line) => JSON.parse(line).Actor.ID), ['blue']);
+  for (const query of ['since=bad-value', 'until=bad-value', 'filters=%7B', 'filters=%5B%5D',
+    'filters=' + encodeURIComponent('{"type":[1]}')]) {
+    assert.equal((await api('GET', '/events?' + query)).status, 400, query);
+  }
+  assert.equal((await api('GET', '/system/df?type=invalid')).status, 400);
+  assert.equal((await api('GET', '/system/df?type=volume')).status, 200);
+  for (const query of ['max-used-space=-1', 'reserved-space=9007199254740992',
+    'filters=' + encodeURIComponent('{"unknown":["x"]}'),
+    'filters=' + encodeURIComponent('{"shared":["invalid"]}')]) {
+    assert.equal((await api('POST', '/build/prune?' + query)).status, 400, query);
+  }
+  assert.equal((await api('POST', '/build/prune?all=1&max-used-space=1000')).status, 200);
+});
+
+test('Closing an event stream releases its deadline timer', { timeout: 20000 }, async () => {
+  const routes = new URL('../dist/daemon/routes.js', import.meta.url).href;
+  const events = new URL('../dist/engine/events.js', import.meta.url).href;
+  const script = [
+    "import { once } from 'node:events';",
+    "import { createServer, request } from 'node:http';",
+    'import { createEngineRequestHandler } from ' + JSON.stringify(routes) + ';',
+    'import { EngineEventBus } from ' + JSON.stringify(events) + ';',
+    'const events = new EngineEventBus();',
+    'const server = createServer(createEngineRequestHandler({}, {}, {}, { events }, {}, {}, {}, {}, {}));',
+    "server.listen(0, '127.0.0.1'); await once(server, 'listening');",
+    'for (const duration of [60000, 3000000000]) {',
+    "  const client = request({ host: '127.0.0.1', port: server.address().port, path: '/events?until=' + (Date.now() + duration) });",
+    "  const responsePromise = once(client, 'response'); client.end();",
+    "  const [response] = await responsePromise; const closed = once(response, 'close'); response.destroy(); await closed;",
+    '}',
+    'await new Promise((resolve) => server.close(resolve));',
+  ].join('\n');
+  const { stderr } = await promisify(execFile)(process.execPath, ['--input-type=module', '-e', script], { timeout: 15000 });
+  assert.doesNotMatch(stderr, /TimeoutOverflowWarning/);
+});
+
+test('Event replay releases backpressure and close listeners after each write', async () => {
+  const events = new EngineEventBus();
+  for (let i = 0; i < 80; i += 1) {events.emit('volume', 'create', String(i));}
+  class Response extends EventEmitter {
+    destroyed = false;
+    writableEnded = false;
+    maxCloseListeners = 0;
+    chunks = [];
+    setHeader() {}
+    flushHeaders() {}
+    write(chunk) {
+      this.chunks.push(chunk);
+      this.maxCloseListeners = Math.max(this.maxCloseListeners, this.listenerCount('close'));
+      queueMicrotask(() => this.emit('drain'));
+      return false;
+    }
+    end() {this.writableEnded = true; this.emit('finish');}
+    destroy(error) {this.destroyed = true; this.emit('failure', error);}
+  }
+  const response = new Response();
+  const finished = once(response, 'finish');
+  const handler = createEngineRequestHandler({}, {}, {}, { events }, {}, {}, {}, {}, {});
+  handler({ method: 'GET', url: '/events?since=0&until=' + Date.now() }, response);
+  await finished;
+  assert.equal(response.chunks.length, 80);
+  assert.ok(response.maxCloseListeners <= 2);
+  assert.equal(response.listenerCount('close'), 0);
+  assert.equal(response.listenerCount('drain'), 0);
+  assert.equal(events.listenerCount, 0);
+});

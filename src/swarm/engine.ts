@@ -168,6 +168,11 @@ export class SwarmEngine {
         if (latest.node.spec.Role === 'manager') {
           await this.ensureSecurityMaterial(latest);
           latest = await this.requireState();
+          const bounded = trimTaskHistory(latest);
+          if (bounded !== latest) {
+            await this.writeState(bounded);
+            latest = await this.requireState();
+          }
           let changed = false;
           let services = [...latest.services];
           for (const [index, service] of services.entries()) {
@@ -420,6 +425,18 @@ export class SwarmEngine {
       const state = await this.requireState();
       if (state.node.spec.Role !== 'worker') {throw new ImageEngineError(503, 'Only swarm workers can replace their node identity');}
       await this.writeState({ ...state, nodeCertificate: certificate, nodePrivateKey: privateKey });
+    });
+  }
+
+  async renewManagerCertificateIfNeeded(): Promise<boolean> {
+    return this.withWriteLock(async () => {
+      const state = await this.requireState();
+      if (state.node.spec.Role !== 'manager') {return false;}
+      const previous = state.managerCertificate;
+      if (previous && state.managerPrivateKey && !certificateExpiresSoon(previous)) {return false;}
+      await this.ensureSecurityMaterial(state);
+      const updated = await this.requireState();
+      return updated.managerCertificate !== previous;
     });
   }
 
@@ -1077,6 +1094,19 @@ export class SwarmEngine {
     await this.withWriteLock(async () => {
       const state = await this.requireState();
       const current = resolveResource(state.secrets, reference, 'secret');
+      const referencesSecret = (value: unknown): boolean => Array.isArray(value) && value.some((item: unknown) => {
+        if (!isJsonObject(item)) {return false;}
+        return item.SecretID === current.id || item.SecretName === current.spec.Name;
+      });
+      const serviceUsesSecret = state.services.some((service) => {
+        const template = asObject(service.spec.TaskTemplate);
+        return referencesSecret(asObject(template.ContainerSpec).Secrets);
+      });
+      const taskUsesSecret = state.tasks.some((task) => !isTerminalTaskState(String(task.status.State))
+        && referencesSecret(asObject(task.spec.ContainerSpec).Secrets));
+      if (serviceUsesSecret || taskUsesSecret) {
+        throw new ImageEngineError(409, 'Secret is in use by a service or task');
+      }
       await this.writeState({
         ...state,
         index: state.index + 1,
@@ -1147,6 +1177,13 @@ export class SwarmEngine {
     await this.withWriteLock(async () => {
       const state = await this.requireState();
       const current = resolveResource(state.configs, reference, 'config');
+      const inUse = state.services.some((service) => {
+        const template = asObject(service.spec.TaskTemplate);
+        const configs = asObject(template.ContainerSpec).Configs;
+        return Array.isArray(configs) && configs.some((config: unknown) => isJsonObject(config)
+          && (config.ConfigID === current.id || config.ConfigName === current.spec.Name));
+      });
+      if (inUse) {throw new ImageEngineError(400, 'Config is in use by a service');}
       await this.writeState({
         ...state,
         index: state.index + 1,
@@ -1171,6 +1208,7 @@ export class SwarmEngine {
     const spec = normalizeServiceSpec(value);
     return this.withWriteLock(async () => {
       const state = await this.requireState();
+      validateServiceResources(spec, state);
       if (state.services.some((service) => service.spec.Name === spec.Name)) {
         throw new ImageEngineError(409, 'service ' + spec.Name + ' already exists');
       }
@@ -1195,7 +1233,13 @@ export class SwarmEngine {
     return serviceApiObject(service, undefined, insertDefaults);
   }
 
-  async updateService(reference: string, version: number, value: unknown, rollback: boolean): Promise<readonly string[]> {
+  async updateService(
+    reference: string,
+    version: number,
+    value: unknown,
+    rollback: boolean,
+    validateSpec?: (spec: Readonly<Record<string, unknown>>) => Promise<void>,
+  ): Promise<readonly string[]> {
     const proposed = rollback ? undefined : normalizeServiceSpec(value);
     return this.withWriteLock(async () => {
       const state = await this.requireState();
@@ -1205,9 +1249,11 @@ export class SwarmEngine {
         ? current.previousSpec
         : proposed;
       if (!spec) {throw new ImageEngineError(400, 'The service has no previous specification to roll back to');}
+      validateServiceResources(spec, state);
       if (state.services.some((service) => service.id !== current.id && service.spec.Name === spec.Name)) {
         throw new ImageEngineError(409, 'service ' + spec.Name + ' already exists');
       }
+      await validateSpec?.(spec);
       const now = new Date().toISOString();
       const nextIndex = state.index + 1;
       const updated: StoredService = {
@@ -1316,6 +1362,7 @@ export class SwarmEngine {
       const created: StoredTask[] = [];
       const loads = taskLoadsByNode(existingTasks);
       for (const service of state.services) {
+        if (isGlobalServiceSpec(service.spec)) {continue;}
         const template = asObject(service.spec.TaskTemplate);
         const pending = existingTasks.filter((task) => task.serviceId === service.id
           && task.desiredState === 'running' && task.status.State === 'pending');
@@ -1338,13 +1385,46 @@ export class SwarmEngine {
       }
       for (const service of state.services) {
         const template = asObject(service.spec.TaskTemplate);
-        const eligibleNodeCount = schedulingNodeIds(state, template).length;
+        const eligibleNodes = schedulingNodeIds(state, template);
+        const eligibleNodeCount = eligibleNodes.length;
         const slots = serviceTaskSlots(service.spec, eligibleNodeCount);
         const concurrency = serviceMaxConcurrent(service.spec, eligibleNodeCount);
         if (concurrency > 1000) {continue;}
         const policy = asObject(template.RestartPolicy);
         const isJob = isJobServiceSpec(service.spec);
-        const history = existingTasks.filter((task) => task.serviceId === service.id && task.desiredState !== 'shutdown');
+        const currentIteration = (task: StoredTask): boolean => !isJob
+          || (task.jobIteration ?? (service.jobIteration === undefined ? service.version : undefined)) === (service.jobIteration ?? service.version);
+        if (isGlobalServiceSpec(service.spec)) {
+          const retainedNodes = new Set(schedulingNodeIds(state, template, true));
+          const timestamp = new Date(now).toISOString();
+          existingTasks = existingTasks.map((task) => {
+            if (task.serviceId !== service.id || task.desiredState !== 'running' || retainedNodes.has(task.nodeId)) {return task;}
+            nextIndex += 1;
+            changed = true;
+            if (task.nodeId && !isTerminalTaskState(String(task.status.State))) {
+              loads[task.nodeId] = Math.max(0, (loads[task.nodeId] ?? 0) - 1);
+            }
+            return { ...task, version: nextIndex, updatedAt: timestamp, desiredState: 'shutdown',
+              status: isTerminalTaskState(String(task.status.State)) ? task.status
+                : { ...task.status, State: 'shutdown', Timestamp: timestamp, Message: 'node is no longer eligible' } };
+          });
+          const serviceTasks = existingTasks.filter((task) => task.serviceId === service.id);
+          let lastSlot = serviceTasks.reduce((highest, task) => Math.max(highest, task.slot), 0);
+          for (const nodeId of eligibleNodes) {
+            const nodeTasks = serviceTasks.filter((task) => task.nodeId === nodeId && task.desiredState !== 'shutdown' && currentIteration(task))
+              .sort((left, right) => (right.attempt ?? 0) - (left.attempt ?? 0) || right.version - left.version);
+            const latest = nodeTasks[0];
+            if (latest && !['failed', 'rejected'].includes(String(latest.status.State))) {continue;}
+            if (latest && !canRetrySwarmTask(nodeTasks, latest, policy, now)) {continue;}
+            const previous = serviceTasks.find((task) => task.nodeId === nodeId);
+            const slot = latest?.slot ?? previous?.slot ?? ++lastSlot;
+            nextIndex += 1;
+            created.push(newScheduledTask(state, service, slot, latest ? (latest.attempt ?? 0) + 1 : 0, nextIndex, now, !!latest, nodeId));
+            loads[nodeId] = (loads[nodeId] ?? 0) + 1;
+          }
+          continue;
+        }
+        const history = existingTasks.filter((task) => task.serviceId === service.id && task.desiredState !== 'shutdown' && currentIteration(task));
         let activeSlots = 0;
         let completedSlots = 0;
         let terminalJobFailure = false;
@@ -1717,15 +1797,16 @@ export class SwarmEngine {
   }
 
   private async writeState(state: SwarmState): Promise<void> {
+    const boundedState = trimTaskHistory(state);
     await mkdir(dirname(this.statePath), { recursive: true, mode: 0o700 });
     const temporary = this.statePath + '.tmp-' + process.pid + '-' + randomUUID();
     try {
-      const contents = autoLockEnabled(state)
-        ? JSON.stringify(encryptSwarmState(state))
-        : JSON.stringify(state);
+      const contents = autoLockEnabled(boundedState)
+        ? JSON.stringify(encryptSwarmState(boundedState))
+        : JSON.stringify(boundedState);
       await writeFile(temporary, contents, { flag: 'wx', mode: 0o600 });
       await rename(temporary, this.statePath);
-      this.unlockedState = state;
+      this.unlockedState = boundedState;
       this.locked = false;
     } finally {
       await rm(temporary, { force: true });
@@ -1986,6 +2067,27 @@ function normalizeServiceSpec(value: unknown): Record<string, unknown> {
   };
   if (serviceInitialTaskSlots(spec) > 1000) {throw new ImageEngineError(400, 'A local service can schedule at most 1000 tasks at a time');}
   return spec;
+}
+
+function validateServiceResources(spec: Record<string, unknown>, state: SwarmState): void {
+  const container = asObject(asObject(spec.TaskTemplate).ContainerSpec);
+  for (const [kind, references, idField, nameField, resources] of [
+    ['secret', container.Secrets, 'SecretID', 'SecretName', state.secrets],
+    ['config', container.Configs, 'ConfigID', 'ConfigName', state.configs],
+  ] as const) {
+    if (references === undefined || references === null) {continue;}
+    if (!Array.isArray(references)) {throw new ImageEngineError(400, kind + ' references must be an array');}
+    for (const reference of references) {
+      if (!isJsonObject(reference) || typeof reference[idField] !== 'string' || !reference[idField]
+        || typeof reference[nameField] !== 'string' || !reference[nameField]) {
+        throw new ImageEngineError(400, 'Malformed ' + kind + ' reference');
+      }
+      const resource = resources.find((item) => item.id === reference[idField]);
+      if (!resource || resource.spec.Name !== reference[nameField]) {
+        throw new ImageEngineError(400, 'No such ' + kind + ': ' + reference[nameField]);
+      }
+    }
+  }
 }
 
 function normalizeServiceNetworkAttachments(value: unknown, field: string): Record<string, unknown>[] {
@@ -2438,6 +2540,58 @@ function canRetrySwarmTask(
   return now - Date.parse(String(task.status.Timestamp ?? task.updatedAt)) >= delayMs;
 }
 
+function trimTaskHistory(state: SwarmState): SwarmState {
+  const orchestration = asObject(state.spec.Orchestration);
+  const configuredLimit = orchestration.TaskHistoryRetentionLimit;
+  const retentionLimit = typeof configuredLimit === 'number' && Number.isFinite(configuredLimit)
+    ? Math.max(0, Math.floor(configuredLimit))
+    : 5;
+  const keep = new Set<string>();
+  const serviceById = new Map<string, StoredService>(state.services.map((service): [string, StoredService] => [service.id, service]));
+  const tasksByService = new Map<string, StoredTask[]>();
+  for (const task of state.tasks) {
+    const tasks = tasksByService.get(task.serviceId) ?? [];
+    tasks.push(task);
+    tasksByService.set(task.serviceId, tasks);
+  }
+
+  for (const [serviceId, serviceTasks] of tasksByService) {
+    const terminal = serviceTasks.filter((task) => isTerminalTaskState(String(task.status.State)))
+      .sort((left, right) => right.version - left.version);
+    for (const task of serviceTasks) {
+      if (!isTerminalTaskState(String(task.status.State))) {keep.add(task.id);}
+    }
+    for (const task of terminal.slice(0, retentionLimit)) {keep.add(task.id);}
+
+    const bySlot = new Map<number, StoredTask[]>();
+    for (const task of serviceTasks) {
+      const slotTasks = bySlot.get(task.slot) ?? [];
+      slotTasks.push(task);
+      bySlot.set(task.slot, slotTasks);
+    }
+    for (const slotTasks of bySlot.values()) {
+      const ordered = slotTasks.sort((left, right) => right.version - left.version);
+      const latest = ordered[0];
+      if (latest && isTerminalTaskState(String(latest.status.State))) {keep.add(latest.id);}
+
+      const failures = ordered.filter((task) => ['failed', 'rejected'].includes(String(task.status.State)));
+      const policy = asObject(asObject(serviceById.get(serviceId)?.spec.TaskTemplate).RestartPolicy);
+      const maxAttempts = typeof policy.MaxAttempts === 'number' ? Math.max(0, Math.floor(policy.MaxAttempts)) : 0;
+      const windowMs = typeof policy.Window === 'number' ? policy.Window / 1_000_000 : 0;
+      for (const task of failures.slice(0, maxAttempts > 0 ? maxAttempts + 1 : 0)) {keep.add(task.id);}
+      if (windowMs > 0) {
+        const now = Date.now();
+        for (const task of failures) {
+          if (now - Date.parse(String(task.status.Timestamp ?? task.updatedAt)) <= windowMs) {keep.add(task.id);}
+        }
+      }
+    }
+  }
+
+  if (keep.size === state.tasks.length) {return state;}
+  return { ...state, tasks: state.tasks.filter((task) => keep.has(task.id)) };
+}
+
 function serviceMatchesFilters(service: StoredService, filters: Readonly<Record<string, readonly string[]>>): boolean {
   const mode = Object.keys(asObject(service.spec.Mode))[0] ?? '';
   const modeLabel = mode.replace(/([a-z])([A-Z])/g, '$1-$2').toLowerCase();
@@ -2621,13 +2775,15 @@ function placementConstraintsMatch(
   });
 }
 
-function schedulingNodeIds(state: SwarmState, template: Readonly<Record<string, unknown>>): string[] {
+function schedulingNodeIds(state: SwarmState, template: Readonly<Record<string, unknown>>, retainExisting = false): string[] {
   const result: string[] = [];
-  if (state.node.spec.Availability === 'active' && localNodeMatchesConstraints(state, template)) {
+  if ((state.node.spec.Availability === 'active' || (retainExisting && state.node.spec.Availability === 'pause'))
+    && localNodeMatchesConstraints(state, template)) {
     result.push(state.node.id);
   }
   for (const node of state.remoteNodes ?? []) {
-    if (node.role !== 'worker' || node.status !== 'ready' || node.availability !== 'active') {continue;}
+    if (node.role !== 'worker' || (!retainExisting && node.status !== 'ready')
+      || (node.availability !== 'active' && !(retainExisting && node.availability === 'pause'))) {continue;}
     if (remoteNodeMatchesConstraints(node, template)) {result.push(node.id);}
   }
   return result;
@@ -2681,6 +2837,7 @@ function normalizeSecretInput(value: unknown): Readonly<{ spec: StoredSecret['sp
   const data = decodeBase64Data(value.Data === undefined ? '' : value.Data, 500 * 1024, 'Secret Data');
   const driver = normalizeDriver(value.Driver, 'Driver');
   if (driver && data.length > 0) {throw new ImageEngineError(400, 'Secret Data must be empty when Driver is set');}
+  if (!driver && data.length === 0) {throw new ImageEngineError(400, 'Secret Data must be non-empty');}
   const templating = normalizeDriver(value.Templating, 'Templating');
   return {
     spec: {
@@ -2698,6 +2855,7 @@ function normalizeConfigInput(value: unknown): StoredConfig['spec'] {
   const name = normalizeResourceName(value.Name, 'Config');
   const labels = value.Labels === undefined ? {} : normalizeLabels(value.Labels);
   const data = decodeBase64Data(value.Data === undefined ? '' : value.Data, 1000 * 1024, 'Config Data');
+  if (data.length === 0) {throw new ImageEngineError(400, 'Config Data must be non-empty');}
   const templating = normalizeDriver(value.Templating, 'Templating');
   return {
     Name: name,
@@ -2708,9 +2866,15 @@ function normalizeConfigInput(value: unknown): StoredConfig['spec'] {
 }
 
 function normalizeResourceName(value: unknown, kind: string): string {
+  if (kind === 'Service') {
+    if (typeof value !== 'string' || value.length > 63 || !/^[A-Za-z0-9](?:[-_]*[A-Za-z0-9]+)*$/.test(value)) {
+      throw new ImageEngineError(400, 'Service Name must be a DNS label of at most 63 characters');
+    }
+    return value;
+  }
   if (typeof value !== 'string' || value.length < 1 || value.length > 64
-    || !/^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(value)) {
-    throw new ImageEngineError(400, kind + ' Name must be 1 to 64 letters, numbers, dots, dashes, or underscores and start with a letter or number');
+    || !/^[A-Za-z0-9](?:[A-Za-z0-9_.-]*[A-Za-z0-9])?$/.test(value)) {
+    throw new ImageEngineError(400, kind + ' Name must be 1 to 64 letters, numbers, dots, dashes, or underscores and start and end with a letter or number');
   }
   return value;
 }
@@ -2735,7 +2899,7 @@ function decodeBase64Data(value: unknown, maximumBytes: number, name: string): B
     throw new ImageEngineError(400, name + ' must be standard base64 data');
   }
   const data = Buffer.from(value, 'base64');
-  if (data.length > maximumBytes) {throw new ImageEngineError(413, name + ' exceeds the ' + maximumBytes + ' byte limit');}
+  if (data.length >= maximumBytes) {throw new ImageEngineError(400, name + ' must be less than ' + maximumBytes + ' bytes');}
   if (data.toString('base64') !== value) {throw new ImageEngineError(400, name + ' must be canonical base64 data');}
   return data;
 }

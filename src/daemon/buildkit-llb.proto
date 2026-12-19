@@ -1,0 +1,65 @@
+syntax = "proto3";
+package buildkit.llb;
+
+message Definition { repeated bytes def = 1; }
+message Input { string digest = 1; int64 index = 2; }
+message Op {
+  repeated Input inputs = 1;
+  oneof op {
+    ExecOp exec = 2;
+    SourceOp source = 3;
+    FileOp file = 4;
+    bytes build = 5;
+    MergeOp merge = 6;
+    DiffOp diff = 7;
+    bytes passthrough = 8;
+  }
+  Platform platform = 10;
+}
+message Platform { string architecture = 1; string os = 2; string variant = 3; string osVersion = 4; repeated string osFeatures = 5; }
+message SourceOp { string identifier = 1; map<string, string> attrs = 2; }
+message ExecOp {
+  Meta meta = 1; repeated Mount mounts = 2; int32 network = 3; int32 security = 4;
+  repeated SecretEnv secretEnv = 5; repeated bytes cdiDevices = 6;
+}
+message Meta {
+  repeated string args = 1; repeated string env = 2; string cwd = 3; string user = 4;
+  ProxyEnv proxyEnv = 5;
+  repeated HostIP extraHosts = 6; string hostname = 7; repeated Ulimit ulimit = 9;
+  string cgroupParent = 10; bool removeMountStubsRecursive = 11; repeated int32 validExitCodes = 12;
+}
+message ProxyEnv { string httpProxy = 1; string httpsProxy = 2; string ftpProxy = 3; string noProxy = 4; string allProxy = 5; }
+message HostIP { string host = 1; string ip = 2; }
+message Ulimit { string name = 1; int64 soft = 2; int64 hard = 3; }
+message SecretEnv { string id = 1; string name = 2; bool optional = 3; }
+message Mount {
+  int64 input = 1; string selector = 2; string dest = 3; int64 output = 4;
+  bool readonly = 5; int32 mountType = 6; TmpfsOpt tmpfsOpt = 19;
+  CacheOpt cacheOpt = 20; SecretOpt secretOpt = 21; SecretOpt sshOpt = 22; string resultID = 23; int32 contentCache = 24;
+}
+message TmpfsOpt { int64 size = 1; }
+message CacheOpt { string id = 1; int32 sharing = 2; }
+message SecretOpt { string id = 1; uint32 uid = 2; uint32 gid = 3; uint32 mode = 4; bool optional = 5; }
+message FileOp { repeated FileAction actions = 2; }
+message FileAction {
+  int64 input = 1; int64 secondaryInput = 2; int64 output = 3;
+  oneof action { Copy copy = 4; MkFile mkfile = 5; MkDir mkdir = 6; Rm rm = 7; Symlink symlink = 8; }
+}
+message Copy {
+  string src = 1; string dest = 2; Chown owner = 3; int32 mode = 4; bool followSymlink = 5;
+  bool dirCopyContents = 6; bool attemptUnpackDockerCompatibility = 7; bool createDestPath = 8;
+  bool allowWildcard = 9; bool allowEmptyWildcard = 10; int64 timestamp = 11;
+  repeated string includePatterns = 12; repeated string excludePatterns = 13;
+  bool alwaysReplaceExistingDestPaths = 14; string modeStr = 15; repeated string requiredPaths = 16;
+}
+message MkFile { string path = 1; int32 mode = 2; bytes data = 3; Chown owner = 4; int64 timestamp = 5; }
+message MkDir { string path = 1; int32 mode = 2; bool makeParents = 3; Chown owner = 4; int64 timestamp = 5; }
+message Rm { string path = 1; bool allowNotFound = 2; bool allowWildcard = 3; }
+message Symlink { string oldpath = 1; string newpath = 2; Chown owner = 3; int64 timestamp = 4; }
+message Chown { User user = 1; User group = 2; }
+message User { oneof user { NamedUser byName = 1; uint32 byID = 2; } }
+message NamedUser { string name = 1; int64 input = 2; }
+message MergeOp { repeated MergeInput inputs = 1; }
+message MergeInput { int64 input = 1; }
+message DiffOp { MergeInput lower = 1; MergeInput upper = 2; }
+service LlbCodec { rpc OpMessage(Op) returns (Op); rpc DefinitionMessage(Definition) returns (Definition); }

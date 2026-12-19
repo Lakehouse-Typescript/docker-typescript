@@ -1,13 +1,13 @@
 import { hostname, arch, platform, release, totalmem, availableParallelism } from 'node:os';
 import { type IncomingMessage, type ServerResponse } from 'node:http';
 import { isIP, type Socket } from 'node:net';
-import { once } from 'node:events';
 import { spawn } from 'node:child_process';
 import { lstat, mkdtemp, readdir, rm, statfs, writeFile } from 'node:fs/promises';
 import { join, posix } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { ApiVersionError, assertSupportedApiVersion, compareApiVersions, ENGINE_API_VERSION, MIN_ENGINE_API_VERSION } from '../engine/api-version.js';
 import { type EngineConfig } from './config.js';
+import { filterValues, matchesLabel, matchesLabelFilters } from '../engine/filters.js';
 import { type EngineState } from './state.js';
 import { ImageEngineError } from '../images/errors.js';
 import { imageReferenceDigest, imageReferenceTag, InvalidImageReferenceError, normalizeDigest, parseImageReference } from '../images/reference.js';
@@ -16,7 +16,7 @@ import { pullImage } from '../images/pull.js';
 import { pushImage, pushImageByDigest } from '../images/push.js';
 import { loadImageArchive, prepareImageArchive } from '../images/archive.js';
 import { buildCacheUsage, buildImage, openRemoteBuildContext, openTextBuildContext, pruneBuildCache, type BuildCachePruneOptions, type BuildProgress, type RemoteBuildContext } from '../images/build.js';
-import { ImageStore } from '../images/store.js';
+import { ImageStore, type ImageRemovalResult } from '../images/store.js';
 import { getImageAttestations } from '../images/attestations.js';
 import { type ImagePullProgress, type ImageSummary, type OciDescriptor, type OciPlatform, type StoredImage } from '../images/types.js';
 import { searchImages } from '../images/search.js';
@@ -26,7 +26,7 @@ import { importImage } from '../images/import.js';
 import { ContainerEngine, swarmFileDirectoryPrefix } from '../containers/engine.js';
 import { discoverCdiDevices } from '../containers/cdi.js';
 import { containerFilesystemChanges, containerPathStat, exportContainer, getContainerPathArchive, putContainerArchive } from '../containers/archive.js';
-import { containerStats, previousCpuStats } from '../containers/stats.js';
+import { containerStats, previousCpuStats, type ContainerCpuSample } from '../containers/stats.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import { eventMatches, type EngineEvent } from '../engine/events.js';
 import { isJsonObject } from '../containers/store.js';
@@ -37,9 +37,10 @@ import type { SwarmWorkerAgent, WorkerTaskEnvelope, WorkerTaskStatus } from '../
 import { expandSwarmContainerSpec, expandSwarmTemplate, swarmTemplateContext, type SwarmPayloadTemplateFunctions, type SwarmTemplateContext } from '../swarm/template.js';
 import { PluginEngine } from '../plugins/engine.js';
 import { BuildSessionManager } from './build-session.js';
+import type { BuildkitControl } from './buildkit-control.js';
 import { collectEngineSystemInfo } from './system-info.js';
 
-const versionedPathPattern = /^\/v([^/]+)(\/.*|$)/;
+const versionedPathPattern = /^\/v(\d+\.\d+)(\/.*|$)/;
 const MAX_IMAGE_INDEX_BYTES = 16 * 1024 * 1024;
 const MAX_IMAGE_MANIFEST_BYTES = 64 * 1024 * 1024;
 
@@ -185,9 +186,10 @@ export function createEngineRequestHandler(
   };
 }
 
-export function createEngineUpgradeHandler(containers: ContainerEngine, buildSessions: BuildSessionManager) {
+export function createEngineUpgradeHandler(containers: ContainerEngine, buildSessions: BuildSessionManager, buildkit: BuildkitControl) {
   return (request: IncomingMessage, socket: Socket, head: Buffer): void => {
-    void handleUpgrade(request, socket, head, containers, buildSessions).catch((error: unknown) => {
+    socket.on('error', () => {if (!socket.destroyed) {socket.destroy();}});
+    void handleUpgrade(request, socket, head, containers, buildSessions, buildkit).catch((error: unknown) => {
       if (socket.destroyed) {return;}
       const status = statusCodeForError(error);
       const reason = status === 400 ? 'Bad Request'
@@ -210,9 +212,14 @@ async function handleUpgrade(
   head: Buffer,
   containers: ContainerEngine,
   buildSessions: BuildSessionManager,
+  buildkit: BuildkitControl,
 ): Promise<void> {
   const requestUrl = new URL(request.url ?? '/', 'http://engine.local');
   const { path } = resolveApiPath(requestUrl.pathname);
+  if (path === '/grpc') {
+    buildkit.acceptUpgrade(request, socket, head);
+    return;
+  }
   if (path === '/session') {
     await buildSessions.acceptUpgrade(request, socket, head);
     return;
@@ -274,24 +281,27 @@ async function handleUpgrade(
 
 async function writeSocket(socket: Socket, bytes: Buffer): Promise<void> {
   if (socket.destroyed) {return;}
-  if (!socket.write(bytes)) {await once(socket, 'drain');}
+  if (!socket.write(bytes)) {await waitForStreamDrain(socket);}
 }
 
-async function waitForResponseDrain(response: ServerResponse, signal: AbortSignal): Promise<void> {
-  if (signal.aborted || response.destroyed) {return;}
-  await new Promise<void>((resolve) => {
+async function waitForStreamDrain(stream: ServerResponse | Socket, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted || stream.destroyed) {return;}
+  await new Promise<void>((resolve, reject) => {
     const cleanup = (): void => {
-      response.off('drain', onDrain);
-      response.off('close', onClose);
-      signal.removeEventListener('abort', onAbort);
+      stream.off('drain', onDrain);
+      stream.off('close', onClose);
+      stream.off('error', onError);
+      signal?.removeEventListener('abort', onAbort);
     };
     const finish = (): void => {cleanup(); resolve();};
     const onDrain = (): void => finish();
     const onClose = (): void => finish();
     const onAbort = (): void => finish();
-    response.once('drain', onDrain);
-    response.once('close', onClose);
-    signal.addEventListener('abort', onAbort, { once: true });
+    const onError = (error: Error): void => {cleanup(); reject(error);};
+    stream.once('drain', onDrain);
+    stream.once('close', onClose);
+    stream.once('error', onError);
+    signal?.addEventListener('abort', onAbort, { once: true });
   });
 }
 
@@ -565,12 +575,19 @@ async function handleRequest(
     const created = await swarm.createService(await readJsonBody(request));
     const service = await swarm.inspectService(created.ID);
     const serviceSpec = asRecord(service.Spec);
-    if (asRecord(serviceSpec.TaskTemplate).Runtime !== 'plugin') {
-      const serviceNetworking = await resolveSwarmTaskNetworking(
-        asRecord(serviceSpec.TaskTemplate), serviceSpec, String(serviceSpec.Name ?? ''), containers, swarm,
-      );
-      await reserveSwarmServiceNetworkVirtualIPs(created.ID, serviceNetworking.networks, swarm, containers);
-      await syncSwarmTaskNetworkReservations(serviceNetworking.networks, swarm, containers);
+    try {
+      if (asRecord(serviceSpec.TaskTemplate).Runtime !== 'plugin') {
+        const serviceNetworking = await resolveSwarmTaskNetworking(
+          asRecord(serviceSpec.TaskTemplate), serviceSpec, String(serviceSpec.Name ?? ''), containers, swarm,
+        );
+        await reserveSwarmServiceNetworkVirtualIPs(created.ID, serviceNetworking.networks, swarm, containers);
+        await syncSwarmTaskNetworkReservations(serviceNetworking.networks, swarm, containers);
+      }
+    } catch (error) {
+      await swarm.removeService(created.ID).catch((cleanupError: unknown) => {
+        console.error('Failed to remove incomplete service:', created.ID, errorMessage(cleanupError));
+      });
+      throw error;
     }
     containers.events.emit('service', 'create', created.ID, { name: String(asRecord(service.Spec).Name ?? '') });
     const tasks = await swarm.scheduleService(created.ID);
@@ -600,20 +617,24 @@ async function handleRequest(
     const rollback = requestUrl.searchParams.get('rollback') === 'previous';
     const serviceReference = decodePathParameter(serviceUpdateMatch[1]);
     const previousTasks = await swarm.listTasks({ service: [serviceReference] });
+    const networking: { value?: Awaited<ReturnType<typeof resolveSwarmTaskNetworking>> } = {};
     const oldContainerIds = await swarm.updateService(
       serviceReference, version, await readJsonBody(request), rollback,
+      async (spec) => {
+        if (asRecord(spec.TaskTemplate).Runtime !== 'plugin') {
+          networking.value = await resolveSwarmTaskNetworking(
+            asRecord(spec.TaskTemplate), spec, String(spec.Name ?? ''), containers, swarm,
+          );
+        }
+      },
     );
     await removeSwarmContainers(containers, oldContainerIds);
     await releaseSwarmPluginTasks(previousTasks, plugins);
     const service = await swarm.inspectService(serviceReference);
     const serviceId = typeof service.ID === 'string' ? service.ID : decodePathParameter(serviceUpdateMatch[1]);
-    const serviceSpec = asRecord(service.Spec);
-    if (asRecord(serviceSpec.TaskTemplate).Runtime !== 'plugin') {
-      const serviceNetworking = await resolveSwarmTaskNetworking(
-        asRecord(serviceSpec.TaskTemplate), serviceSpec, String(serviceSpec.Name ?? ''), containers, swarm,
-      );
-      await reserveSwarmServiceNetworkVirtualIPs(serviceId, serviceNetworking.networks, swarm, containers);
-      await syncSwarmTaskNetworkReservations(serviceNetworking.networks, swarm, containers);
+    if (networking.value) {
+      await reserveSwarmServiceNetworkVirtualIPs(serviceId, networking.value.networks, swarm, containers);
+      await syncSwarmTaskNetworkReservations(networking.value.networks, swarm, containers);
     }
     const tasks = await swarm.scheduleService(serviceId);
     const warnings = await startSwarmTasks(
@@ -934,7 +955,7 @@ async function handleRequest(
     try {
       await session.run(request, async (bytes) => {
         if (response.destroyed || response.writableEnded) {return;}
-        if (!response.write(bytes)) {await once(response, 'drain');}
+        if (!response.write(bytes)) {await waitForStreamDrain(response, controller.signal);}
       }, controller.signal, () => controller.abort(new Error('Client detached')));
     } finally {
       request.off('aborted', abort);
@@ -953,6 +974,7 @@ async function handleRequest(
   if (request.method === 'GET' && containerLogsMatch?.[1]) {
     const follow = parseBooleanParameter(requestUrl.searchParams.get('follow'));
     if (follow) {
+      await containers.validateLogs(decodePathParameter(containerLogsMatch[1]), requestUrl.searchParams);
       const controller = new AbortController();
       const abort = (): void => {if (!response.writableEnded) {controller.abort(new Error('Log stream connection closed'));}};
       request.once('aborted', abort);
@@ -964,7 +986,7 @@ async function handleRequest(
       try {
         for await (const chunk of containers.streamLogs(decodePathParameter(containerLogsMatch[1]), requestUrl.searchParams, controller.signal)) {
           if (controller.signal.aborted || response.destroyed) {break;}
-          if (!response.write(chunk)) {await waitForResponseDrain(response, controller.signal);}
+          if (!response.write(chunk)) {await waitForStreamDrain(response, controller.signal);}
         }
       } finally {
         request.off('aborted', abort);
@@ -1001,20 +1023,33 @@ async function handleRequest(
     const container = await containers.containers.get(decodePathParameter(containerStatsMatch[1]));
     const stream = parseBooleanParameter(requestUrl.searchParams.get('stream') ?? 'true');
     const oneShot = parseBooleanParameter(requestUrl.searchParams.get('one-shot'));
-    if (oneShot && stream) {throw new RequestApiError(400, 'one-shot must be used with stream=false');}
-    let prior = oneShot ? undefined : await previousCpuStats(container);
+    if (!container.state.running || container.state.restarting) {
+      sendJson(response, 200, { id: container.id, name: '/' + container.name, os_type: 'linux' });
+      return;
+    }
+    let prior: ContainerCpuSample | undefined = !stream && !oneShot ? await previousCpuStats(container) : undefined;
     if (!stream && !oneShot) {await delay(1_000);}
     response.statusCode = 200;
     response.setHeader('Content-Type', 'application/json');
     if (!stream) {
-      response.end(JSON.stringify(await containerStats(container, prior)));
+      const current = await containers.containers.get(container.id).catch(() => undefined);
+      if (!current?.state.running || current.state.restarting) {
+        response.end(JSON.stringify({ id: container.id, name: '/' + container.name, os_type: 'linux' }));
+      } else {
+        response.end(JSON.stringify(await containerStats(current, current.state.pid === container.state.pid ? prior : undefined)));
+      }
       return;
     }
+    let current = container;
     while (!response.destroyed && !request.destroyed) {
-      const sample = await containerStats(container, prior);
+      const sample = await containerStats(current, prior);
       response.write(JSON.stringify(sample) + '\n');
-      prior = sample.cpu_stats as Record<string, unknown>;
+      prior = { read: sample.read as string, cpu_stats: sample.cpu_stats as Record<string, unknown> };
       await delay(1_000);
+      const updated = await containers.containers.get(container.id).catch(() => undefined);
+      if (!updated?.state.running || updated.state.restarting) {break;}
+      if (updated.state.pid !== current.state.pid) {prior = undefined;}
+      current = updated;
     }
     response.end();
     return;
@@ -1036,8 +1071,8 @@ async function handleRequest(
       const archive = await getContainerPathArchive(container, containerPath);
       response.statusCode = 200;
       response.setHeader('Content-Type', 'application/x-tar');
-      await pipeline(archive.source, response);
-      await archive.finished;
+      response.setHeader('X-Docker-Container-Path-Stat', archive.stat);
+      await Promise.all([pipeline(archive.source, response), archive.finished]);
       return;
     }
     if (request.method === 'PUT') {
@@ -1061,8 +1096,7 @@ async function handleRequest(
     const archive = await exportContainer(container);
     response.statusCode = 200;
     response.setHeader('Content-Type', 'application/octet-stream');
-    await pipeline(archive.source, response);
-    await archive.finished;
+    await Promise.all([pipeline(archive.source, response), archive.finished]);
     return;
   }
 
@@ -1075,7 +1109,27 @@ async function handleRequest(
 
   const containerWaitMatch = /^\/containers\/(.+)\/wait$/.exec(path);
   if (request.method === 'POST' && containerWaitMatch?.[1]) {
-    sendJson(response, 200, await containers.wait(decodePathParameter(containerWaitMatch[1])));
+    const condition = requestUrl.searchParams.get('condition')?.trim() || 'not-running';
+    if (condition !== 'not-running' && condition !== 'next-exit' && condition !== 'removed') {
+      throw new RequestApiError(400, 'condition must be not-running, next-exit, or removed');
+    }
+    const controller = new AbortController();
+    const abort = (): void => {if (!response.writableEnded) {controller.abort(new Error('Container wait connection closed'));}};
+    request.once('aborted', abort);
+    response.once('close', abort);
+    try {
+      const result = await containers.wait(decodePathParameter(containerWaitMatch[1]), condition, controller.signal, () => {
+        response.statusCode = 200;
+        response.setHeader('Content-Type', 'application/json');
+        response.flushHeaders();
+      });
+      if (!response.destroyed) {response.end(JSON.stringify(result));}
+    } catch (error) {
+      if (!controller.signal.aborted) {throw error;}
+    } finally {
+      request.off('aborted', abort);
+      response.off('close', abort);
+    }
     return;
   }
 
@@ -1132,7 +1186,7 @@ async function handleRequest(
       ...(requestUrl.searchParams.has('tag') ? { tag: requestUrl.searchParams.get('tag')! } : {}),
       ...(requestUrl.searchParams.has('author') ? { author: requestUrl.searchParams.get('author')! } : {}),
       ...(requestUrl.searchParams.has('comment') ? { comment: requestUrl.searchParams.get('comment')! } : {}),
-      ...(requestUrl.searchParams.has('changes') ? { changes: requestUrl.searchParams.get('changes')! } : {}),
+      ...(requestUrl.searchParams.has('changes') ? { changes: requestUrl.searchParams.getAll('changes').join('\n') } : {}),
       config,
     }, pause));
     return;
@@ -1227,22 +1281,32 @@ async function handleRequest(
   }
 
   if (request.method === 'POST' && path === '/build') {
-    await handleImageBuild(request, response, config, images, containers, buildSessions, requestUrl);
+    await handleImageBuild(request, response, config, images, containers, plugins, buildSessions, requestUrl);
     return;
   }
 
   if (request.method === 'POST' && path === '/images/load') {
-    const loaded = await loadImageArchive(images, request);
+    parseBooleanParameter(requestUrl.searchParams.get('quiet'));
+    const loaded = await loadImageArchive(images, request, requestUrl.searchParams.getAll('platform'));
+    const seenTargets = new Set<string>();
     for (const image of loaded) {
-      containers.events.emit('image', 'load', image.id, { name: image.tags[0] ?? image.id });
+      const target = image.indexDigest ?? image.id;
+      for (const name of image.tags.length ? image.tags : [target]) {
+        const key = target + '\0' + name;
+        if (seenTargets.has(key)) {continue;}
+        seenTargets.add(key);
+        containers.events.emit('image', 'load', target, { name });
+      }
     }
-    const quiet = parseBooleanParameter(requestUrl.searchParams.get('quiet'));
     response.statusCode = 200;
     response.setHeader('Content-Type', 'application/json');
-    if (!quiet) {
-      for (const image of loaded) {
-        const names = image.tags.length > 0 ? image.tags : [image.id];
-        for (const name of names) {response.write(JSON.stringify({ stream: 'Loaded image: ' + name + '\n' }) + '\n');}
+    const seenNames = new Set<string>();
+    for (const image of loaded) {
+      const names = image.tags.length > 0 ? image.tags : [image.indexDigest ?? image.id];
+      for (const name of names) {
+        if (seenNames.has(name)) {continue;}
+        seenNames.add(name);
+        response.write(JSON.stringify({ stream: (image.tags.length ? 'Loaded image: ' : 'Loaded image ID: ') + name + '\n' }) + '\n');
       }
     }
     response.end();
@@ -1272,14 +1336,13 @@ async function handleRequest(
     const platformValue = requestUrl.searchParams.get('platform');
     if (manifests && platformValue !== null) {throw new RequestApiError(400, 'manifests and platform cannot be used together');}
     const requested = await images.find(decodePathParameter(imageInspectMatch[1]));
-    const variants = requested.indexDigest
-      ? (await images.list()).filter((image) => image.indexDigest === requested.indexDigest)
-      : [requested];
+    const variants = requested.indexDigest ? await images.indexVariants(requested.indexDigest) : [requested];
     const image = selectImageInspectVariant(variants, platformValue);
     const result = await images.inspect(image.id);
-    if (variants.length > 1) {
-      result.RepoTags = [...new Set(variants.flatMap((variant) => variant.repoTags))].sort();
-      result.RepoDigests = [...new Set(variants.flatMap((variant) => variant.repoDigests))].sort();
+    if (requested.indexDigest) {
+      const index = await images.readIndex(requested.indexDigest!);
+      result.RepoTags = index?.tags ?? [];
+      result.RepoDigests = index?.repoDigests ?? [];
     }
     if (image.indexDigest) {result.Descriptor = await imageIndexDescriptor(images, image);}
     if (manifests) {result.Manifests = await imageManifestSummaries(images, image);}
@@ -1325,11 +1388,23 @@ async function handleRequest(
   if (request.method === 'DELETE' && imageDeleteMatch?.[1]) {
     const reference = decodePathParameter(imageDeleteMatch[1]);
     const image = await images.find(reference);
-    if (await containers.isImageInUse(image.id)) {
-      throw new ImageEngineError(409, 'Image is being used by a container: ' + image.id);
-    }
     const force = parseBooleanParameter(requestUrl.searchParams.get('force'));
-    const removed = await images.remove(reference, force);
+    const noPrune = parseBooleanParameter(requestUrl.searchParams.get('noprune'));
+    const candidates = await images.removalCandidates(reference, image);
+    const parents = new Map<string, string>();
+    if (!noPrune) {
+      for (const id of candidates) {
+        const candidate = id === image.id ? image : await images.find(id);
+        if (candidate.parentId) {parents.set(id, candidate.parentId);}
+      }
+    }
+    const retainUnreferenced = candidates.length > 0 && force && !/^(?:sha256:)?[a-f0-9]{12,64}$/i.test(reference)
+      && (await Promise.all(candidates.map((id) => containers.isImageInUse(id)))).some(Boolean);
+    if (candidates.length > 0 && !retainUnreferenced) {
+      await containers.prepareImageRemoval(candidates, force);
+    }
+    const removed = [...await images.remove(reference, force, retainUnreferenced)];
+    if (!noPrune) {removed.push(...await pruneImageParents(images, containers, removed, parents));}
     for (const item of removed) {
       if (item.Untagged) {containers.events.emit('image', 'untag', image.id, { name: item.Untagged });}
       if (item.Deleted) {containers.events.emit('image', 'delete', item.Deleted, {});}
@@ -1359,48 +1434,53 @@ async function streamEvents(
   query: URLSearchParams,
   apiVersion: string,
 ): Promise<void> {
-  const since = query.has('since') ? parseEventTimestamp(query.get('since')!, 'since') : 0;
+  const since = query.has('since') ? parseEventTimestamp(query.get('since')!, 'since') : undefined;
   const until = query.has('until') ? parseEventTimestamp(query.get('until')!, 'until') : undefined;
   const filters = decodeEventFilters(query.get('filters'));
   const queue: EngineEvent[] = [];
-  let cutoff = 0;
   let wake: (() => void) | undefined;
+  const history = since === undefined ? [] : events.since(since)
+    .filter((event) => until === undefined || event.timeNano <= until)
+    .map((event) => eventForApiVersion(event, apiVersion))
+    .filter((event) => eventMatches(event, filters));
   const unsubscribe = events.subscribe((rawEvent) => {
     const event = eventForApiVersion(rawEvent, apiVersion);
-    if (event.timeNano > cutoff && (until === undefined || event.timeNano <= until) && eventMatches(event, filters)) {
+    if ((since === undefined || event.timeNano >= since) && (until === undefined || event.timeNano <= until) && eventMatches(event, filters)) {
       queue.push(event);
       wake?.();
       wake = undefined;
     }
   });
-  cutoff = Date.now() * 1_000_000;
-  queue.splice(0, queue.length, ...queue.filter((event) => event.timeNano > cutoff));
-
   response.statusCode = 200;
   response.setHeader('Content-Type', 'application/jsonl');
   response.setHeader('Cache-Control', 'no-cache');
+  response.flushHeaders();
+  const onClose = (): void => {wake?.();};
+  response.once('close', onClose);
   try {
-    const history = events.since(since)
-      .filter((event) => event.timeNano <= cutoff)
-      .map((event) => eventForApiVersion(event, apiVersion))
-      .filter((event) => eventMatches(event, filters));
     for (const event of history) {await writeEvent(response, event);}
-    const closed = new Promise<void>((resolveClosed) => response.once('close', resolveClosed));
     while (!response.destroyed) {
       while (queue.length > 0 && !response.destroyed) {
         const event = queue.shift()!;
         await writeEvent(response, event);
       }
       if (until !== undefined && Date.now() * 1_000_000 >= until) {break;}
-      const nextEvent = new Promise<void>((resolveEvent) => {wake = resolveEvent;});
-      if (until === undefined) {await Promise.race([nextEvent, closed]);}
-      else {
-        const waitMs = Math.max(0, (until - Date.now() * 1_000_000) / 1_000_000);
-        await Promise.race([nextEvent, delay(waitMs), closed]);
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        await new Promise<void>((resolve) => {
+          wake = resolve;
+          if (until !== undefined) {
+            const waitMs = Math.min(2_147_483_647, Math.max(0, (until - Date.now() * 1_000_000) / 1_000_000));
+            timer = setTimeout(resolve, waitMs);
+          }
+        });
+      } finally {
+        wake = undefined;
+        if (timer) {clearTimeout(timer);}
       }
-      wake = undefined;
     }
   } finally {
+    response.off('close', onClose);
     unsubscribe();
     if (!response.destroyed && !response.writableEnded) {response.end();}
   }
@@ -1700,6 +1780,7 @@ export async function startAssignedSwarmTask(
           ...(value.pid !== undefined ? { pid: value.pid } : {}),
           ...(value.exitCode !== undefined ? { exitCode: value.exitCode } : {}),
           ...(value.error ? { error: value.error } : {}),
+          ...(value.portStatus ? { portStatus: value.portStatus } : {}),
           ...(value.networksAttachments !== undefined ? { networksAttachments: value.networksAttachments } : {}),
         });
       } catch (error) {
@@ -2023,10 +2104,6 @@ function serviceTaskUnsupportedReason(
       return 'Swarm host network driver options are not available on this node';
     }
   }
-  const logDriver = asRecord(taskSpec.LogDriver);
-  if (typeof logDriver.Name === 'string' && logDriver.Name !== 'json-file' && logDriver.Name !== 'local') {
-    return 'Swarm task log driver ' + logDriver.Name + ' is not available';
-  }
   return undefined;
 }
 
@@ -2228,6 +2305,10 @@ function swarmTaskHostConfig(
   networkMode: 'bridge' | 'host',
 ): Readonly<{ value: Record<string, unknown>; exposedPorts: Record<string, Record<string, never>> }> {
   const hostConfig: Record<string, unknown> = { RestartPolicy: { Name: 'no' } };
+  const logDriver = asRecord(taskSpec.LogDriver);
+  if (typeof logDriver.Name === 'string' && logDriver.Name) {
+    hostConfig.LogConfig = { Type: logDriver.Name, Config: logDriver.Options ?? {} };
+  }
   if (networkMode === 'host') {hostConfig.NetworkMode = 'host';}
   const limits = asRecord(asRecord(taskSpec.Resources).Limits);
   if (typeof limits.MemoryBytes === 'number') {hostConfig.Memory = limits.MemoryBytes;}
@@ -2478,7 +2559,7 @@ async function sendSwarmLogs(
   try {
     for await (const chunk of mergeSwarmLogStreams(ids, containers, query, controller.signal)) {
       if (controller.signal.aborted || response.destroyed) {break;}
-      if (!response.write(chunk)) {await waitForResponseDrain(response, controller.signal);}
+      if (!response.write(chunk)) {await waitForStreamDrain(response, controller.signal);}
     }
   } finally {
     request.off('aborted', abort);
@@ -2513,11 +2594,12 @@ async function* mergeSwarmLogStreams(
 
 async function writeEvent(response: ServerResponse, event: EngineEvent): Promise<void> {
   if (response.destroyed) {return;}
-  if (!response.write(JSON.stringify(event) + '\n')) {
-    await Promise.race([
-      new Promise<void>((resolveDrain) => response.once('drain', resolveDrain)),
-      new Promise<void>((resolveClosed) => response.once('close', resolveClosed)),
-    ]);
+  const legacy = event.Type === 'container' || event.Type === 'image'
+    ? { status: event.Action, id: event.Actor.ID, ...(event.Type === 'container' && event.Actor.Attributes.image
+      ? { from: event.Actor.Attributes.image } : {}) }
+    : {};
+  if (!response.write(JSON.stringify({ ...event, ...legacy }) + '\n')) {
+    await waitForStreamDrain(response);
   }
 }
 
@@ -2529,10 +2611,11 @@ function decodeEventFilters(value: string | null): Readonly<Record<string, reado
   if (!isJsonObject(parsed)) {throw new RequestApiError(400, 'filters must be a JSON object');}
   const result: Record<string, readonly string[]> = {};
   for (const [key, filter] of Object.entries(parsed)) {
-    if (!Array.isArray(filter) || !filter.every((item) => typeof item === 'string')) {
+    const values = filterValues(filter);
+    if (!values) {
       throw new RequestApiError(400, 'filter ' + key + ' must contain string values');
     }
-    result[key] = filter;
+    result[key] = values;
   }
   return result;
 }
@@ -2777,13 +2860,13 @@ function engineInfo(
     ContainersPaused: pausedContainers,
     ContainersStopped: containers.length - runningContainers - pausedContainers,
     Images: images,
-    Driver: 'vfs',
-    DriverStatus: [],
+    Driver: config.containerd ? 'native' : 'vfs',
+    DriverStatus: config.containerd ? [['driver-type', 'io.containerd.snapshotter.v1'], ['snapshotter', 'native']] : [],
     DockerRootDir: state.dataRoot,
     Plugins: plugins,
     ...systemInfo,
     SystemTime: now,
-    LoggingDriver: 'json-file',
+    LoggingDriver: config.logConfig?.Type || 'json-file',
     KernelVersion: release(),
     OperatingSystem: platform(),
     OSType: platform() === 'linux' ? 'linux' : platform(),
@@ -2885,13 +2968,7 @@ function filterImageSummaries(
       || image.RepoDigests.some((digest) => filters.reference!.some((pattern) => matchesImagePattern(digest, pattern))));
   }
   if (filters.label?.length) {
-    result = result.filter((image) => filters.label!.some((label) => {
-      const separator = label.indexOf('=');
-      const key = separator < 0 ? label : label.slice(0, separator);
-      const expected = separator < 0 ? undefined : label.slice(separator + 1);
-      return Object.prototype.hasOwnProperty.call(image.Labels, key)
-        && (expected === undefined || image.Labels[key] === expected);
-    }));
+    result = result.filter((image) => filters.label!.every((label) => matchesLabel(image.Labels, label)));
   }
 
   if (filters.until?.length) {
@@ -3078,14 +3155,15 @@ function decodeImageFilters(value: string | null): ImageListFilters {
   if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
     throw new RequestApiError(400, 'filters must be a JSON object');
   }
-  const allowed = new Set(['before', 'dangling', 'label', 'reference', 'since', 'until']);
+  const allowed = new Set(['before', 'dangling', 'label', 'label!', 'reference', 'since', 'until']);
   const result: Record<string, readonly string[]> = {};
   for (const [key, raw] of Object.entries(parsed)) {
     if (!allowed.has(key)) {continue;}
-    if (!Array.isArray(raw) || !raw.every((item) => typeof item === 'string')) {
+    const values = filterValues(raw);
+    if (!values) {
       throw new RequestApiError(400, 'filter ' + key + ' must contain string values');
     }
-    result[key] = raw;
+    result[key] = values;
   }
   return result;
 }
@@ -3220,6 +3298,7 @@ async function handleImageBuild(
   config: EngineConfig,
   images: ImageStore,
   containers: ContainerEngine,
+  plugins: PluginEngine,
   buildSessions: BuildSessionManager,
   requestUrl: URL,
 ): Promise<void> {
@@ -3346,6 +3425,9 @@ async function handleImageBuild(
     throw error;
   } finally {
     response.off('close', abortOnDisconnect);
+    await images.garbageCollectBlobs(() => plugins.referencedBlobDigests()).catch((error: unknown) => {
+      console.error('Image build blob cleanup failed:', errorMessage(error));
+    });
     await remoteContext?.cleanup();
   }
 }
@@ -3358,7 +3440,7 @@ function parseBuildRunHostConfig(searchParams: URLSearchParams): Record<string, 
     ['cpushares', 'CpuShares', 0],
     ['cpuperiod', 'CpuPeriod', 0],
     ['cpuquota', 'CpuQuota', -1],
-    ['shmsize', 'ShmSize', 1],
+    ['shmsize', 'ShmSize', 0],
   ] as const;
   for (const [parameter, field, minimum] of integerFields) {
     const value = searchParams.get(parameter);
@@ -3368,7 +3450,7 @@ function parseBuildRunHostConfig(searchParams: URLSearchParams): Record<string, 
     if (!Number.isSafeInteger(parsed) || parsed < minimum) {
       throw new RequestApiError(400, parameter + ' must be a safe integer greater than or equal to ' + minimum);
     }
-    result[field] = parsed;
+    if (field !== 'ShmSize' || parsed > 0) {result[field] = parsed;}
   }
   const cpuSet = searchParams.get('cpusetcpus');
   if (cpuSet !== null) {result.CpusetCpus = cpuSet;}
@@ -3468,6 +3550,7 @@ function parseStringArrayParameter(value: string | null, name: string): string[]
   let parsed: unknown;
   try {parsed = JSON.parse(value) as unknown;}
   catch {throw new RequestApiError(400, name + ' must be a JSON array of strings');}
+  if (parsed === null) {return [];}
   if (!Array.isArray(parsed) || !parsed.every((item) => typeof item === 'string')) {
     throw new RequestApiError(400, name + ' must be a JSON array of strings');
   }
@@ -3480,7 +3563,8 @@ function parseStringMap(value: string | null, name: string, allowNull: boolean):
   let parsed: unknown;
   try {parsed = JSON.parse(value) as unknown;}
   catch {throw new RequestApiError(400, name + ' must be a JSON object');}
-  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {throw new RequestApiError(400, name + ' must be a JSON object');}
+  if (parsed === null) {return {};}
+  if (typeof parsed !== 'object' || Array.isArray(parsed)) {throw new RequestApiError(400, name + ' must be a JSON object');}
   const result: Record<string, string> = {};
   for (const [key, item] of Object.entries(parsed)) {
     if (typeof item === 'string') {result[key] = item;}
@@ -3672,12 +3756,41 @@ async function pruneContainers(
     if (!id) {continue;}
     const created = typeof item.Created === 'number' ? item.Created : Number.NaN;
     if (until?.length && !until.some((limit) => created <= limit)) {continue;}
-    if (filters.label?.length && !filters.label.some((label) => labelMatchesObject(item.Labels, label))) {continue;}
+    const labels = typeof item.Labels === 'object' && item.Labels !== null && !Array.isArray(item.Labels)
+      ? item.Labels as Record<string, unknown> : {};
+    if (!matchesLabelFilters(labels, filters)) {continue;}
     await containers.remove(id);
     deleted.push(id);
     if (typeof item.SizeRw === 'number') {reclaimed += item.SizeRw;}
   }
   return { ContainersDeleted: deleted, SpaceReclaimed: reclaimed };
+}
+
+async function pruneImageParents(
+  images: ImageStore,
+  containers: ContainerEngine,
+  removed: ImageRemovalResult,
+  parents: ReadonlyMap<string, string>,
+): Promise<ImageRemovalResult> {
+  const deleted = new Set(removed.flatMap((entry) => entry.Deleted ? [entry.Deleted] : []));
+  const pending = [...deleted].flatMap((id) => parents.get(id) ? [parents.get(id)!] : []);
+  const result: Array<{ Untagged?: string; Deleted?: string }> = [];
+  while (pending.length) {
+    const id = pending.pop()!;
+    if (deleted.has(id)) {continue;}
+    try {
+      const parent = await images.find(id);
+      if (parent.repoTags.length || parent.repoDigests.length || await containers.isImageInUse(id)) {continue;}
+      const entries = await images.remove(id);
+      if (!entries.some((entry) => entry.Deleted === id)) {continue;}
+      result.push(...entries);
+      deleted.add(id);
+      if (parent.parentId) {pending.push(parent.parentId);}
+    } catch (error) {
+      if (![404, 409].includes(statusCodeForError(error))) {throw error;}
+    }
+  }
+  return result;
 }
 
 async function pruneImages(
@@ -3692,29 +3805,31 @@ async function pruneImages(
   if (dangling.some((value) => !['true', 'false', '1', '0'].includes(value))) {
     throw new RequestApiError(400, 'dangling filter must be true or false');
   }
-  const labels = filters.label ?? [];
   const until = filters.until?.map(parseUntilFilter);
   const summaries = await images.summary();
   const deleted: Array<Record<string, string>> = [];
+  const remaining = new Map(summaries.map((image) => [image.Id, image]));
+  const candidates = new Set<string>();
   for (const image of summaries) {
     if (!pruneAllUnused && image.RepoTags.some((tag) => tag !== '<none>:<none>')) {continue;}
     if (await containers.isImageInUse(image.Id)) {continue;}
     if (until?.length && !until.some((limit) => image.Created <= limit)) {continue;}
-    if (labels.length && !labels.every((filter) => imageLabelMatches(image.Labels, filter))) {continue;}
-    deleted.push(...await images.remove(image.Id, true) as Array<Record<string, string>>);
+    if (!matchesLabelFilters(image.Labels, filters)) {continue;}
+    candidates.add(image.Id);
   }
-  const spaceReclaimed = await images.garbageCollectBlobs(plugins.referencedBlobDigests());
+  let progress = true;
+  while (progress && candidates.size) {
+    progress = false;
+    for (const id of candidates) {
+      if ([...remaining.values()].some((image) => image.ParentId === id && image.Id !== id)) {continue;}
+      deleted.push(...await images.remove(id, true) as Array<Record<string, string>>);
+      remaining.delete(id);
+      candidates.delete(id);
+      progress = true;
+    }
+  }
+  const spaceReclaimed = await images.garbageCollectBlobs(() => plugins.referencedBlobDigests());
   return { ImagesDeleted: deleted, SpaceReclaimed: spaceReclaimed };
-}
-
-function imageLabelMatches(labels: Readonly<Record<string, string>>, filter: string): boolean {
-  const exclude = filter.startsWith('label!=') || filter.startsWith('!');
-  const candidate = filter.startsWith('label!=') ? filter.slice('label!='.length) : exclude ? filter.slice(1) : filter;
-  const separator = candidate.indexOf('=');
-  const key = separator < 0 ? candidate : candidate.slice(0, separator);
-  const exists = Object.prototype.hasOwnProperty.call(labels, key)
-    && (separator < 0 || labels[key] === candidate.slice(separator + 1));
-  return exclude ? !exists : exists;
 }
 
 function parseUntilFilter(value: string): number {
@@ -3735,17 +3850,6 @@ function parseUntilFilter(value: string): number {
     return total + Number(part[1]) * factor;
   }, 0);
   return Math.floor((Date.now() - milliseconds) / 1000);
-}
-
-function labelMatchesObject(value: unknown, filter: string): boolean {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) {return false;}
-  const labels = value as Record<string, unknown>;
-  const excluded = filter.startsWith('label!=') || filter.startsWith('!');
-  const candidate = filter.startsWith('label!=') ? filter.slice('label!='.length) : excluded ? filter.slice(1) : filter;
-  const separator = candidate.indexOf('=');
-  const key = separator < 0 ? candidate : candidate.slice(0, separator);
-  const exists = typeof labels[key] === 'string' && (separator < 0 || labels[key] === candidate.slice(separator + 1));
-  return excluded ? !exists : exists;
 }
 
 function parseIntegerParameter(value: string | null, fallback: number, name: string): number {

@@ -1,4 +1,5 @@
 import { ImageEngineError } from './errors.js';
+import { filterValues } from '../engine/filters.js';
 
 const HUB_SEARCH_URL = new URL('https://hub.docker.com/v2/search/repositories/');
 const HUB_PAGE_SIZE = 100;
@@ -82,12 +83,13 @@ function parseSearchFilters(value: string | undefined): SearchFilters {
 
   const filters: { official?: readonly boolean[]; stars?: readonly number[] } = {};
   for (const [key, rawValues] of Object.entries(parsed)) {
-    if (!Array.isArray(rawValues) || !rawValues.every((item) => typeof item === 'string')) {
+    const normalized = filterValues(rawValues);
+    if (!normalized) {
       throw new ImageEngineError(400, 'filter ' + key + ' must contain string values');
     }
-    if (rawValues.length === 0) {throw new ImageEngineError(400, 'filter ' + key + ' must contain at least one value');}
+    if (normalized.length === 0) {throw new ImageEngineError(400, 'filter ' + key + ' must contain at least one value');}
     if (key === 'is-official') {
-      const values = rawValues.map((item) => {
+      const values = normalized.map((item) => {
         if (item === 'true') {return true;}
         if (item === 'false') {return false;}
         throw new ImageEngineError(400, 'is-official filter values must be true or false');
@@ -96,7 +98,7 @@ function parseSearchFilters(value: string | undefined): SearchFilters {
       continue;
     }
     if (key === 'stars') {
-      const values = rawValues.map((item) => {
+      const values = normalized.map((item) => {
         const stars = Number(item);
         if (!Number.isSafeInteger(stars) || stars < 0) {
           throw new ImageEngineError(400, 'stars filter values must be non-negative integers');

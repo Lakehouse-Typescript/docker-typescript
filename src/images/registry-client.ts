@@ -101,6 +101,27 @@ export class RegistryClient {
     return response;
   }
 
+  async fetchReferrers(repository: string, digest: string, signal?: AbortSignal): Promise<readonly unknown[]> {
+    const normalized = normalizeDigest(digest);
+    const path = '/v2/' + encodeRepositoryPath(repository) + '/referrers/' + encodeURIComponent(normalized);
+    const response = await this.request(path, repository, { method: 'GET',
+      headers: { Accept: 'application/vnd.oci.image.index.v1+json' } }, signal);
+    let body: unknown;
+    if (response.status === 404 || response.status === 405) {
+      await response.body?.cancel();
+      try {body = (await this.fetchManifest(repository, normalized.replace(':', '-'), signal)).body;}
+      catch (error) {if (error instanceof RegistryRequestError && error.registryStatus === 404) {return [];} throw error;}
+    } else {
+      if (!response.ok) {throw await this.responseError(response, 'referrers request');}
+      try {body = JSON.parse((await readResponseLimited(response, MAX_MANIFEST_BYTES)).toString('utf8')) as unknown;}
+      catch (error) {throw new ImageEngineError(502, 'Registry returned an invalid referrers index', { cause: error });}
+    }
+    if (!body || typeof body !== 'object' || !Array.isArray((body as { manifests?: unknown }).manifests)) {
+      throw new ImageEngineError(502, 'Registry returned an invalid referrers index');
+    }
+    return (body as { manifests: unknown[] }).manifests;
+  }
+
   async pushBlob(repository: string, digest: string, path: string, size: number, signal?: AbortSignal): Promise<boolean> {
     const normalizedDigest = normalizeDigest(digest);
     const blobPath = '/v2/' + encodeRepositoryPath(repository) + '/blobs/' + encodeURIComponent(normalizedDigest);

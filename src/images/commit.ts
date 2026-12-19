@@ -1,9 +1,15 @@
+import { createHash } from 'node:crypto';
 import { ImageEngineError } from './errors.js';
+import { parseHealthcheckInstruction } from './healthcheck.js';
+import { exposedPortKeys } from './ports.js';
 import { imageReferenceTag, parseImageReference } from './reference.js';
-import { saveFilesystemImage } from './create.js';
+import { saveFilesystemDiff } from './layer-diff.js';
+import { resolveImageRootfsSubpath } from '../containers/rootfs.js';
+import { containerDiffExclusions } from '../containers/diff.js';
+import { containerImage } from '../containers/image.js';
 import { ImageStore } from './store.js';
 import { type StoredContainer } from '../containers/types.js';
-import { type StoredImage } from './types.js';
+import { asOciLayerDescriptor, type OciImageConfiguration, type OciManifest, type StoredImage } from './types.js';
 
 export type CommitImageOptions = Readonly<{
   repository?: string;
@@ -24,16 +30,39 @@ export async function commitContainerImage(images: ImageStore, container: Stored
   const tags = options.repository
     ? [imageReferenceTag(parseImageReference(options.repository, options.tag))]
     : [];
-  return saveFilesystemImage(images, {
-    rootfsPath: container.rootfsPath,
-    platform: container.imageConfig,
-    config,
-    tags,
-    history: [],
-    createdBy: 'docker commit',
-    parentId: container.imageId,
-    ...(options.author ? { author: options.author } : {}),
-    ...(options.comment ? { comment: options.comment } : {}),
+  const parent = await containerImage(images, container);
+  const diffIds = parent.config.rootfs?.diff_ids;
+  if (!diffIds || diffIds.length !== parent.manifest.layers.length) {
+    throw new ImageEngineError(500, 'Parent image has inconsistent filesystem layers');
+  }
+  const lower = await resolveImageRootfsSubpath(images, parent, '.');
+  return images.withBlobTransaction(async () => {
+    const layer = await saveFilesystemDiff(images, lower, container.rootfsPath, containerDiffExclusions(container));
+    const created = new Date().toISOString();
+    const history = [...(parent.config.history ?? [])];
+    const historicalLayers = history.filter((item) => !item.empty_layer).length;
+    if (historicalLayers > diffIds.length) {throw new ImageEngineError(500, 'Parent image has inconsistent history');}
+    for (let index = historicalLayers; index < diffIds.length; index++) {history.push({ created_by: '' });}
+    history.push({ created, created_by: 'docker commit', ...(options.author ? { author: options.author } : {}),
+      ...(options.comment ? { comment: options.comment } : {}) });
+    const { author: _parentAuthor, ...baseConfig } = parent.config;
+    const imageConfig: OciImageConfiguration = { ...baseConfig, created, config,
+      ...(options.author ? { author: options.author } : {}), rootfs: { type: 'layers', diff_ids: [...diffIds, layer.digest] }, history };
+    const configBytes = Buffer.from(JSON.stringify(imageConfig));
+    const configDigest = 'sha256:' + createHash('sha256').update(configBytes).digest('hex');
+    const manifest: OciManifest = { schemaVersion: 2, mediaType: 'application/vnd.oci.image.manifest.v1+json',
+      config: { mediaType: 'application/vnd.oci.image.config.v1+json', digest: configDigest, size: configBytes.length },
+      layers: [...parent.manifest.layers.map(asOciLayerDescriptor), { mediaType: 'application/vnd.oci.image.layer.v1.tar', ...layer }] };
+    const manifestBytes = Buffer.from(JSON.stringify(manifest));
+    const manifestDigest = 'sha256:' + createHash('sha256').update(manifestBytes).digest('hex');
+    await images.putBlobBuffer(configDigest, configBytes);
+    await images.putBlobBuffer(manifestDigest, manifestBytes);
+    const firstTag = options.repository ? parseImageReference(options.repository, options.tag) : undefined;
+    return images.commit({ id: configDigest, configDigest, manifestDigest, parentId: parent.id, indexDigest: null,
+      registry: firstTag?.registry ?? '', repository: firstTag?.repository ?? '', platform: parent.platform,
+      repoTags: tags, repoDigests: [], manifest, config: imageConfig,
+      size: configBytes.length + manifestBytes.length + manifest.layers.reduce((sum, item) => sum + item.size, 0),
+      lastTagTime: tags.length ? created : null });
   });
 }
 
@@ -47,19 +76,19 @@ export function applyImageChanges(config: Record<string, unknown>, changes: stri
     const value = match[2].trim();
     switch (instruction) {
       case 'CMD':
-        config.Cmd = parseCommand(value);
+        config.Cmd = parseCommand(value, config.Shell);
         break;
       case 'ENTRYPOINT':
-        config.Entrypoint = parseCommand(value);
+        config.Entrypoint = parseCommand(value, config.Shell);
         break;
       case 'ENV':
         applyEnvironment(config, value);
         break;
       case 'EXPOSE':
-        config.ExposedPorts = { ...asObject(config.ExposedPorts), ...Object.fromEntries(parseWords(value).map((port) => [port, {}])) };
+        config.ExposedPorts = { ...asObject(config.ExposedPorts), ...Object.fromEntries(exposedPortKeys(parseWords(value)).map((port) => [port, {}])) };
         break;
       case 'HEALTHCHECK':
-        config.Healthcheck = parseHealthcheck(value);
+        config.Healthcheck = parseHealthcheckInstruction(value);
         break;
       case 'LABEL':
         config.Labels = { ...asObject(config.Labels), ...parseAssignments(value, instruction) };
@@ -117,16 +146,11 @@ function applyEnvironment(config: Record<string, unknown>, value: string): void 
   config.Env = [...environment].map(([key, item]) => key + '=' + item);
 }
 
-function parseHealthcheck(value: string): Record<string, unknown> {
-  if (value.toUpperCase() === 'NONE') {return { Test: ['NONE'] };}
-  const match = /^(?:--(?:interval|timeout|start-period|start-interval|retries)(?:=|\s+)\S+\s+)*(CMD(?:-SHELL)?)\s+([\s\S]+)$/i.exec(value);
-  if (!match?.[1] || !match[2]) {throw new ImageEngineError(400, 'HEALTHCHECK requires CMD or CMD-SHELL followed by a command');}
-  return { Test: [match[1].toUpperCase(), match[2]] };
-}
-
-function parseCommand(value: string): readonly string[] {
+function parseCommand(value: string, configuredShell: unknown): readonly string[] {
   if (value.startsWith('[')) {return parseJsonStringArray(value, 'command');}
-  return ['/bin/sh', '-c', value];
+  const shell = Array.isArray(configuredShell) && configuredShell.length > 0 && configuredShell.every((part) => typeof part === 'string')
+    ? configuredShell as string[] : ['/bin/sh', '-c'];
+  return [...shell, value];
 }
 
 function parseJsonStringArray(value: string, instruction: string): readonly string[] {

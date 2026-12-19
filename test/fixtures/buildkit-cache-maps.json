@@ -1,0 +1,38 @@
+[
+  {
+    "definition": "Ii4SLAj///////////8BEP///////////wEqFAoFL2ZpbGUQpAMaCGhlbGxvPCY+",
+    "digest": "sha256:d2cd0be2913c3dfd41688577762a83696d60905fbf0a28ac4be05ef658865eb2",
+    "selectors": []
+  },
+  {
+    "definition": "IisSKRABIiUKCi9kaXIvaGVsbG8SBi9oZWxsbyD///////////8BKAFAAUgB",
+    "digest": "sha256:b56824036ae22d52badcb066880f0202eda87965fb1172cf3fef6b9a4ff92c0c",
+    "selectors": [
+      "",
+      "sha256:a2071541a07cc9d50a726e152bd9c9711e29d181d25c4979864be93c82537ff6"
+    ]
+  },
+  {
+    "definition": "Ei4KJwoHL2Jpbi9zaAoCLWMKCmVjaG8gaGVsbG8SCVBBVEg9L2JpbhoBLxIDGgEv",
+    "digest": "sha256:7ae46f552a418e7b7864940d7ee0b08d0318bfa4994322b171e75992e6abaf4b",
+    "selectors": [
+      "sha256:8a5edab282632443219e051e4ade2d1d5bbc671c781051bf1437897cbdfea0f1"
+    ]
+  },
+  {
+    "definition": "MgYKAAoCCAE=",
+    "digest": "sha256:436287a2dc2ce494f564331be9ea3a9f27ebec398567877043da2f618f33d6c8",
+    "selectors": [
+      "",
+      ""
+    ]
+  },
+  {
+    "definition": "OgYKABICCAE=",
+    "digest": "sha256:164ae6dac10aea8de6cb7cda35914a10011485523f807ea840bca3e0ab19d8ff",
+    "selectors": [
+      "",
+      ""
+    ]
+  }
+]

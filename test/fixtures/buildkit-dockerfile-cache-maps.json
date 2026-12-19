@@ -1,0 +1,23 @@
+[
+  {
+    "definition": "CkkKR3NoYTI1NjpjY2E0MzVkYTE1MzU0MWM2ZTY2NmRkY2QyZTkyYjFmM2M3Yjc3ODBiN2EyNmIzMTQ0MzE4MWVkNjQzYjc1ZDFmWgAiPxI9CP///////////wEiMAoGL2hlbGxvEgYvaGVsbG8g////////////ASgBMAFAAUgBUAFY////////////AQ==",
+    "digest": "sha256:7efb995be1834678205726001f32d2b20f7f552259cfbdd52b55a4ffed1716f2",
+    "selectors": [
+      "sha256:13a7bc88b63d361f5752d7ef3f5c96cd262ef580e6f435cced6bd10ec82842b0"
+    ]
+  },
+  {
+    "definition": "CkkKR3NoYTI1Njo5MGZiY2U5MGViYTQ2MTM5ODZhYTA1NWIwNTZlODcxNTViOWJiM2YzNTc3MmQ0OWM2NGFjNWNjODY1ZDUwYTY1WgAiJRIjEP///////////wEyFgoEL2FwcBDtAxgBKP///////////wE=",
+    "digest": "sha256:7ea5325d7cca0cfc78567c2d7347cc6dac674e45bef5edb2a83f5b7cf188ff3a",
+    "selectors": [
+      ""
+    ]
+  },
+  {
+    "definition": "CkkKR3NoYTI1NjphZDI1OWI1NjY2YTg0NjI2ZjM2NzFjYjQxOGU2MWZkNzhlZTViMGE0NTk2MTI2ZmVkMDUxYzE4NTJhMGY2NDllUg4KBWFtZDY0EgVsaW51eFoAEnIKawoHL2Jpbi9zaAoCLWMKCmVjaG8gaGVsbG8SQVBBVEg9L3Vzci9sb2NhbC9zYmluOi91c3IvbG9jYWwvYmluOi91c3Ivc2JpbjovdXNyL2Jpbjovc2JpbjovYmluEgVBPWZvbxoEL2FwcFgBEgMaAS8=",
+    "digest": "sha256:4866018f8c6f97fdc198e42a2f567c1618ced8347522777744c381c6b9c86ad0",
+    "selectors": [
+      "sha256:8a5edab282632443219e051e4ade2d1d5bbc671c781051bf1437897cbdfea0f1"
+    ]
+  }
+]

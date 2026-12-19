@@ -1,4 +1,6 @@
 import { ImageEngineError, ImageNotFoundError } from './errors.js';
+import { matchesOciPlatform } from './platform.js';
+import { completeImageIndex } from './archive.js';
 import { getRegistryOrigin, imageReferenceTag, normalizeDigest, parseImageReference } from './reference.js';
 import { RegistryClient } from './registry-client.js';
 import { ImageStore } from './store.js';
@@ -8,6 +10,7 @@ const MAX_MANIFEST_BYTES = 16 * 1024 * 1024;
 
 export type PushImageOptions = Readonly<{
   tag?: string;
+  pushByDigest?: boolean;
   platform?: string;
   insecureRegistries?: readonly string[];
   auth?: RegistryAuth;
@@ -33,7 +36,7 @@ export async function pushImage(store: ImageStore, name: string, options: PushIm
       const taggedReference = parseImageReference(tag);
       if (taggedReference.registry !== reference.registry || taggedReference.repository !== reference.repository) {continue;}
       if (targetTag && tag !== targetTag) {continue;}
-      if (platform && !platformMatches(image.platform, platform)) {continue;}
+      if (platform && !matchesOciPlatform(image.platform, platform)) {continue;}
       targets.push({ image, tag: taggedReference.tag ? imageReferenceTag(taggedReference) : imageReferenceTag(taggedReference, 'latest') });
     }
   }
@@ -42,9 +45,45 @@ export async function pushImage(store: ImageStore, name: string, options: PushIm
 
   const client = new RegistryClient(origin, options.auth);
   const pushedBlobs = new Set<string>();
+  const pushedTags = new Set<string>();
   for (const target of targets) {
+    if (pushedTags.has(target.tag)) {continue;}
+    pushedTags.add(target.tag);
     await report(options, { status: 'The push refers to repository [' + reference.familiarName + ']' });
-    const descriptors = [target.image.manifest.config, ...target.image.manifest.layers];
+    const targetImage = await store.find(target.tag, platform
+      ? [platform.os, platform.architecture, platform.variant].filter(Boolean).join('/') : undefined);
+    const variants = !platform && targetImage.indexDigest ? await store.indexVariants(targetImage.indexDigest) : [targetImage];
+    if (!platform && targetImage.indexDigest) {
+      const index = await completeImageIndex(store, targetImage.indexDigest, new Set(variants.map((image) => image.manifestDigest)));
+      if (index) {
+        const imageManifests = new Map(variants.map((image) => [image.manifestDigest, image]));
+        const manifestTypes = new Set(['application/vnd.oci.image.index.v1+json', 'application/vnd.docker.distribution.manifest.list.v2+json',
+          'application/vnd.oci.image.manifest.v1+json', 'application/vnd.docker.distribution.manifest.v2+json']);
+        for (const descriptor of index.blobs) {
+          if (manifestTypes.has(descriptor.mediaType) || pushedBlobs.has(descriptor.digest)) {continue;}
+          await client.pushBlob(reference.repository, descriptor.digest, store.blobPath(descriptor.digest), descriptor.size, options.signal);
+          pushedBlobs.add(descriptor.digest);
+        }
+        for (const descriptor of [...index.blobs].reverse()) {
+          if (!manifestTypes.has(descriptor.mediaType) || descriptor.digest === index.descriptor.digest) {continue;}
+          const image = imageManifests.get(descriptor.digest);
+          if (image) {await pushImageByDigest(store, reference.familiarName, image, options);}
+          else {
+            const bytes = await store.readBlob(descriptor.digest, MAX_MANIFEST_BYTES);
+            await client.pushManifest(reference.repository, descriptor.digest, descriptor.mediaType, descriptor.digest, bytes, options.signal);
+          }
+        }
+        const bytes = await store.readBlob(index.descriptor.digest, MAX_MANIFEST_BYTES);
+        const tag = target.tag.slice(target.tag.lastIndexOf(':') + 1);
+        const manifestTarget = options.pushByDigest ? index.descriptor.digest : tag;
+        await client.pushManifest(reference.repository, manifestTarget, index.descriptor.mediaType, index.descriptor.digest, bytes, options.signal);
+        await report(options, { status: 'Pushed', id: manifestTarget });
+        continue;
+      }
+      if (variants.length > 1) {throw new ImageEngineError(400, 'The image index is incomplete and cannot be pushed');}
+    }
+    if (options.pushByDigest) {await pushImageByDigest(store, reference.familiarName, targetImage, options); continue;}
+    const descriptors = [targetImage.manifest.config, ...targetImage.manifest.layers];
     for (const descriptor of descriptors) {
       if (pushedBlobs.has(descriptor.digest)) {continue;}
       if (!await store.hasBlob(descriptor.digest, descriptor.size)) {
@@ -63,12 +102,12 @@ export async function pushImage(store: ImageStore, name: string, options: PushIm
       pushedBlobs.add(descriptor.digest);
     }
 
-    const manifestDigest = normalizeDigest(target.image.manifestDigest);
+    const manifestDigest = normalizeDigest(targetImage.manifestDigest);
     if (!await store.hasBlob(manifestDigest)) {
       throw new ImageEngineError(500, 'Local image is missing its verified manifest ' + manifestDigest);
     }
     const manifestBytes = await store.readBlob(manifestDigest, MAX_MANIFEST_BYTES);
-    const mediaType = target.image.manifest.mediaType ?? 'application/vnd.oci.image.manifest.v1+json';
+    const mediaType = targetImage.manifest.mediaType ?? 'application/vnd.oci.image.manifest.v1+json';
     const tag = target.tag.slice(target.tag.lastIndexOf(':') + 1);
     await client.pushManifest(reference.repository, tag, mediaType, manifestDigest, manifestBytes, options.signal);
     await report(options, { status: 'Pushed', id: tag });
@@ -131,18 +170,9 @@ function parsePlatform(value: string | undefined): OciPlatform | undefined {
   }
   return {
     os: platform.os.toLowerCase(),
-    architecture: normalizeArchitecture(platform.architecture.toLowerCase()),
+    architecture: platform.architecture.toLowerCase(),
     ...(typeof platform.variant === 'string' ? { variant: platform.variant } : {}),
   };
-}
-
-function platformMatches(actual: OciPlatform, requested: OciPlatform): boolean {
-  return actual.os === requested.os && normalizeArchitecture(actual.architecture) === normalizeArchitecture(requested.architecture)
-    && (requested.variant === undefined || actual.variant === requested.variant);
-}
-
-function normalizeArchitecture(value: string): string {
-  return ({ x64: 'amd64', x86_64: 'amd64', aarch64: 'arm64', armv7l: 'arm' } as Record<string, string>)[value] ?? value;
 }
 
 function shortDigest(value: string): string {

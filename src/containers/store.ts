@@ -31,7 +31,11 @@ export class ContainerStore {
     const containers: StoredContainer[] = [];
     for (const entry of entries) {
       if (entry.isFile() && entry.name.endsWith('.json')) {
-        containers.push(await this.readRecord(join(this.containersDirectory, entry.name)));
+        try {containers.push(await this.readRecord(join(this.containersDirectory, entry.name)));}
+        catch (error) {
+          if (error instanceof ImageEngineError && (error.cause as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') {continue;}
+          throw error;
+        }
       }
     }
     return containers.sort((left, right) => right.createdAt.localeCompare(left.createdAt));
@@ -39,6 +43,7 @@ export class ContainerStore {
 
   async get(reference: string): Promise<StoredContainer> {
     const normalized = reference.trim().replace(/^\//, '');
+    if (!normalized) {throw new ImageEngineError(404, 'No such container: ' + reference);}
     const containers = await this.list();
     const matches = containers.filter((container) => container.id.startsWith(normalized)
       || container.name === normalized || '/' + container.name === reference);
@@ -65,6 +70,18 @@ export class ContainerStore {
     await this.withWriteLock(async () => this.writeRecord(container));
   }
 
+  async update(reference: string, update: (container: StoredContainer) => StoredContainer): Promise<StoredContainer> {
+    return this.withWriteLock(async () => {
+      const current = await this.get(reference);
+      const next = update(current);
+      if (next.id !== current.id) {
+        throw new ImageEngineError(400, 'A container update cannot change its identifier');
+      }
+      await this.writeRecord(next);
+      return next;
+    });
+  }
+
   async create(container: Omit<StoredContainer, 'id'> & Readonly<{ id?: string }>): Promise<StoredContainer> {
     return this.withWriteLock(async () => {
       const current = await this.list();
@@ -86,11 +103,17 @@ export class ContainerStore {
   }
 
   async rename(reference: string, name: string): Promise<StoredContainer> {
-    await this.ensureNameAvailable(name);
-    const current = await this.get(reference);
-    const updated = { ...current, name: name.replace(/^\//, '') };
-    await this.save(updated);
-    return updated;
+    if (!containerNamePattern.test(name)) {throw new ImageEngineError(400, 'Invalid container name: ' + name);}
+    const normalized = name.replace(/^\//, '');
+    return this.withWriteLock(async () => {
+      const current = await this.get(reference);
+      if ((await this.list()).some((container) => container.name === normalized && container.id !== current.id)) {
+        throw new ImageEngineError(409, 'Conflict. The container name ' + normalized + ' is already in use');
+      }
+      const updated = { ...current, name: normalized };
+      await this.writeRecord(updated);
+      return updated;
+    });
   }
 
   private recordPath(id: string): string {

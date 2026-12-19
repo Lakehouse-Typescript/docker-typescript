@@ -5,8 +5,10 @@ import { type IncomingMessage, type ServerResponse } from 'node:http';
 import { join } from 'node:path';
 import { type Socket } from 'node:net';
 import { type Writable } from 'node:stream';
+import { fileURLToPath } from 'node:url';
 import { ImageEngineError } from '../images/errors.js';
 import { ContainerStore, isJsonObject } from './store.js';
+import { settleBeforeTimeout } from './timeout.js';
 import { type JsonObject, type StoredContainer } from './types.js';
 import {
   consoleBridgePaths,
@@ -34,6 +36,10 @@ type ExecRecord = Readonly<{
 
 type ExecRuntimeOptions = Readonly<{ binary?: string; runtimeRoot?: string }>;
 type ChildExit = Readonly<{ code: number | null; signal: NodeJS.Signals | null }>;
+type DetachedExecStatus =
+  | Readonly<{ state: 'running'; pid: number; supervisorPid: number }>
+  | Readonly<{ state: 'exited'; exitCode: number }>
+  | Readonly<{ state: 'failed'; message: string }>;
 type StreamDestination = ServerResponse | Socket;
 type ExecChild = Readonly<{
   process: ChildProcess;
@@ -50,6 +56,7 @@ export class ExecManager {
   private readonly runtimeRoot: string;
   private readonly children = new Map<string, ExecChild>();
   private readonly starting = new Set<string>();
+  private readonly detachedStarts = new Set<string>();
   private writeQueue: Promise<void> = Promise.resolve();
 
   constructor(
@@ -94,12 +101,12 @@ export class ExecManager {
     const processPath = join(this.processDirectory, id + '.json');
     const pidPath = join(this.pidDirectory, id + '.pid');
     const imageConfig = asObject(container.imageConfig.config);
-    const user = stringValue(config, 'User') ?? stringValue(container.config, 'User') ?? stringValue(imageConfig, 'User') ?? '';
+    const user = stringValue(config, 'User') || stringValue(container.config, 'User') || stringValue(imageConfig, 'User') || '';
     const containerEnv = mergeEnvironment(stringArray(imageConfig, 'Env'), stringArray(container.config, 'Env'));
     const execEnv = mergeEnvironment(containerEnv, environment);
     const runtimeSpecValue: unknown = JSON.parse(await readFile(join(container.bundlePath, 'config.json'), 'utf8')) as unknown;
     const baseProcess = isJsonObject(runtimeSpecValue) && isJsonObject(runtimeSpecValue.process) ? runtimeSpecValue.process : {};
-    const workingDirectory = stringValue(config, 'WorkingDir') ?? stringValue(container.config, 'WorkingDir') ?? stringValue(imageConfig, 'WorkingDir') ?? '/';
+    const workingDirectory = stringValue(config, 'WorkingDir') || stringValue(container.config, 'WorkingDir') || stringValue(imageConfig, 'WorkingDir') || '/';
     if (!workingDirectory.startsWith('/')) {throw new ImageEngineError(400, 'Exec WorkingDir must be an absolute path');}
     const processConfig: JsonObject = {
       ...baseProcess,
@@ -165,13 +172,27 @@ export class ExecManager {
 
   async inspect(reference: string): Promise<Record<string, unknown>> {
     let record = await this.get(reference);
-    if (record.status === 'running' && record.pid > 0 && !processIsAlive(record.pid)) {
+    const detached = record.status === 'running' ? await readDetachedStatus(record.pidPath + '.status') : undefined;
+    if (detached?.state === 'exited') {
+      record = await this.save({ ...record, status: 'exited', running: false, pid: 0,
+        exitCode: detached.exitCode, finishedAt: new Date().toISOString() });
+    } else if (detached?.state === 'failed' && record.pid === 0 && !this.detachedStarts.has(record.id)) {
+      this.detachedStarts.add(record.id);
+      try {
+        await rm(record.pidPath + '.status', { force: true });
+        record = await this.save({ ...record, status: 'created', running: false, exitCode: null });
+      } finally {this.detachedStarts.delete(record.id);}
+    } else if (detached?.state === 'running' && record.pid === 0) {
+      record = await this.save({ ...record, pid: detached.pid });
+    }
+    if (record.status === 'running' && record.pid > 0 && !processIsAlive(record.pid)
+      && (detached?.state !== 'running' || !processIsAlive(detached.supervisorPid))) {
       record = await this.save({
         ...record,
         status: 'exited',
         running: false,
         pid: 0,
-        exitCode: record.exitCode ?? 0,
+        exitCode: record.exitCode ?? (detached ? 255 : 0),
         finishedAt: new Date().toISOString(),
       });
       const child = this.children.get(record.id);
@@ -236,7 +257,10 @@ export class ExecManager {
         );
         consoleBridge.stderr?.resume();
       }
-      child = spawn(this.binary, this.execArguments(claimed, false, consolePaths), {
+      const args = this.execArguments(claimed, tty, consolePaths);
+      const supervisor = fileURLToPath(new URL('./tty-supervisor.py', import.meta.url));
+      child = spawn(tty ? process.env.PYTHON ?? 'python3' : this.binary, tty
+        ? [supervisor, claimed.pidPath, this.binary, ...args] : args, {
         stdio: tty ? ['ignore', 'ignore', 'pipe'] : ['pipe', 'pipe', 'pipe'],
         env: process.env,
       });
@@ -259,6 +283,7 @@ export class ExecManager {
     try {
       await spawnPromise;
     } catch (error) {
+      await exitPromise.catch(() => undefined);
       await this.resetAfterStartFailure(claimed, error);
       throw new ImageEngineError(500, 'Could not execute OCI runtime: ' + errorMessage(error), { cause: error });
     }
@@ -323,7 +348,7 @@ export class ExecManager {
     void exitPromise.then(async ({ code, signal }) => {
       this.children.delete(claimed.id);
       if (consoleBridge) {
-        await Promise.race([waitForChild(consoleBridge), new Promise<void>((resolve) => setTimeout(resolve, 1_000))]);
+        await settleBeforeTimeout(waitForChild(consoleBridge), 1_000);
         if (consoleBridge.exitCode === null && consoleBridge.signalCode === null) {consoleBridge.kill('SIGTERM');}
         if (consolePaths) {await rm(consolePaths.directory, { recursive: true, force: true });}
       }
@@ -345,25 +370,50 @@ export class ExecManager {
   }
 
   private async startDetached(record: ExecRecord): Promise<void> {
+    if (this.detachedStarts.has(record.id)) {throw new ImageEngineError(409, 'Exec instance is already starting');}
+    this.detachedStarts.add(record.id);
+    try {await this.startDetachedProcess(record);}
+    finally {this.detachedStarts.delete(record.id);}
+  }
+
+  private async startDetachedProcess(record: ExecRecord): Promise<void> {
     const container = await this.refreshContainer(record.containerId);
     if (container.state.paused) {throw new ImageEngineError(409, 'Container is paused');}
     if (!container.state.running) {throw new ImageEngineError(409, 'Container is not running');}
     const claimed = await this.claim(record);
-    await rm(claimed.pidPath, { force: true });
+    const statusPath = claimed.pidPath + '.status';
+    await Promise.all([rm(claimed.pidPath, { force: true }), rm(statusPath, { force: true })]);
     const tty = booleanValue(claimed.config, 'Tty', false);
     const consolePaths = tty ? consoleBridgePaths(this.containers.dataRoot, 'exec:' + claimed.id) : undefined;
     let consoleBridge: ChildProcess | undefined;
+    let started = false;
     try {
       if (consolePaths) {
         consoleBridge = await startConsoleBridge(consolePaths, false, 'ignore', 'ignore', execConsoleSize(claimed.config.ConsoleSize));
         consoleBridge.unref();
       }
-      await runCommand(this.binary, this.execArguments(claimed, true, consolePaths));
-      const pid = await this.readPid(claimed.pidPath);
-      await this.save({ ...claimed, pid, running: true });
+      const supervisorPath = fileURLToPath(new URL('./detached-exec-supervisor.py', import.meta.url));
+      const supervisor = spawn(process.env.PYTHON ?? 'python3', [supervisorPath, claimed.pidPath, statusPath,
+        this.binary, ...this.execArguments(claimed, true, consolePaths)], { detached: true, stdio: 'ignore', env: process.env });
+      await waitForSpawn(supervisor);
+      supervisor.unref();
+      let status: DetachedExecStatus | undefined;
+      while (!(status = await readDetachedStatus(statusPath))) {
+        if (supervisor.exitCode !== null || supervisor.signalCode !== null) {
+          throw new ImageEngineError(500, 'Exec supervisor exited before reporting startup');
+        }
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      if (status.state === 'failed') {throw new ImageEngineError(500, status.message);}
+      started = true;
+      await this.save(status.state === 'running' ? { ...claimed, pid: status.pid, running: true }
+        : { ...claimed, status: 'exited', running: false, pid: 0, exitCode: status.exitCode, finishedAt: new Date().toISOString() });
     } catch (error) {
-      if (consolePaths) {await stopConsoleBridge(consoleBridge, consolePaths).catch(() => undefined);}
-      await this.resetAfterStartFailure(claimed, error);
+      if (!started) {
+        if (consolePaths) {await stopConsoleBridge(consoleBridge, consolePaths).catch(() => undefined);}
+        await this.resetAfterStartFailure(claimed, error);
+        await rm(statusPath, { force: true }).catch(() => undefined);
+      }
       throw error instanceof ImageEngineError ? error : new ImageEngineError(500, 'Could not start exec process: ' + errorMessage(error), { cause: error });
     }
   }
@@ -419,21 +469,8 @@ export class ExecManager {
       } catch (error) {
         if (!isMissingFile(error)) {throw error;}
       }
-      const result = await Promise.race([exited, new Promise<null>((resolve) => setTimeout(() => resolve(null), 20))]);
+      const result = await settleBeforeTimeout(exited, 20);
       if (result !== null) {return 0;}
-    }
-    throw new ImageEngineError(500, 'OCI runtime did not report an exec process ID');
-  }
-
-  private async readPid(path: string): Promise<number> {
-    for (let attempt = 0; attempt < 100; attempt += 1) {
-      try {
-        const value = Number((await readFile(path, 'utf8')).trim());
-        if (Number.isSafeInteger(value) && value > 0) {return value;}
-      } catch (error) {
-        if (!isMissingFile(error)) {throw error;}
-      }
-      await new Promise((resolve) => setTimeout(resolve, 10));
     }
     throw new ImageEngineError(500, 'OCI runtime did not report an exec process ID');
   }
@@ -533,7 +570,7 @@ function mergeEnvironment(base: readonly string[], override: readonly string[]):
 
 function stringArray(value: JsonObject, key: string): readonly string[] {
   const result = value[key];
-  if (result === undefined) {return [];}
+  if (result === undefined || result === null) {return [];}
   if (!Array.isArray(result) || !result.every((item) => typeof item === 'string')) {
     throw new ImageEngineError(400, key + ' must be an array of strings');
   }
@@ -583,17 +620,23 @@ function execConsoleSize(value: unknown): Readonly<{ height: number; width: numb
   return { height: value[0] as number, width: value[1] as number };
 }
 
-function runCommand(binary: string, args: readonly string[]): Promise<void> {
-  return new Promise((resolveResult, reject) => {
-    const child = spawn(binary, args, { stdio: ['ignore', 'ignore', 'pipe'] });
-    const stderr: Buffer[] = [];
-    child.stderr?.on('data', (chunk: Buffer) => stderr.push(Buffer.from(chunk)));
-    child.once('error', (error) => reject(new ImageEngineError(500, 'Could not execute OCI runtime: ' + error.message, { cause: error })));
-    child.once('close', (code) => {
-      if (code === 0) {resolveResult();}
-      else {reject(new ImageEngineError(500, Buffer.concat(stderr).toString('utf8').trim() || 'OCI runtime command failed with exit code ' + code));}
-    });
-  });
+async function readDetachedStatus(path: string): Promise<DetachedExecStatus | undefined> {
+  let contents: string;
+  try {contents = await readFile(path, 'utf8');}
+  catch (error) {if (isMissingFile(error)) {return undefined;} throw error;}
+  let value: unknown;
+  try {value = JSON.parse(contents) as unknown;}
+  catch {throw new ImageEngineError(500, 'Exec supervisor returned an invalid status');}
+  if (isJsonObject(value)) {
+    if (value.state === 'running' && typeof value.pid === 'number' && Number.isSafeInteger(value.pid) && value.pid > 0
+      && typeof value.supervisorPid === 'number' && Number.isSafeInteger(value.supervisorPid) && value.supervisorPid > 0) {
+      return { state: 'running', pid: value.pid, supervisorPid: value.supervisorPid };
+    }
+    if (value.state === 'exited' && typeof value.exitCode === 'number' && Number.isSafeInteger(value.exitCode)
+      && value.exitCode >= 0 && value.exitCode <= 255) {return { state: 'exited', exitCode: value.exitCode };}
+    if (value.state === 'failed' && typeof value.message === 'string') {return { state: 'failed', message: value.message };}
+  }
+  throw new ImageEngineError(500, 'Exec supervisor returned an invalid status');
 }
 
 function isExecRecord(value: unknown): value is ExecRecord {

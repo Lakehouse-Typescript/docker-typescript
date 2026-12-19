@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { parseEndpointLink } from './network.js';
 import { type ContainerNetwork, networkAttachments, type StoredContainer } from './types.js';
 import { ContainerStore, isJsonObject } from './store.js';
+import { networkNamespaceArgs } from './namespace-command.js';
 
 type DnsAddressRecord = Readonly<{ ipv4: readonly string[]; ipv6: readonly string[] }>;
 type DnsState = Readonly<{ records: Readonly<Record<string, DnsAddressRecord>>; upstreams: readonly string[] }>;
@@ -126,7 +127,7 @@ export class NetworkDnsManager {
         const statePath = networkDnsStatePath(this.containers, target.id);
         await writeJsonAtomically(statePath, state);
         const pidPath = networkDnsPidPath(this.containers, target.id);
-        const enabled = dnsEndpoints.length > 0 && !target.network.rootless;
+        const enabled = dnsEndpoints.length > 0 && (!target.network.rootless || Boolean(target.network.bridgeName));
         if (target.state.running && enabled) {
           await startContainerNetworkDns(target.state.pid, statePath, pidPath);
         } else {
@@ -144,7 +145,8 @@ export class NetworkDnsManager {
 }
 
 export function hasEmbeddedDns(network: ContainerNetwork, containerId: string): boolean {
-  return networkAttachments(network, containerId).some((endpoint) => endpoint.networkName !== 'bridge') && !network.rootless;
+  return networkAttachments(network, containerId).some((endpoint) => endpoint.networkName !== 'bridge')
+    && (!network.rootless || Boolean(network.bridgeName));
 }
 
 export function networkDnsStatePath(containers: ContainerStore, containerId: string): string {
@@ -164,9 +166,9 @@ export async function startContainerNetworkDns(pid: number, statePath: string, p
   await rm(pidPath, { force: true });
   await rm(readyPath, { force: true });
   const serverPath = fileURLToPath(new URL('./network-dns.js', import.meta.url));
-  const child = spawn('nsenter', [
+  const child = spawn('nsenter', [...await networkNamespaceArgs([
     '--target', String(pid), '--net', process.execPath, serverPath, statePath, readyPath,
-  ], { detached: true, stdio: 'ignore' });
+  ])], { detached: true, stdio: 'ignore' });
   await new Promise<void>((resolveSpawn, reject) => {
     child.once('error', reject);
     child.once('spawn', () => {child.off('error', reject); resolveSpawn();});
@@ -207,7 +209,10 @@ export async function stopContainerNetworkDns(pidPath: string): Promise<void> {
   ]);
 }
 
-function run(command: string, args: readonly string[]): Promise<void> {
+async function run(command: string, args: readonly string[]): Promise<void> {
+  if (command === 'nsenter') {
+    args = await networkNamespaceArgs(args);
+  }
   return new Promise((resolve, reject) => {
     const child = spawn(command, args, { stdio: ['ignore', 'ignore', 'pipe'] });
     const stderr: Buffer[] = [];
@@ -364,7 +369,7 @@ function serveTcpClient(socket: import('node:net').Socket, statePath: string): v
   socket.on('error', () => undefined);
 }
 
-async function answerDnsPacket(packet: Buffer, statePath: string): Promise<Buffer> {
+export async function answerDnsPacket(packet: Buffer, statePath: string): Promise<Buffer> {
   const question = parseDnsQuestion(packet);
   if (!question || question.class !== 1) {return errorResponse(packet, question, 1);}
   const state = await readDnsState(statePath);

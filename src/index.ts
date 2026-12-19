@@ -1,5 +1,6 @@
 export { startEngine, type RunningEngine } from './daemon/server.js';
 export { defaultEngineConfig, parseListenTarget, type EngineConfig, type ListenTarget } from './daemon/config.js';
+export { type ContainerdConfig } from './containers/containerd-snapshotter.js';
 export {
   ENGINE_API_VERSION,
   MIN_ENGINE_API_VERSION,

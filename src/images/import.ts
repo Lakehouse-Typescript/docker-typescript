@@ -10,6 +10,7 @@ import { createGunzip } from 'node:zlib';
 import { ImageEngineError } from './errors.js';
 import { applyImageChanges } from './commit.js';
 import { imageReferenceTag, parseImageReference } from './reference.js';
+import { normalizeOciPlatform } from './platform.js';
 import { ImageStore } from './store.js';
 import { type OciImageConfiguration, type OciManifest, type OciPlatform, type StoredImage } from './types.js';
 
@@ -26,6 +27,10 @@ export type ImportImageOptions = Readonly<{
 }>;
 
 export async function importImage(images: ImageStore, options: ImportImageOptions): Promise<StoredImage> {
+  return images.withBlobTransaction(() => importImageTransaction(images, options));
+}
+
+async function importImageTransaction(images: ImageStore, options: ImportImageOptions): Promise<StoredImage> {
   const platform = parsePlatform(options.platform);
   const tags = parseTags(options.repository, options.tag);
   const config: Record<string, unknown> = {};
@@ -96,20 +101,14 @@ function parseTags(repository: string | undefined, tag: string | undefined): Ret
 
 function parsePlatform(value: string | undefined): OciPlatform {
   if (!value) {
-    return { os: hostOperatingSystem(), architecture: normalizeArchitecture(hostArchitecture()) };
+    return normalizeOciPlatform({ os: hostOperatingSystem(), architecture: hostArchitecture() });
   }
   const parts = value.split('/');
   if (parts.length < 1 || parts.length > 3 || !parts[0] || parts.some((part) => part === '')) {
     throw new ImageEngineError(400, 'platform must use os[/arch[/variant]] format');
   }
-  const os = parts[0]!.toLowerCase();
-  const architecture = normalizeArchitecture((parts[1] ?? hostArchitecture()).toLowerCase());
-  return { os, architecture, ...(parts[2] ? { variant: parts[2] } : {}) };
-}
-
-function normalizeArchitecture(value: string): string {
-  const aliases: Record<string, string> = { x64: 'amd64', ia32: '386', arm64: 'arm64' };
-  return aliases[value] ?? value;
+  return normalizeOciPlatform({ os: parts[0]!, architecture: parts[1] ?? hostArchitecture(),
+    ...(parts[2] ? { variant: parts[2] } : {}) });
 }
 
 async function receiveSource(source: string | Readable, target: string, signal?: AbortSignal): Promise<void> {

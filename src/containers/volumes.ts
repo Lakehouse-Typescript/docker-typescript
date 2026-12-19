@@ -283,7 +283,7 @@ export class VolumeManager {
     }
 
     const volumesFrom = hostConfig.VolumesFrom;
-    if (volumesFrom !== undefined) {
+    if (volumesFrom !== undefined && volumesFrom !== null) {
       if (!Array.isArray(volumesFrom)) {throw new ImageEngineError(400, 'VolumesFrom must be an array of strings');}
       for (const rawReference of volumesFrom) {
         const { reference, readOnly } = parseVolumesFrom(rawReference);

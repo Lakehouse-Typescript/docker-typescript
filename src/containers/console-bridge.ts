@@ -106,7 +106,12 @@ export async function resizeConsoleBridge(paths: ConsoleBridgePaths, size: Conso
 export async function stopConsoleBridge(helper: ChildProcess | undefined, paths: ConsoleBridgePaths): Promise<void> {
   if (helper && helper.exitCode === null && helper.signalCode === null) {
     helper.kill('SIGTERM');
-    await Promise.race([waitForChild(helper), delay(1_000)]);
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([waitForChild(helper), new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, 1_000);
+      })]);
+    } finally {if (timer) {clearTimeout(timer);}}
     if (helper.exitCode === null && helper.signalCode === null) {helper.kill('SIGKILL');}
   }
   await rm(paths.directory, { recursive: true, force: true });

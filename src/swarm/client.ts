@@ -37,7 +37,7 @@ async function requestJoinCertificateFromAddress(remoteAddress: string, token: s
   const bootstrapClient = new caService(remoteAddress, credentials.createSsl(null, null, null, { rejectUnauthorized: false }), serverNameOptions());
   let rootCACert: Buffer;
   try {
-    const response = await invoke<RpcObject>(bootstrapClient, 'getRootCACertificate', {});
+    const response = await invoke<RpcObject>(bootstrapClient, 'getRootCaCertificate', {});
     rootCACert = asBuffer(response.certificate);
   } finally {bootstrapClient.close();}
   if (rootCACert.length === 0 || !joinTokenDigestMatches(token, rootCACert)) {
