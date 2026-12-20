@@ -19,6 +19,7 @@ test('Scanner lifecycle cleans up after invalid output, process failure, and can
   const image = await save({}, []);
   await save({ Entrypoint: ['/scan'] }, ['scanner:latest']);
   await save({}, ['empty-scanner:latest']);
+  await save({ Entrypoint: ['/scan'], Env: ['BROKEN\0ENV'] }, ['invalid-env-scanner:latest']);
   const options = sbomOptions({ 'attest:sbom': 'generator=scanner' });
   const calls = [];
   let output;
@@ -59,7 +60,28 @@ test('Scanner lifecycle cleans up after invalid output, process failure, and can
   }
   controller = new AbortController();
   await assert.rejects(scanSbom(context(), image, { generator: 'empty-scanner', parameters: {} }), /requires a command/);
+  await assert.rejects(scanSbom(context(), image, { generator: 'invalid-env-scanner', parameters: {} }), /Invalid SBOM scanner image configuration/);
+  const find = images.find.bind(images);
+  images.find = async () => {throw new Error('scanner metadata is unavailable');};
+  await assert.rejects(scanSbom(context(), image, options), /scanner metadata is unavailable/);
+  images.find = find;
   assert.deepEqual((await readdir(images.dataRoot)).filter((name) => name.startsWith('.build-sbom-')), []);
   assert.equal(sbomOptions({ 'attest:sbom': 'disabled=FALSE,generator=scanner' }).generator, 'scanner');
   assert.throws(() => sbomOptions({ 'attest:sbom': 'disabled=maybe' }), /Invalid SBOM disabled flag/);
+});
+
+test('SBOM scanner pull failures are reported without leaving local state', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'docker-ts-sbom-pull-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const images = new ImageStore(join(root, 'data'));
+  await images.initialize();
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response('not found', { status: 404 });
+  t.after(() => {globalThis.fetch = originalFetch;});
+  const context = { images, containers: {}, config: { insecureRegistries: [] }, sessions: { async registryAuth() {return undefined;} },
+    session: 'fixture', signal: new AbortController().signal, policies: [],
+    evaluateSource: async (source) => ({ ...source, attrs: { 'image.resolvemode': 'pull' } }) };
+  await assert.rejects(scanSbom(context, {}, { generator: 'example.invalid/missing-scanner:latest', parameters: {} }),
+    { statusCode: 404 });
+  assert.deepEqual((await readdir(images.dataRoot)).filter((name) => name.startsWith('.build-sbom-')), []);
 });

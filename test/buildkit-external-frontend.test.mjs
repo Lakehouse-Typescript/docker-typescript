@@ -74,6 +74,11 @@ test('External frontends exchange gateway requests and clean up their contexts',
       };
       try {
         await once(client, 'connect');
+        if (mode === 'container-error') {throw new Error('frontend container transport failed');}
+        if (mode === 'gateway-and-container-error') {
+          control.gateways.values().next().value.fail(new Error('frontend gateway rejected the build'));
+          throw new Error('frontend container transport failed');
+        }
         if (mode === 'missing') {return { StatusCode: 0 };}
         if (mode === 'failure') {
           await unary('Return', { error: { code: 7, message: 'Frontend stopped' } });
@@ -124,6 +129,8 @@ test('External frontends exchange gateway requests and clean up their contexts',
   } };
   const result = await control.externalFrontend(request, signal);
   assert.equal(result.image.config.config.Labels.result, 'ready');
+  const singleResponse = control.frontendResponse({ refs: new Map() }, result);
+  assert.ok(singleResponse.result.ref.id);
   assert.equal(calls[0][1].HostConfig.NetworkMode, 'none');
   assert.deepEqual(calls.at(-1), ['remove', 'frontend', true, true]);
   assert.deepEqual(await readdir(images.dataRoot).then((entries) => entries.filter((name) => name.startsWith('.frontend-context-'))), []);
@@ -172,6 +179,14 @@ test('External frontends exchange gateway requests and clean up their contexts',
   await assert.rejects(control.externalFrontend(request, signal), /without returning a result/);
   mode = 'failure';
   await assert.rejects(control.externalFrontend(request, signal), /Frontend stopped/);
+  mode = 'container-error';
+  await assert.rejects(control.externalFrontend(request, signal), /frontend container transport failed/);
+  mode = 'gateway-and-container-error';
+  await assert.rejects(control.externalFrontend(request, signal), /frontend gateway rejected the build/);
+  mode = 'success';
+  const aborted = new AbortController();
+  aborted.abort(new Error('frontend request cancelled'));
+  await assert.rejects(control.externalFrontend(request, aborted.signal), /frontend request cancelled/);
   assert.deepEqual(calls.at(-1), ['remove', 'frontend', true, true]);
   await assert.rejects(control.frontendImage({ session: 'fixture-session', frontendAttrs: {} }, signal), /source and session/);
 });

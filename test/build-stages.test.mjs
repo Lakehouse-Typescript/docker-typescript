@@ -352,6 +352,16 @@ test('Build cache imports match the requested build and recover from invalid loc
   const cacheRoot = join(root, 'data', 'build-cache-v1');
   await rm(cacheRoot, { recursive: true, force: true });
   await mkdir(cacheRoot);
+  await writeFile(join(cacheRoot, key + '.json'), JSON.stringify({ version: 1, key, imageId: 'deleted-image' }));
+  const find = images.find.bind(images);
+  const requested = [];
+  images.find = async (...args) => {requested.push(args[0]); return find(...args);};
+  try {await build({ pruneStages: false, cacheFrom: [] });}
+  finally {images.find = find;}
+  assert.ok(requested.includes('deleted-image'));
+
+  await rm(cacheRoot, { recursive: true, force: true });
+  await mkdir(cacheRoot);
   await writeFile(join(cacheRoot, key + '.json'), '{invalid');
   const progress = [];
   const imported = await build({ pruneStages: false, cacheFrom: ['cache-other:latest', 'cache-base:latest'],

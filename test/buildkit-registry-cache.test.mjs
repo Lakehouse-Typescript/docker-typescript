@@ -74,7 +74,7 @@ async function fixture(t) {
 test('Registry caches round trip image layers and instruction snapshots', async (t) => {
   const f = await fixture(t);
   const entry = { type: 'registry', attrs: { ref: 'registry.example.test/cache/build:latest', mode: 'max', compression: 'gzip' } };
-  const descriptor = await exportRegistryCache(f.context, entry, f.image, [instruction]);
+  const descriptor = await exportRegistryCache(f.context, entry, f.image, [instruction, 'c'.repeat(64)]);
   assert.ok(f.manifests.has('latest'));
   assert.ok(f.calls.some(([method, path]) => method === 'PUT' && path === '/upload'));
   const restored = new ImageStore(join(f.root, 'restored'));
@@ -87,12 +87,67 @@ test('Registry caches round trip image layers and instruction snapshots', async 
   const importer = registryInstructionImporter(context, [missing, entry]);
   await importer(instruction);
   assert.deepEqual(await getBuildInstructionCache(restored.dataRoot, instruction), f.metadata);
+  const instructionOnly = new ImageStore(join(f.root, 'instruction-only'));
+  await instructionOnly.initialize();
+  await registryInstructionImporter({ ...context, images: instructionOnly }, [missing, entry])(instruction);
+  assert.deepEqual(await getBuildInstructionCache(instructionOnly.dataRoot, instruction), f.metadata);
   assert.equal(await importRegistryCache(context, [entry], 'c'.repeat(64)), undefined);
   assert.equal(await importRegistryCache(context, [entry], 'invalid'), undefined);
   assert.equal(descriptor.digest, digest(f.manifests.get('latest').bytes));
   await assert.rejects(exportRegistryCache(f.context, { type: 'registry', attrs: {
     ref: 'registry.example.test/cache/build@' + descriptor.digest,
   } }, f.image), /requires a tag/);
+  const imageWithoutCacheKey = { ...f.image, manifest: { ...f.image.manifest, annotations: {} } };
+  await assert.rejects(exportRegistryCache(f.context, { type: 'registry', attrs: {
+    ref: 'registry.example.test/cache/build:empty', mode: 'max',
+  } }, imageWithoutCacheKey), /no reusable registry cache records/);
+  await writeFile(join(f.images.dataRoot, 'build-cache-v2', 'snapshots', f.metadata.snapshotDigest + '.tar'),
+    Buffer.alloc(f.metadata.snapshotSize));
+  await assert.rejects(exportRegistryCache(f.context, { type: 'registry', attrs: {
+    ref: 'registry.example.test/cache/build:corrupt', mode: 'max',
+  } }, f.image, [instruction]), /Invalid build cache snapshot/);
+});
+
+test('Registry cache export writes distinct instruction layers', async (t) => {
+  const f = await fixture(t);
+  const otherRoot = join(f.root, 'other-snapshot');
+  await mkdir(otherRoot);
+  await writeFile(join(otherRoot, 'other'), 'separate snapshot content');
+  const otherImage = await saveFilesystemImage(f.images, { rootfsPath: otherRoot,
+    platform: { os: 'linux', architecture: 'amd64' }, config: {}, tags: [], history: [], createdBy: 'other snapshot' });
+  const otherLayer = otherImage.manifest.layers[0];
+  const otherKey = 'd'.repeat(64);
+  await installBuildInstructionCache(f.images, otherKey, { ...f.metadata, key: otherKey,
+    snapshotDigest: otherLayer.digest.slice(7), snapshotSize: otherLayer.size });
+  await exportRegistryCache(f.context, { type: 'registry', attrs: {
+    ref: 'registry.example.test/cache/build:distinct', mode: 'max',
+  } }, f.image, [otherKey]);
+  assert.ok(f.manifests.has('distinct'));
+});
+
+test('Local cache export writes blobs and an importable manifest', async (t) => {
+  const f = await fixture(t);
+  const blobs = new Map();
+  const local = {
+    async write(reference, size, stream) {
+      const chunks = [];
+      for await (const chunk of stream) {chunks.push(Buffer.from(chunk));}
+      const bytes = Buffer.concat(chunks);
+      assert.equal(bytes.length, size);
+      blobs.set(reference, bytes);
+    },
+    async info(reference) {const bytes = blobs.get(reference); return bytes ? { size: bytes.length } : undefined;},
+    async *read(reference) {const bytes = blobs.get(reference); if (bytes) {yield bytes;}},
+  };
+  const context = { ...f.context, local: () => local };
+  const exported = await exportRegistryCache(context, { type: 'local', attrs: { dest: 'cache' } }, f.image);
+  const restored = new ImageStore(join(f.root, 'local-restored'));
+  await restored.initialize();
+  const imported = await importRegistryCache({ ...context, images: restored }, [{ type: 'local', attrs: {
+    src: 'cache', digest: exported.digest,
+  } }], key);
+  assert.equal(imported.id, f.image.id);
+  assert.ok(blobs.size > 1);
 });
 
 test('Registry native and inline caches restore their layer graphs', async (t) => {
@@ -101,6 +156,9 @@ test('Registry native and inline caches restore their layer graphs', async (t) =
     result: [{ descriptor: f.layer, diffId: f.image.config.rootfs.diff_ids[0] }] };
   const entry = { type: 'registry', attrs: { ref: 'registry.example.test/cache/build:native', 'oci-mediatypes': 'false' } };
   await exportNativeCache(f.context, entry, [node], f.image);
+  await assert.rejects(exportNativeCache(f.context, { type: 'registry', attrs: {
+    ref: 'registry.example.test/cache/build@' + digest(Buffer.from('cache')),
+  } }, [node]), /requires a tag/);
   assert.equal(f.manifests.get('native').mediaType, 'application/vnd.docker.distribution.manifest.list.v2+json');
   const restored = new ImageStore(join(f.root, 'restored'));
   await restored.initialize();
@@ -110,7 +168,40 @@ test('Registry native and inline caches restore their layer graphs', async (t) =
   assert.equal(layers[0].diffId, node.result[0].diffId);
   assert.equal(await importer({ ...node, digest: digest(Buffer.from('other')) }), undefined);
 
-  const inline = await imageWithInlineCache(f.images, f.image, [{ ...node, inlineResult: node.result }]);
+  const nativeManifest = JSON.parse(f.manifests.get('native').bytes);
+  const cacheDescriptor = nativeManifest.manifests.find((item) => item.mediaType === 'application/vnd.buildkit.cacheconfig.v0');
+  const cacheConfig = JSON.parse(f.blobs.get(cacheDescriptor.digest));
+  cacheConfig.layers[0].annotations.diffID = 'sha256:' + 'f'.repeat(64);
+  const badConfigBytes = Buffer.from(JSON.stringify(cacheConfig));
+  const badConfigDigest = digest(badConfigBytes);
+  f.blobs.set(badConfigDigest, badConfigBytes);
+  nativeManifest.manifests = nativeManifest.manifests.map((item) => item.digest === cacheDescriptor.digest
+    ? { ...item, digest: badConfigDigest, size: badConfigBytes.length } : item);
+  const badManifestBytes = Buffer.from(JSON.stringify(nativeManifest));
+  f.manifests.set('bad-diff', { bytes: badManifestBytes, mediaType: nativeManifest.mediaType });
+  const badDiffImporter = nativeCacheImporter(context, [{ type: 'registry', attrs: {
+    ref: 'registry.example.test/cache/build:bad-diff', 'oci-mediatypes': 'false',
+  } }]);
+  await assert.rejects(badDiffImporter(node), /Invalid BuildKit cache layer diff ID/);
+  const missingDiff = { digest: digest(Buffer.from('missing diff id')), inputs: [], result: [{ descriptor: f.layer }] };
+  await assert.rejects(exportNativeCache(f.context, { type: 'registry', attrs: {
+    ref: 'registry.example.test/cache/build:missing-diff',
+  } }, [missingDiff]), /missing its diff ID/);
+  const imageWithoutCacheKey = { ...f.image, manifest: { ...f.image.manifest, annotations: {} } };
+  await exportNativeCache(f.context, { type: 'registry', attrs: {
+    ref: 'registry.example.test/cache/build:no-image-cache',
+  } }, [node], imageWithoutCacheKey);
+  await assert.rejects(exportNativeCache(f.context, { type: 'registry', attrs: {
+    ref: 'registry.example.test/cache/build:invalid-media', 'oci-mediatypes': 'false', 'image-manifest': 'true',
+  } }, [node], f.image), /requires OCI media types/);
+
+  const inlineRoot = { ...node, inlineResult: node.result };
+  const inline = await imageWithInlineCache(f.images, f.image, [inlineRoot]);
+  await imageWithInlineCache(f.images, f.image, [inlineRoot, inlineRoot]);
+  const emptyRoot = { digest: digest(Buffer.from('empty cache')), inputs: [] };
+  assert.equal(await imageWithInlineCache(f.images, f.image, [emptyRoot]), f.image);
+  const emptyImage = { ...f.image, manifest: { ...f.image.manifest, layers: [] } };
+  assert.equal(await imageWithInlineCache(f.images, emptyImage, [node]), emptyImage);
   for (const item of [inline.manifest.config, ...inline.manifest.layers]) {
     f.blobs.set(item.digest, await f.images.readBlob(item.digest));
   }
@@ -157,4 +248,120 @@ test('Inline cache exports preserve layer prefixes and independent chains across
     attrs: { ref: 'registry.example.test/cache/build:multi' } }]);
   assert.deepEqual((await importer(prefix)).map((blob) => blob.diffId), [firstBlob.diffId, secondBlob.diffId]);
   assert.deepEqual((await importer(chain)).map((blob) => blob.diffId), [secondBlob.diffId]);
+});
+
+test('Registry cache importer rejects altered metadata and missing image layers', async (t) => {
+  const f = await fixture(t);
+  const source = { type: 'registry', attrs: { ref: 'registry.example.test/cache/build:latest' } };
+  await exportRegistryCache(f.context, source, f.image);
+  const original = JSON.parse(f.manifests.get('latest').bytes);
+
+  const setCacheManifest = (tag, editConfig, editManifest = (manifest) => manifest) => {
+    const document = structuredClone(original);
+    const config = JSON.parse(f.blobs.get(document.config.digest));
+    editConfig(config);
+    const configBytes = Buffer.from(JSON.stringify(config));
+    const configDigest = digest(configBytes);
+    f.blobs.set(configDigest, configBytes);
+    document.config = { ...document.config, digest: configDigest, size: configBytes.length };
+    editManifest(document);
+    const bytes = Buffer.from(JSON.stringify(document));
+    f.manifests.set(tag, { bytes, mediaType: document.mediaType });
+  };
+
+  setCacheManifest('bad-metadata', (config) => {
+    const record = config.dockerTypescript.records[0];
+    const manifest = JSON.parse(Buffer.from(record.manifest, 'base64').toString());
+    manifest.annotations = { ...manifest.annotations, [BUILD_CACHE_ANNOTATION]: 'wrong-key' };
+    record.manifest = Buffer.from(JSON.stringify(manifest)).toString('base64');
+  });
+  setCacheManifest('missing-layer', () => {}, (document) => {document.layers = [];});
+  setCacheManifest('bad-layer-count', (config) => {
+    const record = config.dockerTypescript.records[0];
+    const imageConfig = JSON.parse(Buffer.from(record.config, 'base64').toString());
+    imageConfig.rootfs.diff_ids = [];
+    const imageConfigBytes = Buffer.from(JSON.stringify(imageConfig));
+    const imageManifest = JSON.parse(Buffer.from(record.manifest, 'base64').toString());
+    imageManifest.config = { ...imageManifest.config, digest: digest(imageConfigBytes), size: imageConfigBytes.length };
+    record.config = imageConfigBytes.toString('base64');
+    record.manifest = Buffer.from(JSON.stringify(imageManifest)).toString('base64');
+  });
+  setCacheManifest('oversized-metadata', (config) => {
+    config.dockerTypescript.records[0].manifest = Buffer.alloc(16 * 1024 * 1024 + 1).toString('base64');
+  });
+
+  const restored = new ImageStore(join(f.root, 'restored'));
+  await restored.initialize();
+  const context = { ...f.context, images: restored };
+  await assert.rejects(importRegistryCache(context, [{ type: 'registry', attrs: {
+    ref: 'registry.example.test/cache/build:bad-metadata',
+  } }], key), /Invalid registry cache image metadata/);
+  await assert.rejects(importRegistryCache(context, [{ type: 'registry', attrs: {
+    ref: 'registry.example.test/cache/build:missing-layer',
+  } }], key), /missing an image layer/);
+  await assert.rejects(importRegistryCache(context, [{ type: 'registry', attrs: {
+    ref: 'registry.example.test/cache/build:bad-layer-count',
+  } }], key), /Invalid registry cache layer count/);
+  await assert.rejects(importRegistryCache(context, [{ type: 'registry', attrs: {
+    ref: 'registry.example.test/cache/build:oversized-metadata',
+  } }], key), /metadata exceeds the size limit/);
+});
+
+test('Registry instruction cache importer validates blob references and layer descriptors', async (t) => {
+  const f = await fixture(t);
+  const base = { type: 'registry', attrs: { ref: 'registry.example.test/cache/build:source', mode: 'max' } };
+  await exportRegistryCache(f.context, base, f.image, [instruction]);
+  const original = JSON.parse(f.manifests.get('source').bytes);
+  const publishVariant = (tag, editConfig, editManifest = () => {}) => {
+    const document = structuredClone(original);
+    const config = JSON.parse(f.blobs.get(document.config.digest));
+    editConfig(config);
+    const configBytes = Buffer.from(JSON.stringify(config));
+    const configDigest = digest(configBytes);
+    f.blobs.set(configDigest, configBytes);
+    document.config = { ...document.config, digest: configDigest, size: configBytes.length };
+    editManifest(document, config);
+    const bytes = Buffer.from(JSON.stringify(document));
+    f.manifests.set(tag, { bytes, mediaType: document.mediaType });
+  };
+
+  publishVariant('invalid-blob', (config) => {
+    const snapshot = config.dockerTypescript.instructions[0].snapshotDigest;
+    config.dockerTypescript.instructionBlobs[snapshot] = 'invalid';
+  });
+  publishVariant('missing-snapshot', () => {}, (document) => {document.layers = [];});
+  publishVariant('unsupported-layer', () => {}, (document, config) => {
+    const snapshot = config.dockerTypescript.instructions[0].snapshotDigest;
+    const blob = config.dockerTypescript.instructionBlobs[snapshot];
+    const descriptor = document.layers.find((layer) => layer.digest === blob);
+    descriptor.mediaType = 'text/plain';
+  });
+  publishVariant('bad-size', (config) => {config.dockerTypescript.instructions[0].snapshotSize += 1;});
+
+  const restored = new ImageStore(join(f.root, 'instruction-restored'));
+  await restored.initialize();
+  const context = { ...f.context, images: restored };
+  for (const [tag, expected] of [
+    ['invalid-blob', /Invalid registry instruction cache blob/],
+    ['missing-snapshot', /missing its snapshot/],
+    ['unsupported-layer', /Unsupported BuildKit cache layer media type/],
+    ['bad-size', /Invalid registry instruction cache snapshot/],
+  ]) {
+    const importer = registryInstructionImporter(context, [{ type: 'registry', attrs: {
+      ref: 'registry.example.test/cache/build:' + tag,
+    } }]);
+    await assert.rejects(importer(instruction), expected);
+  }
+});
+
+test('Registry instruction cache installation rejects invalid records and missing snapshots', async (t) => {
+  const f = await fixture(t);
+  await assert.rejects(installBuildInstructionCache(f.images, instruction, {}), /Invalid registry instruction cache metadata/);
+  const metadata = await getBuildInstructionCache(f.images.dataRoot, instruction);
+  await assert.rejects(installBuildInstructionCache(f.images, instruction,
+    { ...metadata, snapshotDigest: 'f'.repeat(64), snapshotSize: 0 }), /snapshot is missing/);
+
+  const record = join(f.images.dataRoot, 'build-cache-v2', 'records', instruction + '.json');
+  await writeFile(record, '{');
+  assert.equal(await getBuildInstructionCache(f.images.dataRoot, instruction), undefined);
 });

@@ -2,10 +2,10 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createReadStream } from 'node:fs';
-import { cp, mkdir, mkdtemp, readFile, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
+import { chmod, cp, mkdir, mkdtemp, readFile, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { gunzipSync } from 'node:zlib';
+import { gzipSync, gunzipSync } from 'node:zlib';
 import test from 'node:test';
 import { importPreparedBuildImage, prepareBuildImageExport } from '../dist/daemon/buildkit-image-export.js';
 import { saveFilesystemImage, saveLayeredBuildImage } from '../dist/images/create.js';
@@ -124,6 +124,9 @@ test('Export converts seekable layers back to ordinary gzip and tar', async (t) 
   const options = (compression) => ({ compression, force: true, ociMediaTypes: true });
   const seekable = await layerForExport(store, original, diffId, options('estargz'), false, signal);
   assert.ok(seekable.descriptor.annotations['containerd.io/snapshot/stargz/toc.digest']);
+  const detected = await layerForExport(store, { ...seekable.descriptor, annotations: undefined }, seekable.diffId,
+    options('uncompressed'), false, signal);
+  assert.equal(detected.descriptor.mediaType, 'application/vnd.oci.image.layer.v1.tar');
   for (const compression of ['gzip', 'uncompressed']) {
     const converted = await layerForExport(store, seekable.descriptor, seekable.diffId, options(compression), false, signal);
     const bytes = await store.readBlob(converted.descriptor.digest, 16 * 1024 * 1024);
@@ -139,6 +142,19 @@ test('Export converts seekable layers back to ordinary gzip and tar', async (t) 
       annotations: { 'containerd.io/snapshot/stargz/toc.digest': digest } };
     await assert.rejects(layerForExport(store, invalid, diffId, options('uncompressed')), /Invalid eStargz footer/);
   }
+  const invalidOffset = Buffer.alloc(51);
+  invalidOffset[0] = 31;
+  invalidOffset[1] = 139;
+  invalidOffset[3] = 4;
+  invalidOffset.write('SG', 12);
+  invalidOffset.write('0000000000000000', 16);
+  invalidOffset.write('STARGZ', 32);
+  const invalidOffsetDigest = hash(invalidOffset);
+  await store.putBlobBuffer(invalidOffsetDigest, invalidOffset);
+  await assert.rejects(layerForExport(store, {
+    mediaType: 'application/vnd.oci.image.layer.v1.tar+gzip', digest: invalidOffsetDigest, size: invalidOffset.length,
+    annotations: { 'containerd.io/snapshot/stargz/toc.digest': invalidOffsetDigest },
+  }, diffId, options('uncompressed')), /Invalid eStargz TOC offset/);
   await assert.rejects(layerForExport(store, { ...original, mediaType: 'application/example' }, diffId,
     options('gzip')), /Unsupported image layer media type/);
   const incomplete = { ...image, config: { ...image.config, rootfs: { type: 'layers', diff_ids: [] } } };
@@ -146,6 +162,60 @@ test('Export converts seekable layers back to ordinary gzip and tar', async (t) 
   await assert.rejects(imageForEpoch(store, incomplete, {
     'source-date-epoch': '1000', 'rewrite-timestamp': 'true',
   }), /inconsistent filesystem layers/);
+});
+
+test('Layer export handles ordinary gzip, codec failures and missing base images', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'docker-ts-export-errors-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { store, image } = await fixture(root);
+  const original = image.manifest.layers[0];
+  const diffId = image.config.rootfs.diff_ids[0];
+  const options = (compression, force = true) => ({ compression, force, ociMediaTypes: true });
+  const compressed = gzipSync(await store.readBlob(original.digest));
+  const compressedDigest = hash(compressed);
+  await store.putBlobBuffer(compressedDigest, compressed);
+  const gzipLayer = { ...original, digest: compressedDigest, size: compressed.length,
+    mediaType: 'application/vnd.oci.image.layer.v1.tar+gzip', annotations: undefined };
+  const converted = await layerForExport(store, gzipLayer, diffId, options('uncompressed'), false, signal);
+  assert.equal(converted.diffId, diffId);
+  const preserved = await layerForExport(store, gzipLayer, diffId, options('gzip', false), false, signal);
+  assert.equal(preserved.descriptor.digest, gzipLayer.digest);
+
+  const invalidGzip = Buffer.from('not a gzip stream');
+  const invalidGzipDigest = hash(invalidGzip);
+  await store.putBlobBuffer(invalidGzipDigest, invalidGzip);
+  await assert.rejects(layerForExport(store, { ...gzipLayer, digest: invalidGzipDigest, size: invalidGzip.length },
+    diffId, options('uncompressed'), false, signal));
+
+  const bin = join(root, 'bin');
+  await mkdir(bin);
+  const zstd = join(bin, 'zstd');
+  await writeFile(zstd, '#!/bin/sh\ncat >/dev/null\nprintf "zstd rejected by fixture\\n" >&2\nexit 23\n');
+  await chmod(zstd, 0o755);
+  const previousPath = process.env.PATH;
+  process.env.PATH = bin + (previousPath ? ':' + previousPath : '');
+  try {
+    const zstdBytes = Buffer.from('fixture zstd bytes');
+    const zstdDigest = hash(zstdBytes);
+    await store.putBlobBuffer(zstdDigest, zstdBytes);
+    await assert.rejects(layerForExport(store, { ...gzipLayer, digest: zstdDigest, size: zstdBytes.length,
+      mediaType: 'application/vnd.oci.image.layer.v1.tar+zstd' }, diffId, options('uncompressed'), false, signal),
+    /zstd decoding failed: zstd rejected by fixture/);
+  } finally {
+    if (previousPath === undefined) {delete process.env.PATH;}
+    else {process.env.PATH = previousPath;}
+  }
+
+  const orphan = { ...image, parentId: 'missing-parent' };
+  const parentless = await imageForExport(store, orphan, options('uncompressed', false), signal);
+  assert.equal(parentless.manifest.layers.length, image.manifest.layers.length);
+  const find = store.find.bind(store);
+  store.find = async () => {throw new Error('parent lookup failed');};
+  try {
+    await assert.rejects(imageForExport(store, orphan, options('uncompressed', false), signal), /parent lookup failed/);
+  } finally {
+    store.find = find;
+  }
 });
 
 test('Docker archives contain uncompressed legacy layers and validate options', async () => {
@@ -163,7 +233,23 @@ test('Docker archives contain uncompressed legacy layers and validate options', 
     assert.throws(() => parseImageExportOptions({ 'force-compression': 'yes' }, true), /Invalid/);
     assert.throws(() => parseImageExportOptions({ 'compression-level': '10' }, true), /Invalid/);
     assert.equal(parseImageExportOptions({ 'force-compression': '' }, true).force, true);
+    await assert.rejects(prepareBuildImageExport(store, [], 'oci', {}, signal), /no platforms/);
+    await assert.rejects(prepareBuildImageExport(store, [image, image], 'docker', {}, signal), /multiple platforms/);
+    await assert.rejects(prepareBuildImageExport(store, [image], 'oci', { 'annotation-unknown.example': 'value' }, signal),
+      /Unrecognized annotation type/);
   } finally {await rm(root, { recursive: true, force: true });}
+});
+
+test('BuildKit image imports stop the archive process when the solve is cancelled', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'docker-ts-build-export-cancel-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const store = new ImageStore(join(root, 'store'));
+  await store.initialize();
+  const directory = join(root, 'archive');
+  await mkdir(directory);
+  await writeFile(join(directory, 'manifest.json'), '[]');
+  await assert.rejects(importPreparedBuildImage(store, { directory, paths: ['manifest.json'] },
+    AbortSignal.abort(new Error('solve cancelled'))), { name: 'AbortError' });
 });
 
 test('Multi-platform OCI exports bind attestations to the converted manifests', async () => {
@@ -237,6 +323,12 @@ test('BuildKit source dates clamp image history and optionally layer timestamps'
       } finally {await output.cleanup();}
     }
     await assert.rejects(prepareBuildImageExport(store, [image], 'oci', { 'source-date-epoch': 'oops' }, signal), /source-date-epoch/);
+    const missingTimestamps = { ...image, config: { ...image.config, created: undefined, history: [{ created_by: 'missing time' }] } };
+    const clamped = await imageForEpoch(store, missingTimestamps, { 'source-date-epoch': '0' }, signal);
+    assert.equal(clamped.config.created, new Date(0).toISOString());
+    assert.equal(clamped.config.history[0].created, new Date(0).toISOString());
+    await assert.rejects(imageForEpoch(store, image, { 'source-date-epoch': String(Number.MAX_SAFE_INTEGER) }, signal),
+      /Invalid source-date-epoch/);
   } finally {await rm(root, { recursive: true, force: true });}
 });
 

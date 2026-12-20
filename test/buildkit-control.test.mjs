@@ -262,6 +262,11 @@ test('BuildKit Dockerfile frontend builds a local image through a session', { ti
     const ref = result.result.ref.id;
     const file = await unary('gateway', 'ReadFile', { ref, filePath: '/app/hello.txt', range: { offset: 6, length: 8 } }, 'gateway-build');
     assert.equal(file.data.toString(), 'buildkit');
+    await unary('gateway', 'ReadFile', { ref: 'missing-buildkit-ref', filePath: '/app/hello.txt' }, 'gateway-build', '5');
+    await unary('gateway', 'ReadFile', { ref, filePath: '/app/hello.txt', mountIndex: 1 }, 'gateway-build', '12');
+    await unary('gateway', 'ReadFile', { ref, filePath: '/app' }, 'gateway-build', '3');
+    await unary('gateway', 'ReadFile', { ref, filePath: '/app/missing.txt' }, 'gateway-build', '5');
+    await unary('gateway', 'ReadFile', { ref, filePath: '/app/hello.txt', range: { offset: -1, length: 1 } }, 'gateway-build', '3');
     const fileStat = await unary('gateway', 'StatFile', { ref, path: '/app' }, 'gateway-build');
     assert.ok(fileStat.stat.mode & 0x80000000);
     const directory = await unary('gateway', 'ReadDir', { ref, dirPath: '/app', includePattern: '*.txt' }, 'gateway-build');
@@ -270,6 +275,8 @@ test('BuildKit Dockerfile frontend builds a local image through a session', { ti
     await unary('gateway', 'ReadDir', { ref, dirPath: '/app/hello.txt' }, 'gateway-build', '3');
     await unary('gateway', 'Evaluate', { ref }, 'gateway-build');
     const resolved = await unary('gateway', 'ResolveImageConfig', { ref: 'buildkit-check' }, 'gateway-build');
+    await unary('gateway', 'ResolveImageConfig', {}, 'gateway-build', '12');
+    await unary('gateway', 'ResolveImageConfig', { ref: 'buildkit-check', resolverType: 2 }, 'gateway-build', '12');
     assert.match(resolved.digest, /^sha256:/);
     assert.equal(JSON.parse(resolved.config.toString()).os, 'linux');
     const metadata = await unary('gateway', 'ResolveSourceMeta', { source: { identifier: 'docker-image://buildkit-check' },
@@ -665,12 +672,17 @@ test('BuildKit Dockerfile frontend builds a local image through a session', { ti
     }
 
     const pushed = unary('control', 'Solve', { ref: 'push-build', session: 'fixture-session',
-      exporters: [{ type: 'image', attrs: { name: registryHost + '/example:latest', push: 'true' } }] });
+      exporters: [
+        { type: 'image', attrs: { name: registryHost + '/example:latest', push: 'true', 'push-by-digest': 'true' } },
+        { type: 'image', attrs: { name: registryHost + '/example:normal', push: 'true' } },
+      ] });
     const pushResult = await unary('gateway', 'Solve', { frontend: 'dockerfile.v0' }, 'push-build');
     assert.equal(uploads.length, 0);
     await unary('gateway', 'Return', { result: { ref: pushResult.result.ref } }, 'push-build');
     const pushResponse = await pushed;
-    assert.equal(uploads.at(-1).url, '/v2/example/manifests/latest');
+    assert.ok(uploads.some(({ url }) => url === '/v2/example/manifests/'
+      + encodeURIComponent(pushResponse.exporterResponse['containerimage.digest'])));
+    assert.equal(uploads.at(-1).url, '/v2/example/manifests/normal');
     assert.equal(uploads.at(-1).digest, pushResponse.exporterResponse['containerimage.digest']);
   } finally {
     control?.destroy();

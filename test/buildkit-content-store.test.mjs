@@ -21,7 +21,7 @@ test('Build content stores stream, verify and reuse blobs over gRPC', { timeout:
     const method = headers[':path'].split('/').at(-1);
     assert.equal(headers['buildkit-attachable-store-id'], 'fixture');
     requests.push(method);
-    stream.respond({ ':status': 200, 'content-type': 'application/grpc' }, { waitForTrailers: true });
+    stream.respond({ ':status': 200, 'content-type': 'application/grpc', 'grpc-status': '0' }, { waitForTrailers: true });
     let status = '0';
     stream.once('wantTrailers', () => {if (!stream.destroyed) {stream.sendTrailers({ 'grpc-status': status });}});
     void (async () => {
@@ -30,12 +30,20 @@ test('Build content stores stream, verify and reuse blobs over gRPC', { timeout:
       if (method === 'Info') {
         const digest = messages[0].digest;
         const bytes = blobs.get(digest);
-        if (!bytes) {status = '5';}
+        if (digest === 'bad-info-status') {status = '13';}
+        else if (digest === 'bad-info-digest') {
+          stream.write(grpcFrame(contentCodecs.Info.responseSerialize({ info: { digest: 'different', size: 1 } })));
+        }
+        else if (digest === 'bad-info-size') {
+          stream.write(grpcFrame(contentCodecs.Info.responseSerialize({ info: { digest, size: -1 } })));
+        }
+        else if (!bytes) {status = '5';}
         else {stream.write(grpcFrame(contentCodecs.Info.responseSerialize({ info: { digest, size: bytes.length } })));}
       } else if (method === 'Read') {
         const digest = messages[0].digest;
         const bytes = blobs.get(digest);
-        if (!bytes) {status = '5';}
+        if (digest === 'read-failure') {status = '13';}
+        else if (!bytes) {status = '5';}
         else {
           const offset = digest === 'bad-offset' ? 1 : 0;
           stream.write(grpcFrame(contentCodecs.Read.responseSerialize({ offset, data: bytes })));
@@ -50,8 +58,17 @@ test('Build content stores stream, verify and reuse blobs over gRPC', { timeout:
           assert.equal(part.offset ?? 0, offset);
           offset += part.data.length;
         }
-        blobs.set(commit.expected, Buffer.concat(parts.map((part) => part.data)));
-        stream.write(grpcFrame(contentCodecs.Write.responseSerialize({ action: 2, offset, digest: commit.expected })));
+        if (commit.expected === 'already-write') {
+          status = '6';
+        } else if (commit.expected === 'write-race') {
+          blobs.set(commit.expected, Buffer.concat(parts.map((part) => part.data)));
+          stream.write(grpcFrame(contentCodecs.Write.responseSerialize({ action: 2, offset, digest: 'different' })));
+        } else if (commit.expected === 'bad-write') {
+          stream.write(grpcFrame(contentCodecs.Write.responseSerialize({ action: 2, offset, digest: 'different' })));
+        } else {
+          blobs.set(commit.expected, Buffer.concat(parts.map((part) => part.data)));
+          stream.write(grpcFrame(contentCodecs.Write.responseSerialize({ action: 2, offset, digest: commit.expected })));
+        }
       }
       stream.end();
     })().catch(() => {if (!stream.destroyed) {stream.close();}});
@@ -74,13 +91,20 @@ test('Build content stores stream, verify and reuse blobs over gRPC', { timeout:
   assert.deepEqual(await store.info(digest), { digest, size: data.length });
   assert.equal(await store.write(digest, data.length, Readable.from([])), true);
   await assert.rejects(store.write(digest, data.length + 1, Readable.from([])), /size mismatch/);
+  await assert.rejects(store.info('bad-info-status'), { statusCode: 502 });
+  await assert.rejects(store.info('bad-info-digest'), { statusCode: 502 });
+  await assert.rejects(store.info('bad-info-size'), { statusCode: 502 });
   const result = [];
   for await (const chunk of store.read(digest)) {result.push(chunk);}
   assert.deepEqual(Buffer.concat(result), data);
   await assert.rejects(async () => {for await (const _ of store.read('missing')) {}}, { statusCode: 404 });
+  await assert.rejects(async () => {for await (const _ of store.read('read-failure')) {}}, { statusCode: 502 });
   blobs.set('bad-offset', Buffer.from('x'));
   await assert.rejects(async () => {for await (const _ of store.read('bad-offset')) {}}, /invalid offset/);
   await assert.rejects(store.write('sha256:missing', 2, Readable.from(['x'])), /size mismatch/);
+  assert.equal(await store.write('already-write', 1, Readable.from(['x'])), true);
+  assert.equal(await store.write('write-race', 1, Readable.from(['x'])), true);
+  await assert.rejects(store.write('bad-write', 1, Readable.from(['x'])), /write failed/);
   assert.ok(requests.includes('Write'));
   const restricted = new SessionContentStore(connection, new Set(), 'fixture', controller.signal);
   await assert.rejects(restricted.info(digest), /does not provide content Info/);

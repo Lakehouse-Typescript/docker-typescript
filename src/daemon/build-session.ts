@@ -200,6 +200,9 @@ export class BuildSessionManager {
       || !session.methods.has(SSH_FORWARD_METHOD.toLowerCase())) {
       return undefined;
     }
+    if (process.platform === 'linux' && Buffer.byteLength(socketPath) >= 108) {
+      throw Object.assign(new Error('SSH agent socket path exceeds the Linux Unix socket limit'), { code: 'ENAMETOOLONG' });
+    }
     const check = await requestGrpcUnary(session.connection, SSH_CHECK_METHOD, encodeStringField(1, id));
     if (check.status === 5 || check.status === 12) {return undefined;}
     if (check.status !== 0) {throw new Error('Build session SSH agent check failed with gRPC status ' + check.status);}

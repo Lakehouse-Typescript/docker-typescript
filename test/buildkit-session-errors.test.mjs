@@ -152,3 +152,133 @@ test('Build session reports gRPC status, framing and policy failures', { timeout
     await fixture.close();
   }
 });
+
+test('Build session rejects duplicate IDs and unavailable file methods', async () => {
+  const fixture = await openSession([secret], (stream) => respond(stream));
+  try {
+    const duplicate = { method: 'POST', rawHeaders: ['Upgrade', 'h2c', 'Connection', 'Upgrade',
+      'X-Docker-Expose-Session-Uuid', 'session'] };
+    await assert.rejects(fixture.sessions.acceptUpgrade(duplicate, { destroyed: false }, Buffer.alloc(0)),
+      { statusCode: 409 });
+    await assert.rejects(fixture.sessions.receiveFiles('', 'context', '/unused', []), /does not provide local files/);
+    await assert.rejects(fixture.sessions.receiveFiles('session', 'context', '/unused', []), /does not provide local files/);
+  } finally {
+    await fixture.close();
+  }
+});
+
+test('Build session destroys failed upgrades and releases the reserved ID', async () => {
+  const sessions = new BuildSessionManager();
+  const request = { method: 'POST', rawHeaders: ['upgrade', 'h2c', 'connection', 'Upgrade',
+    'x-docker-expose-session-uuid', 'retry'] };
+  const unshiftFailure = { destroyed: false, write() {}, unshift() {throw new Error('head unavailable');},
+    destroy() {this.destroyed = true;}, once() {} };
+  await assert.rejects(sessions.acceptUpgrade(request, unshiftFailure, Buffer.from([1])), /head unavailable/);
+  assert.equal(unshiftFailure.destroyed, true);
+  const writeFailure = { destroyed: false, write() {throw new Error('write unavailable');},
+    destroy() {this.destroyed = true;}, once() {} };
+  await assert.rejects(sessions.acceptUpgrade(request, writeFailure, Buffer.alloc(0)), /write unavailable/);
+  assert.equal(writeFailure.destroyed, true);
+  sessions.closeAll();
+});
+
+test('Build session releases file requests after their session wait expires', async (t) => {
+  const sessions = new BuildSessionManager();
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const waiting = sessions.receiveFiles('late-session', 'context', '/unused', []);
+  await t.mock.timers.tick(30_000);
+  await assert.rejects(waiting, /does not provide local files/);
+  sessions.closeAll();
+});
+
+test('Build session cancels gRPC requests after their timeout', { timeout: 5000 }, async (t) => {
+  const fixture = await openSession([secret], async () => new Promise(() => {}));
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    const pending = fixture.sessions.getSecret('session', 'id');
+    await t.mock.timers.tick(30_000);
+    await assert.rejects(pending, /gRPC request timed out/);
+  } finally {
+    await fixture.close();
+  }
+});
+
+test('Build session handles direct gRPC headers and caps response size', { timeout: 15000 }, async () => {
+  let mode = 'direct-headers';
+  const fixture = await openSession([secret, policy], (stream, headers) => {
+    if (mode === 'direct-headers') {
+      stream.respond({ ':status': 200, 'content-type': 'application/grpc', 'grpc-status': '7', 'grpc-message': 'bad%ZZ' });
+      stream.end();
+      return;
+    }
+    assert.equal(headers[':path'], secret);
+    stream.respond({ ':status': 200, 'content-type': 'application/grpc' });
+    stream.end(Buffer.alloc(4 * 1024 * 1024 + 6));
+  });
+  try {
+    await assert.rejects(fixture.sessions.checkPolicy('session', {}, new AbortController().signal),
+      (error) => error instanceof SourcePolicyError && error.status === 7 && error.message === 'bad%ZZ');
+    mode = 'oversize';
+    await assert.rejects(fixture.sessions.getSecret('session', 'id'), /exceeds the 4 MiB limit/);
+  } finally {
+    await fixture.close();
+  }
+});
+
+test('Build uploads reject aborted requests and nonzero gRPC statuses', { timeout: 5000 }, async (t) => {
+  const fixture = await openSession([upload], (stream) => {
+    stream.respond({ ':status': 200, 'content-type': 'application/grpc', 'grpc-status': '13' });
+    stream.end();
+  });
+  try {
+    const cancelled = new AbortController();
+    cancelled.abort();
+    await assert.rejects(async () => {
+      for await (const _ of fixture.sessions.receiveUpload('session', new URL('http://example/file'), cancelled.signal)) {}
+    }, /Build upload cancelled/);
+    await assert.rejects(async () => {
+      for await (const _ of fixture.sessions.receiveUpload('session', new URL('http://example/file'))) {}
+    }, /Build upload failed \(gRPC 13\)/);
+  } finally {
+    await fixture.close();
+  }
+});
+
+test('Build session decodes supported protobuf wire types and truncation errors', { timeout: 10000 }, async () => {
+  let body = Buffer.concat([
+    Buffer.from([0x10, 0x01, 0x19, 1, 2, 3, 4, 5, 6, 7, 8, 0x12, 0x02, 0x61, 0x62,
+      0x25, 1, 2, 3, 4, 0x0a, 0x03, 0x61, 0x62, 0x63]),
+  ]);
+  const fixture = await openSession([secret], async (stream) => {
+    for await (const _ of grpcMessages(stream)) {}
+    respond(stream, { body: grpcFrame(body) });
+  });
+  try {
+    assert.equal((await fixture.sessions.getSecret('session', 'x'.repeat(300))).toString(), 'abc');
+    body = Buffer.from([0x19, 1, 2]);
+    await assert.rejects(fixture.sessions.getSecret('session', 'id'), /truncated protobuf message/);
+    body = Buffer.from([0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x7f]);
+    await assert.rejects(fixture.sessions.getSecret('session', 'id'), /exceeds the safe integer range/);
+    await assert.rejects(fixture.sessions.getSecret('session', 'x'.repeat(4 * 1024 * 1024)), /exceeds the 4 MiB limit/);
+  } finally {
+    await fixture.close();
+  }
+});
+
+test('BuildKit gRPC framing rejects unsupported compression and truncated frames', async () => {
+  const collect = async (chunks) => {
+    const output = [];
+    for await (const message of grpcMessages(chunks)) {output.push(message);}
+    return output;
+  };
+  async function* invalidFlag() {yield Buffer.from([1, 0, 0, 0, 0]);}
+  async function* incomplete() {yield Buffer.from([0, 0, 0]);}
+  async function* oversized() {
+    const header = Buffer.alloc(5);
+    header.writeUInt32BE(4 * 1024 * 1024 + 1, 1);
+    yield header;
+  }
+  await assert.rejects(collect(invalidFlag()), /Invalid BuildKit gRPC frame/);
+  await assert.rejects(collect(incomplete()), /Incomplete BuildKit gRPC frame/);
+  await assert.rejects(collect(oversized()), /Invalid BuildKit gRPC frame/);
+});

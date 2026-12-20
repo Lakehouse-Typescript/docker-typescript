@@ -4026,11 +4026,6 @@ function registryAuthForImage(authConfig: Readonly<Record<string, unknown>>, ima
   return decodeRegistryAuthHeader(Buffer.from(JSON.stringify(value)).toString('base64url'), reference.registry);
 }
 
-function canonicalTag(value: string): string {
-  const reference = parseImageReference(value);
-  return reference.familiarName + ':' + (reference.tag ?? 'latest');
-}
-
 function objectValue(value: unknown): Record<string, unknown> {
   return isRecord(value) ? { ...value } : {};
 }

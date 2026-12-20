@@ -89,6 +89,15 @@ test('BuildKit operation cache maps match upstream Go vectors', () => {
   }
 });
 
+test('BuildKit operation cache maps reject empty and unsupported operations', () => {
+  assert.equal(buildkitOperationCacheMap({ file: { actions: [] } }), undefined);
+  assert.equal(buildkitOperationCacheMap({ file: { actions: [{ input: -1, output: -1, unknown: {} }] } }), undefined);
+  const cacheOpt = { id: 'different', sharing: 1 };
+  const mapped = buildkitOperationCacheMap({ inputs: [{}], exec: { mounts: [{ mountType: 0, input: 0,
+    selector: 'source', output: -1, readonly: true, dest: '/cache', cacheOpt }] } });
+  assert.ok(mapped);
+});
+
 test('Dockerfile COPY ownership uses upstream cache keys', async (t) => {
   const { root, source, images } = await setup(t);
   const archive = join(root, 'context.tar');

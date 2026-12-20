@@ -43,8 +43,10 @@ test('Build API validates image output and resource options before reading conte
       [{ version: '2', outputs: output({ [key]: 'invalid' }) }, 400]),
     [{ session: '' }, 400],
     [{ buildargs: '[]' }, 400],
+    [{ buildargs: 'null' }, 400],
     [{ labels: '{"key":null}' }, 400],
     [{ cachefrom: '[""]' }, 400],
+    [{ cachefrom: '[1]' }, 400],
     [{ memory: '-1' }, 400],
     [{ cpuquota: '-2' }, 400],
     [{ shmsize: '9007199254740992' }, 400],
@@ -54,13 +56,21 @@ test('Build API validates image output and resource options before reading conte
     assert.equal(response.status, status, JSON.stringify(query) + ' ' + response.body);
   }
   assert.equal((await call(socketPath, {}, undefined, { 'x-registry-config': 'invalid' })).status, 400);
+  assert.equal((await call(socketPath, {}, undefined, { 'x-registry-config': Buffer.from('[]').toString('base64') })).status, 400);
+  assert.equal((await call(socketPath, {}, undefined, { 'x-registry-config': Buffer.from('null').toString('base64') })).status, 400);
   const context = join(root, 'context');
   await mkdir(context);
   await writeFile(join(context, 'Dockerfile'), 'FROM scratch\nLABEL example=ready\n');
   const archive = execFileSync('tar', ['-cf', '-', '-C', context, '.']);
   const built = await call(socketPath, { version: '2', outputs: output({ type: 'image', name: 'example:local',
     unpack: 'true', push: 'false', 'name-canonical': 'true', 'registry.insecure': 'false' }),
-    buildargs: '{"unused":null}', labels: '{"release":"stable"}', memory: '0', shmsize: '0', q: '1' }, archive);
+    buildargs: '{"unused":null}', labels: '{"release":"stable"}', cachefrom: 'null', memory: '0', shmsize: '0', q: '1' }, archive);
   assert.equal(built.status, 200, built.body);
   assert.match(built.body, /Successfully built/);
+
+  const configured = await call(socketPath, { version: '2' }, archive, {
+    'x-registry-config': Buffer.from(JSON.stringify({ 'registry.example.test': { auth: 'fixture' } })).toString('base64'),
+  });
+  assert.equal(configured.status, 200, configured.body);
+  assert.match(configured.body, /Successfully built/);
 });

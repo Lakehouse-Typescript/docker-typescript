@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { access, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readFile, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -45,6 +45,17 @@ async function fixture(t) {
 
 test('Build cache usage counts shared snapshots and active mounts once', async (t) => {
   const { root, keys, records, snapshot, mount, data } = await fixture(t);
+  await mkdir(join(root, 'build-cache-v1', '9'.repeat(64) + '.json'));
+  await mkdir(join(records, '7'.repeat(64) + '.json'));
+  const symlinkedKey = '8'.repeat(64);
+  const symlinkedMetadata = join(root, 'symlinked-metadata.json');
+  await writeFile(symlinkedMetadata, JSON.stringify({ version: 1, key: symlinkedKey,
+    snapshotDigest: 'f'.repeat(64), snapshotSize: 0, config: {}, platform: { os: 'linux', architecture: 'amd64' },
+    shell: [], history: [], description: 'symlinked record', createdAt: '2025-01-01T00:00:00.000Z',
+    lastUsedAt: '2025-01-01T00:00:00.000Z', usageCount: 0 }));
+  await symlink(symlinkedMetadata, join(records, symlinkedKey + '.json'));
+  await symlink(symlinkedMetadata, join(root, 'build-cache-v1', symlinkedKey + '.json'));
+  await symlink(mount, join(root, 'build-cache-v2', 'run-mounts', '9'.repeat(64)));
   const release1 = activateRunCacheMount(mount);
   const release2 = activateRunCacheMount(mount);
   t.after(() => {release1(); release2();});
@@ -85,6 +96,14 @@ test('Empty cache usage and incomplete records report only usable entries', asyn
   await writeFile(join(mounts, 'd'.repeat(64)), 'not a mount');
   assert.deepEqual(await buildCacheUsage(root), { ActiveCount: 0, TotalCount: 0, Reclaimable: 0, TotalSize: 0, Items: [] });
   assert.equal((await pruneBuildCache(root, { all: true })).CachesDeleted.length, 2);
+});
+
+test('Build cache pruning reports unreadable record directories', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'docker-ts-cache-prune-error-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(join(root, 'build-cache-v2'), { recursive: true });
+  await writeFile(join(root, 'build-cache-v2', 'records'), 'not a directory');
+  await assert.rejects(pruneBuildCache(root, { all: true }), { code: 'ENOTDIR' });
 });
 
 test('Build cache pruning respects references, filters, capacity and active mounts', async (t) => {
@@ -128,4 +147,69 @@ test('Run cache mount locks serialize callers and release cancelled waiters', as
   const releaseNext = await next;
   assert.equal(acquired, true);
   releaseNext();
+});
+
+test('Pre-aborted cache lock waiters remove their abandoned lock after the owner releases', async () => {
+  const key = 'cache-mount-pre-aborted-fixture';
+  const release = await acquireRunCacheMountLock(key);
+  const controller = new AbortController();
+  controller.abort(new Error('already cancelled'));
+  await assert.rejects(acquireRunCacheMountLock(key, controller.signal), /already cancelled/);
+  release();
+  await new Promise((resolve) => setImmediate(resolve));
+
+  const nextRelease = await acquireRunCacheMountLock(key);
+  nextRelease();
+});
+
+test('Build cache pruning ignores unknown filters and stops at its capacity target', async (t) => {
+  const { root, keys, records } = await fixture(t);
+  assert.deepEqual((await pruneBuildCache(root, { filters: { unknown: ['value'] } })).CachesDeleted, []);
+  assert.deepEqual((await pruneBuildCache(root, { filters: { id: [], unknown: ['value'] } })).CachesDeleted, []);
+
+  await Promise.all(keys.slice(2, 4).map((key) => rm(join(records, key + '.json'))));
+  const sameTime = new Date('2025-01-01T00:00:00Z');
+  for (const key of keys.slice(0, 2)) {await utimes(join(records, key + '.json'), sameTime, sameTime);}
+  const usage = await buildCacheUsage(root);
+  const firstRecordSize = (await stat(join(records, keys[0] + '.json'))).size;
+  const pruned = await pruneBuildCache(root, { all: true, maxUsedSpace: usage.TotalSize - firstRecordSize });
+  assert.deepEqual(pruned.CachesDeleted, [keys[0]]);
+  assert.equal((await buildCacheUsage(root)).TotalSize, usage.TotalSize - firstRecordSize);
+});
+
+test('Build cache pruning preserves the reserved capacity when a record is too large', async (t) => {
+  const { root, keys, records, mount } = await fixture(t);
+  await Promise.all(keys.slice(1, 4).map((key) => rm(join(records, key + '.json'))));
+  await rm(join(root, 'build-cache-v1'), { recursive: true, force: true });
+  await rm(mount, { recursive: true, force: true });
+  const usage = await buildCacheUsage(root);
+  assert.deepEqual((await pruneBuildCache(root, { all: true, reservedSpace: usage.TotalSize - 1 })).CachesDeleted, []);
+});
+
+test('Build cache usage and pruning surface malformed cache directories', async (t) => {
+  const roots = [];
+  const root = async () => {
+    const value = await mkdtemp(join(tmpdir(), 'docker-ts-cache-invalid-root-'));
+    roots.push(value);
+    return value;
+  };
+  t.after(() => Promise.all(roots.map((value) => rm(value, { recursive: true, force: true }))));
+
+  const legacyFile = await root();
+  await writeFile(join(legacyFile, 'build-cache-v1'), 'not a directory');
+  await assert.rejects(buildCacheUsage(legacyFile), { code: 'ENOTDIR' });
+  await assert.rejects(pruneBuildCache(legacyFile), { code: 'ENOTDIR' });
+
+  const recordsFile = await root();
+  await mkdir(join(recordsFile, 'build-cache-v1'));
+  await mkdir(join(recordsFile, 'build-cache-v2'));
+  await writeFile(join(recordsFile, 'build-cache-v2', 'records'), 'not a directory');
+  await assert.rejects(buildCacheUsage(recordsFile), { code: 'ENOTDIR' });
+
+  const mountsFile = await root();
+  await Promise.all(['build-cache-v1', 'build-cache-v2/records', 'build-cache-v2/snapshots']
+    .map((path) => mkdir(join(mountsFile, path), { recursive: true })));
+  await writeFile(join(mountsFile, 'build-cache-v2', 'run-mounts'), 'not a directory');
+  await assert.rejects(buildCacheUsage(mountsFile), { code: 'ENOTDIR' });
+  await assert.rejects(pruneBuildCache(mountsFile), { code: 'ENOTDIR' });
 });

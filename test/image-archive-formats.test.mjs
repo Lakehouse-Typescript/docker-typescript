@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -96,8 +96,268 @@ test('Archive export resolves repository names, IDs, digests, and platforms', as
   await linkBlobToPath(store, image.configDigest, destination, true);
   await linkBlobToPath(store, image.configDigest, destination);
   assert.equal(digest(await readFile(destination)), image.configDigest);
+  const occupiedDirectory = join(root, 'occupied-directory');
+  await mkdir(occupiedDirectory);
+  await assert.rejects(linkBlobToPath(store, image.configDigest, occupiedDirectory), { code: 'EEXIST' });
   await assert.rejects(linkBlobToPath(store, 'sha256:' + '0'.repeat(64), join(root, 'missing')), { statusCode: 500 });
   assert.equal(await completeImageIndex(store, 'sha256:' + '0'.repeat(64), new Set()), undefined);
+});
+
+test('Archive export removes partial output and image indexes require complete selected content', async (t) => {
+  const { root, store } = await setup(t);
+  const rootfs = join(root, 'rootfs');
+  await mkdir(rootfs);
+  await writeFile(join(rootfs, 'message'), 'fixture');
+  const image = await saveFilesystemImage(store, { rootfsPath: rootfs,
+    platform: { os: 'linux', architecture: 'amd64' }, config: {}, tags: ['example:cleanup'], history: [], createdBy: 'test' });
+  const hasBlob = store.hasBlob.bind(store);
+  store.hasBlob = async (value, size) => value === image.configDigest ? false : hasBlob(value, size);
+  await assert.rejects(prepareImageArchive(store, ['example:cleanup']), /missing verified blob/);
+  store.hasBlob = hasBlob;
+  assert.equal((await readdir(store.dataRoot)).some((name) => name.startsWith('.image-export-')), false);
+
+  const putJson = async (value) => {
+    const bytes = Buffer.from(JSON.stringify(value));
+    const valueDigest = digest(bytes);
+    await store.putBlobBuffer(valueDigest, bytes);
+    return { bytes, descriptor: { mediaType: manifestType, digest: valueDigest, size: bytes.length } };
+  };
+  const child = await putJson({ schemaVersion: 2, mediaType: manifestType, config: { mediaType: configType,
+    digest: digest(Buffer.from('{}')), size: 2 }, layers: [] });
+  const rootIndex = await putJson({ schemaVersion: 2, mediaType: indexType, manifests: [child.descriptor] });
+  const selected = await completeImageIndex(store, rootIndex.descriptor.digest, new Set([child.descriptor.digest]));
+  assert.deepEqual(selected.blobs.map(({ digest: value }) => value), [rootIndex.descriptor.digest, child.descriptor.digest]);
+  assert.equal(await completeImageIndex(store, rootIndex.descriptor.digest, new Set()), undefined);
+
+  const nested = await putJson({ schemaVersion: 2, mediaType: indexType, manifests: [{ mediaType: manifestType,
+    digest: 'sha256:' + 'f'.repeat(64), size: 2 }] });
+  const outer = await putJson({ schemaVersion: 2, mediaType: indexType, manifests: [nested.descriptor] });
+  assert.equal(await completeImageIndex(store, outer.descriptor.digest, new Set()), undefined);
+  assert.equal(await completeImageIndex(store, 'sha256:' + '0'.repeat(64), new Set()), undefined);
+  const malformed = Buffer.from('{');
+  const malformedDigest = digest(malformed);
+  await store.putBlobBuffer(malformedDigest, malformed);
+  await assert.rejects(completeImageIndex(store, malformedDigest, new Set()), /not valid JSON/);
+});
+
+test('Stored indexes reject incomplete trees and missing attestation blobs', async (t) => {
+  const { store } = await setup(t);
+  const putJson = async (value, mediaType = indexType) => {
+    const bytes = Buffer.from(JSON.stringify(value));
+    const valueDigest = digest(bytes);
+    await store.putBlobBuffer(valueDigest, bytes);
+    return { digest: valueDigest, mediaType, size: bytes.length };
+  };
+
+  const invalidRoot = await putJson({ schemaVersion: 1, manifests: [] });
+  assert.equal(await completeImageIndex(store, invalidRoot.digest, new Set()), undefined);
+
+  const invalidNested = await putJson({ schemaVersion: 2 });
+  const nestedRoot = await putJson({ schemaVersion: 2, manifests: [invalidNested] });
+  assert.equal(await completeImageIndex(store, nestedRoot.digest, new Set()), undefined);
+
+  const subject = await putJson({ schemaVersion: 2, mediaType: manifestType,
+    config: { mediaType: configType, digest: digest(Buffer.from('{}')), size: 2 }, layers: [] }, manifestType);
+  const missingBlob = { mediaType: 'application/vnd.in-toto+json', digest: 'sha256:' + 'd'.repeat(64), size: 1 };
+  const attestation = await putJson({ schemaVersion: 2, mediaType: manifestType,
+    config: missingBlob, layers: [] }, manifestType);
+  const root = await putJson({ schemaVersion: 2, manifests: [subject, {
+    ...attestation,
+    annotations: {
+      'vnd.docker.reference.type': 'attestation-manifest',
+      'vnd.docker.reference.digest': subject.digest,
+    },
+  }] });
+  assert.equal(await completeImageIndex(store, root.digest, new Set([subject.digest])), undefined);
+});
+
+test('Stored index traversal enforces depth limits and retains selected attestation members', async () => {
+  const indexes = new Map();
+  const digests = Array.from({ length: 34 }, (_, index) => 'sha256:' + index.toString(16).padStart(64, '0'));
+  for (let index = 0; index < digests.length; index += 1) {
+    const manifests = index + 1 < digests.length
+      ? [{ mediaType: indexType, digest: digests[index + 1], size: 1 }]
+      : [];
+    indexes.set(digests[index], Buffer.from(JSON.stringify({ schemaVersion: 2, mediaType: indexType, manifests })));
+  }
+  const store = {
+    async hasBlob(value) {return indexes.has(value);},
+    async readBlob(value) {return indexes.get(value);},
+  };
+  assert.equal(await completeImageIndex(store, digests[0], new Set()), undefined);
+
+  const subject = 'sha256:' + 'a'.repeat(64);
+  const config = { mediaType: configType, digest: 'sha256:' + 'b'.repeat(64), size: 2 };
+  const statement = { mediaType: 'application/vnd.in-toto+json', digest: 'sha256:' + 'c'.repeat(64), size: 3 };
+  const attestationDigest = 'sha256:' + 'd'.repeat(64);
+  const attestation = Buffer.from(JSON.stringify({ schemaVersion: 2, mediaType: manifestType, config, layers: [statement] }));
+  indexes.set(attestationDigest, attestation);
+  indexes.set(digests[0], Buffer.from(JSON.stringify({ schemaVersion: 2, mediaType: indexType, manifests: [{
+    mediaType: manifestType, digest: attestationDigest, size: attestation.length,
+    annotations: { 'vnd.docker.reference.type': 'attestation-manifest', 'vnd.docker.reference.digest': subject },
+  }] })));
+  indexes.set(config.digest, Buffer.from('{}'));
+  indexes.set(statement.digest, Buffer.from('statement'));
+  const complete = await completeImageIndex(store, digests[0], new Set([subject]));
+  assert.deepEqual(complete.blobs.map(({ digest: value }) => value), [digests[0], attestationDigest, config.digest, statement.digest]);
+});
+
+test('OCI archives skip unsupported descriptors and image config media types', async (t) => {
+  const { store, layout, pack } = await setup(t);
+  await writeFile(join(layout, 'oci-layout'), JSON.stringify({ imageLayoutVersion: '1.0.0' }));
+  const writeIndex = (manifests) => writeFile(join(layout, 'index.json'), JSON.stringify({
+    schemaVersion: 2, mediaType: indexType, manifests,
+  }));
+  await writeIndex([{ mediaType: 'application/x-fixture', digest: 'sha256:' + 'a'.repeat(64), size: 1, data: 'eA==' }]);
+  await assert.rejects(loadImageArchive(store, createReadStream(pack())), { statusCode: 404 });
+
+  const configBytes = Buffer.from(JSON.stringify({ os: 'linux', architecture: 'amd64' }));
+  const config = { mediaType: 'application/x-fixture-config', digest: digest(configBytes), size: configBytes.length,
+    data: configBytes.toString('base64') };
+  const manifestBytes = Buffer.from(JSON.stringify({ schemaVersion: 2, mediaType: manifestType, config, layers: [] }));
+  await writeIndex([{ mediaType: manifestType, digest: digest(manifestBytes), size: manifestBytes.length,
+    data: manifestBytes.toString('base64') }]);
+  await assert.rejects(loadImageArchive(store, createReadStream(pack())), { statusCode: 404 });
+});
+
+test('OCI archive readers reject deep indexes and absent or mismatched layer blobs', async (t) => {
+  const { root, store, layout, pack } = await setup(t);
+  const inline = (value, mediaType) => {
+    const bytes = Buffer.from(JSON.stringify(value));
+    return { mediaType, digest: digest(bytes), size: bytes.length, data: bytes.toString('base64') };
+  };
+  const index = (manifests) => ({ schemaVersion: 2, mediaType: indexType, manifests });
+  await writeFile(join(layout, 'oci-layout'), JSON.stringify({ imageLayoutVersion: '1.0.0' }));
+  let nested = inline(index([]), indexType);
+  for (let depth = 0; depth < 32; depth += 1) {nested = inline(index([nested]), indexType);}
+  await writeFile(join(layout, 'index.json'), JSON.stringify(index([nested])));
+  await assert.rejects(loadImageArchive(store, createReadStream(pack())), /nesting limit/);
+
+  const config = inline({ os: 'linux', architecture: 'amd64' }, configType);
+  const missingLayer = { mediaType: 'application/vnd.oci.image.layer.v1.tar', digest: 'sha256:' + 'e'.repeat(64), size: 5 };
+  const missingManifest = inline({ schemaVersion: 2, mediaType: manifestType, config, layers: [missingLayer] }, manifestType);
+  await writeFile(join(layout, 'index.json'), JSON.stringify(index([missingManifest])));
+  await assert.rejects(loadImageArchive(store, createReadStream(pack())), /missing blob/);
+
+  const layer = Buffer.from('layer bytes');
+  const layerDigest = digest(layer);
+  const mismatchedLayer = { mediaType: 'application/vnd.oci.image.layer.v1.tar', digest: layerDigest, size: layer.length + 1 };
+  const mismatchedManifest = inline({ schemaVersion: 2, mediaType: manifestType, config, layers: [mismatchedLayer] }, manifestType);
+  await mkdir(join(layout, 'blobs', 'sha256'), { recursive: true });
+  await writeFile(join(layout, 'blobs', 'sha256', layerDigest.slice('sha256:'.length)), layer);
+  await writeFile(join(layout, 'index.json'), JSON.stringify(index([mismatchedManifest])));
+  await assert.rejects(loadImageArchive(store, createReadStream(pack())), /does not match its OCI descriptor/);
+  assert.deepEqual((await readdir(root)).filter((name) => name.startsWith('.image-load-')), []);
+});
+
+test('OCI archive readers validate config layer counts and inline size limits', async (t) => {
+  const { root, store, layout, pack } = await setup(t);
+  await writeFile(join(layout, 'oci-layout'), JSON.stringify({ imageLayoutVersion: '1.0.0' }));
+  const inline = (value, mediaType, extra = {}) => {
+    const bytes = Buffer.from(JSON.stringify(value));
+    return { mediaType, digest: digest(bytes), size: bytes.length, data: bytes.toString('base64'), ...extra };
+  };
+  const config = inline({ os: 'linux', architecture: 'amd64', rootfs: { type: 'layers', diff_ids: ['sha256:' + 'a'.repeat(64)] } }, configType);
+  const manifest = inline({ schemaVersion: 2, mediaType: manifestType, config, layers: [] }, manifestType);
+  await writeFile(join(layout, 'index.json'), JSON.stringify({ schemaVersion: 2, mediaType: indexType, manifests: [manifest] }));
+  await assert.rejects(loadImageArchive(store, createReadStream(pack())), /layer count does not match/);
+
+  const oversizedConfig = { ...config, size: 16 * 1024 * 1024 + 1 };
+  const oversizedManifest = inline({ schemaVersion: 2, mediaType: manifestType, config: oversizedConfig, layers: [] }, manifestType);
+  await writeFile(join(layout, 'index.json'), JSON.stringify({ schemaVersion: 2, mediaType: indexType, manifests: [oversizedManifest] }));
+  await assert.rejects(loadImageArchive(store, createReadStream(pack())), { statusCode: 413 });
+});
+
+test('OCI readers skip attestation manifests and reject malformed image manifests', async (t) => {
+  const { store, layout, pack } = await setup(t);
+  await writeFile(join(layout, 'oci-layout'), JSON.stringify({ imageLayoutVersion: '1.0.0' }));
+  const inline = (value, mediaType) => {
+    const bytes = Buffer.from(JSON.stringify(value));
+    return { mediaType, digest: digest(bytes), size: bytes.length, data: bytes.toString('base64') };
+  };
+  const config = inline({ os: 'linux', architecture: 'amd64' }, configType);
+  const imageManifest = inline({ schemaVersion: 2, mediaType: manifestType, config, layers: [] }, manifestType);
+  const attestation = inline({ schemaVersion: 2, mediaType: manifestType, config, layers: [] }, manifestType);
+  await writeFile(join(layout, 'index.json'), JSON.stringify({ schemaVersion: 2, mediaType: indexType,
+    manifests: [{ ...attestation, annotations: { 'vnd.docker.reference.type': 'attestation-manifest' } }, imageManifest] }));
+  const loaded = await loadImageArchive(store, createReadStream(pack()));
+  assert.equal(loaded.length, 1);
+  assert.equal((await store.find(loaded[0].id)).platform.architecture, 'amd64');
+
+  const invalid = Buffer.from('{');
+  await writeFile(join(layout, 'index.json'), JSON.stringify({ schemaVersion: 2, mediaType: indexType,
+    manifests: [{ mediaType: manifestType, digest: digest(invalid), size: invalid.length, data: invalid.toString('base64') }] }));
+  await assert.rejects(loadImageArchive(store, createReadStream(pack())), /image manifest is not valid JSON/);
+});
+
+test('OCI tar readers enforce entry limits and report extraction failures', async (t) => {
+  const { root, store, layout, pack } = await setup(t);
+  await writeFile(join(layout, 'oci-layout'), JSON.stringify({ imageLayoutVersion: '1.0.0' }));
+  await writeFile(join(layout, 'index.json'), JSON.stringify({ schemaVersion: 2, mediaType: indexType, manifests: [] }));
+  const archive = pack();
+  const bin = join(root, 'tar-bin');
+  await mkdir(bin);
+  const tar = join(bin, 'tar');
+  const previousPath = process.env.PATH;
+  const withTar = async (body, expected) => {
+    await writeFile(tar, '#!/bin/sh\n' + body);
+    await chmod(tar, 0o755);
+    process.env.PATH = bin + (previousPath ? ':' + previousPath : '');
+    try {await assert.rejects(loadImageArchive(store, createReadStream(archive)), expected);}
+    finally {
+      if (previousPath === undefined) {delete process.env.PATH;}
+      else {process.env.PATH = previousPath;}
+    }
+  };
+  await withTar('if [ "$1" = "--list" ]; then head -c 134217729 /dev/zero; exit 0; fi\nexec /usr/bin/tar "$@"\n',
+    { statusCode: 413 });
+  await withTar('if [ "$1" = "--extract" ]; then head -c 67108865 /dev/zero; exit 0; fi\nexec /usr/bin/tar "$@"\n',
+    { statusCode: 413 });
+  await withTar('if [ "$1" = "--extract" ]; then echo "entry rejected" >&2; exit 19; fi\nexec /usr/bin/tar "$@"\n',
+    /entry rejected/);
+});
+
+test('Docker archive readers report invalid tar data and recognize zstd layers', async (t) => {
+  const { root, store, layout, pack } = await setup(t);
+  const invalidArchive = join(root, 'invalid.tar');
+  await writeFile(invalidArchive, 'not a tar archive');
+  await assert.rejects(loadImageArchive(store, createReadStream(invalidArchive)), { statusCode: 400 });
+
+  const config = { os: 'linux', architecture: 'amd64' };
+  const layer = Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 0x20, 0x00]);
+  await writeFile(join(layout, 'config.json'), JSON.stringify(config));
+  await writeFile(join(layout, 'layer.tar'), layer);
+  await writeFile(join(layout, 'manifest.json'), JSON.stringify([
+    { Config: 'config.json', RepoTags: ['example:zstd'], Layers: ['layer.tar'] },
+  ]));
+  const [loaded] = await loadImageArchive(store, createReadStream(pack()));
+  assert.deepEqual(loaded.tags, ['example:zstd']);
+  assert.equal((await store.find('example:zstd')).manifest.layers[0].mediaType,
+    'application/vnd.oci.image.layer.v1.tar+zstd');
+});
+
+test('Docker archive platform filters and incomplete archives report clear outcomes', async (t) => {
+  const { store, layout, pack } = await setup(t);
+  const configs = [
+    ['amd64', 'one'], ['arm64', 'two'],
+  ];
+  const entries = [];
+  for (const [architecture, tag] of configs) {
+    const configPath = 'config-' + architecture + '.json';
+    await writeFile(join(layout, configPath), JSON.stringify({ os: 'linux', architecture, rootfs: { type: 'layers', diff_ids: [] } }));
+    entries.push({ Config: configPath, RepoTags: ['example:' + tag], Layers: [] });
+  }
+  await writeFile(join(layout, 'manifest.json'), JSON.stringify(entries));
+  const loaded = await loadImageArchive(store, createReadStream(pack()), ['{"os":"linux","architecture":"arm64"}']);
+  assert.equal(loaded.length, 1);
+  assert.deepEqual(loaded[0].tags, ['example:two']);
+  await assert.rejects(loadImageArchive(store, createReadStream(pack()), ['{}']), { statusCode: 400 });
+  await assert.rejects(loadImageArchive(store, createReadStream(pack()), ['']), /platform requires os and architecture/);
+  await assert.rejects(loadImageArchive(store, createReadStream(pack()), ['{"os":"windows","architecture":"amd64"}']),
+    { statusCode: 404 });
+  await assert.rejects(prepareImageArchive(store, [], '{"os":"linux"}'), { statusCode: 400 });
+  await rm(join(layout, 'manifest.json'));
+  await assert.rejects(loadImageArchive(store, createReadStream(pack())), /requires manifest.json or an OCI layout/);
 });
 
 test('Docker archives report invalid manifests, configurations, and layer counts', async (t) => {
@@ -153,6 +413,8 @@ test('OCI descriptors support inline content and validate platform and digest', 
   await assert.rejects(loadImageArchive(store, createReadStream(pack())), /platform does not match/);
   await writeIndex([{ ...manifest, size: manifest.size + 1 }]);
   await assert.rejects(loadImageArchive(store, createReadStream(pack())), /does not match its OCI descriptor/);
+  await writeIndex([{ ...manifest, annotations: { 'io.containerd.image.name': 'example@sha256:' + 'a'.repeat(64) } }]);
+  await assert.rejects(loadImageArchive(store, createReadStream(pack())), /Invalid OCI image reference/);
   await writeIndex([{ ...manifest, annotations: { 'org.opencontainers.image.ref.name': 'bad name' } }]);
   await assert.rejects(loadImageArchive(store, createReadStream(pack())), /Invalid OCI image reference/);
   await writeIndex([{ ...manifest, data: undefined }]);

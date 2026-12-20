@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
-import { attestationAttributes, newProvenance, provenanceOptions, provenanceStatement, recordImageMaterial,
-  sbomStatement } from '../dist/daemon/buildkit-provenance.js';
+import { attachBuildAttestations, attestationAttributes, buildAttestationDescriptors, newProvenance, provenanceOptions, provenanceStatement,
+  recordImageMaterial, sbomStatement } from '../dist/daemon/buildkit-provenance.js';
 
 test('Provenance options accept build arguments and validate supported settings', () => {
   assert.deepEqual(attestationAttributes({ 'build-arg:BUILDKIT_ATTEST_PROVENANCE': 'mode=min',
@@ -12,6 +12,9 @@ test('Provenance options accept build arguments and validate supported settings'
   });
   assert.equal(provenanceOptions({ 'attest:provenance': 'disabled=true' }), undefined);
   assert.equal(provenanceOptions({ 'attest:sbom': 'true' }), undefined);
+  assert.deepEqual(provenanceOptions({ 'attest:provenance': 'inline-only=false,reproducible=0' }), {
+    version: 'v1', mode: 'max', inlineOnly: false, builderId: '', reproducible: false, filename: 'provenance.json',
+  });
   const options = provenanceOptions({ 'attest:provenance': 'mode=full,version=v0.2,inline-only=1,builder-id=builder,reproducible=true,filename=build.json' });
   assert.deepEqual(options, { mode: 'max', version: 'v0.2', inlineOnly: true, builderId: 'builder',
     reproducible: true, filename: 'build.json' });
@@ -50,4 +53,18 @@ test('Provenance records distinct image materials and emits both statement versi
   assert.deepEqual(sbomStatement({ predicateType: 'example', predicate: {} }, subjects).subject, subjects);
   assert.deepEqual(sbomStatement({ subject: [{ name: 'custom' }], predicateType: 'example', predicate: {} }, subjects).subject,
     [{ name: 'custom' }]);
+});
+
+test('Attestation descriptor creation rejects missing platform records and empty statements', async () => {
+  const digest = 'sha256:' + 'c'.repeat(64);
+  const variant = { manifestDigest: digest, manifest: {}, platform: { os: 'linux', architecture: 'amd64' } };
+  const images = { async readBlob() {return Buffer.from('{}');} };
+  await assert.rejects(buildAttestationDescriptors(images, [variant], [], []), { status: 12 });
+  await assert.rejects(buildAttestationDescriptors(images, [variant], [{}], []), { status: 3 });
+});
+
+test('Attestation attachment rejects incomplete index platform records', async () => {
+  const image = { indexDigest: 'sha256:' + 'a'.repeat(64) };
+  const images = { async withBlobTransaction(action) {return await action();}, async indexVariants() {return [{}, {}];} };
+  await assert.rejects(attachBuildAttestations(images, image, [{}], []), { status: 12 });
 });

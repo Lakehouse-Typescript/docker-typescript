@@ -43,6 +43,10 @@ test('BuildKit source policy matches attribute constraints and stops conversion 
   assert.throws(() => applySourcePolicy(cycle, source('a')), /Too many source policy mutations/);
   assert.throws(() => applySourcePolicy({ rules: [rule(1, '**')] }, source('a')), /invalid wildcard/);
   assert.throws(() => applySourcePolicy({ rules: [rule(2, 'a')] }, source('a')), /missing destination/);
+  assert.throws(() => applySourcePolicy({ rules: [rule(2, '[', { selector: { identifier: '[', matchType: 2 },
+    updates: { identifier: 'bad' } })] }, source('a')), /invalid regular expression/);
+  assert.deepEqual(applySourcePolicy({ rules: [rule(2, 'a*', { selector: { identifier: 'a*', matchType: 0 },
+    updates: { identifier: '$$-$9-${missing}' } })] }, source('a1')), source('$--'));
   assert.throws(() => applySourcePolicy([{ rules: [rule(1, 'a')] }, { rules: [rule(0, 'a')] }], source('a')), denied);
   assert.deepEqual(applySourcePolicy([
     { rules: [rule(1, 'c')] }, { rules: [rule(2, 'a', { updates: { identifier: 'c' } })] },

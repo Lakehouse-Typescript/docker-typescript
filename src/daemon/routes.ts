@@ -3058,10 +3058,14 @@ async function imageManifestSummaries(images: ImageStore, image: StoredImage): P
       platform: image.platform,
     }];
   }
-  return Promise.all(descriptors.map(async (descriptor) => imageManifestSummary(images, descriptor)));
+  return Promise.all(descriptors.map(async (descriptor) => imageManifestSummary(images, descriptor, image.platform)));
 }
 
-async function imageManifestSummary(images: ImageStore, descriptor: OciDescriptor): Promise<Record<string, unknown>> {
+async function imageManifestSummary(
+  images: ImageStore,
+  descriptor: OciDescriptor,
+  fallbackPlatform: StoredImage['platform'],
+): Promise<Record<string, unknown>> {
   const kind = descriptor.annotations?.['vnd.docker.reference.type'] === 'attestation-manifest'
     || descriptor.artifactType === 'application/vnd.in-toto+json'
     ? 'attestation'
@@ -3090,6 +3094,23 @@ async function imageManifestSummary(images: ImageStore, descriptor: OciDescripto
     Available: available,
     Size: { Content: content, Total: content },
     Kind: kind,
+    ...(kind === 'image' ? {
+      ImageData: {
+        Platform: apiImagePlatform(descriptor.platform ?? fallbackPlatform),
+        Containers: [],
+        Size: { Unpacked: 0 },
+      },
+    } : {}),
+  };
+}
+
+function apiImagePlatform(platform: StoredImage['platform']): Record<string, unknown> {
+  return {
+    os: platform.os,
+    architecture: platform.architecture,
+    ...(platform.variant ? { variant: platform.variant } : {}),
+    ...(platform.osVersion ? { 'os.version': platform.osVersion } : {}),
+    ...(platform.osFeatures ? { 'os.features': platform.osFeatures } : {}),
   };
 }
 

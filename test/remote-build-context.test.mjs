@@ -75,9 +75,22 @@ test('Remote Git contexts select branches and revisions and package subdirectori
     const bytes = await consume(context);
     assert.equal(execFileSync('/usr/bin/tar', ['-xOf', '-', './Dockerfile'], { input: bytes }).toString(), 'FROM scratch\n');
   }
+  await assert.rejects(openRemoteBuildContext(root, 'https://example.invalid/project.git#main:../outside'), { statusCode: 400 });
+  const failedGit = '#!/bin/sh\necho git failed >&2\nexit 1\n';
+  await writeFile(join(root, 'git'), failedGit);
+  await chmod(join(root, 'git'), 0o700);
+  await assert.rejects(openRemoteBuildContext(root, 'https://example.invalid/project.git'), /git failed/);
+  await writeFile(join(root, 'git'), git);
+  await chmod(join(root, 'git'), 0o700);
   const commands = await import('node:fs/promises').then(({ readFile }) => readFile(join(root, 'commands'), 'utf8'));
   assert.match(commands, /clone --depth=1 --branch main/);
   assert.match(commands, /checkout abcdef1234567/);
   await assert.rejects(openRemoteBuildContext(root, 'https://example.invalid/project.git#main:missing'), { statusCode: 400 });
+  await rm(join(root, 'tar'));
+  await writeFile(join(root, 'tar'), '#!/bin/sh\necho tar failed >&2\nexit 1\n');
+  await chmod(join(root, 'tar'), 0o700);
+  const failedPackage = await openRemoteBuildContext(root, 'https://example.invalid/project.git#main:sub');
+  await assert.rejects(failedPackage.finished, /Could not package remote Git context/);
+  await failedPackage.cleanup();
   assert.deepEqual((await readdir(root)).filter((entry) => entry.startsWith('.remote-build-')), []);
 });

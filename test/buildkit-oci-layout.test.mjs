@@ -66,6 +66,10 @@ test('OCI layout sources import nested indexes, reuse blobs and report incomplet
   await assert.rejects(load(outer.digest, attrs, 'linux/arm64'), { statusCode: 404 });
   const wrongSize = await put({ schemaVersion: 2, mediaType: indexType, manifests: [{ ...manifest, size: manifest.size + 1 }] }, indexType);
   await assert.rejects(load(wrongSize.digest), /blob size mismatch/);
+  const oversizedStore = { async info() {return { size: 16 * 1024 * 1024 + 1 };}, async *read() {throw new Error('unexpected read');} };
+  const oversizedSessions = { contentStore() {return oversizedStore;} };
+  await assert.rejects(loadOciLayout(target, oversizedSessions, 'default-session',
+    'oci-layout://example/layout@' + outer.digest, attrs, 'linux/amd64', signal), /metadata exceeds the size limit/);
   const wrongLayers = await put({ ...image.manifest, layers: [] }, manifestType);
   await assert.rejects(load(wrongLayers.digest), /layer count mismatch/);
   const cancelled = new AbortController();

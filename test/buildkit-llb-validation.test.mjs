@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { lstat, mkdtemp, rm } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -32,6 +32,7 @@ test('BuildKit reports invalid graph and file operations with useful status code
     [def(source), /no terminal operation/],
     [def(missing), /operation was not found/],
     [def(file, terminal(file, 4)), /output was not found/],
+    [def(file, terminal(file, -1)), /Invalid BuildKit operation output index/],
   ];
   const operations = [
     [{ source: { identifier: 'local://context', attrs: { 'local.includepattern': '{' } } }, /local source patterns/],
@@ -89,4 +90,91 @@ test('BuildKit resolves missing ownership records and reports invalid ownership 
     [missing, -1, /requires an input/]]) {
     await assert.rejects(solve(base, input), (error) => error instanceof LlbError && error.status === 3 && message.test(error.message));
   }
+});
+
+test('BuildKit rejects aborted graphs and invalid merge and file inputs', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'docker-ts-llb-graph-edges-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const images = new ImageStore(root);
+  await images.initialize();
+  const signal = new AbortController();
+  const context = { images, config: defaultEngineConfig(), session: 'session', signal: signal.signal,
+    sessions: { async receiveFiles() {} } };
+  const source = op({ source: { identifier: 'unsupported://source' } });
+  await assert.rejects(solveLlbDefinition(context, def(source, terminal(source))), /Unsupported BuildKit source/);
+
+  const file = op({ file: { actions: [{ input: -2, output: 0, mkfile: { path: '/file' } }] } });
+  await assert.rejects(solveLlbDefinition(context, def(file, terminal(file))), /Invalid BuildKit file input/);
+
+  const base = op({ file: { actions: [{ input: -1, output: 0, mkfile: { path: '/base', data: Buffer.from('base') } }] } });
+  const invalidMerge = op({ inputs: [{ digest: digest(base) }], merge: { inputs: [{ input: -2 }, { input: 0 }] } });
+  await assert.rejects(solveLlbDefinition(context, def(base, invalidMerge, terminal(invalidMerge))),
+    /BuildKit snapshot input was not found/);
+
+  signal.abort();
+  await assert.rejects(solveLlbDefinition(context, def(base, terminal(base))), { name: 'AbortError' });
+});
+
+test('BuildKit directory actions create parents and reject file collisions', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'docker-ts-llb-directory-edges-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const images = new ImageStore(root);
+  await images.initialize();
+  const context = { images, config: defaultEngineConfig(), session: 'session', signal: new AbortController().signal,
+    sessions: {} };
+  const image = await solveLlbDefinition(context, def(op({ file: { actions: [
+    { input: -1, output: -1, mkdir: { path: '/existing', mode: 0o755, makeParents: true } },
+    { input: 0, output: -1, mkdir: { path: '/existing', mode: 0o755 } },
+    { input: 1, output: 0, mkdir: { path: '/nested/child', mode: 0o750, makeParents: true } },
+  ] } }), terminal(op({ file: { actions: [
+    { input: -1, output: -1, mkdir: { path: '/existing', mode: 0o755, makeParents: true } },
+    { input: 0, output: -1, mkdir: { path: '/existing', mode: 0o755 } },
+    { input: 1, output: 0, mkdir: { path: '/nested/child', mode: 0o750, makeParents: true } },
+  ] } }))));
+  const output = join(root, 'output');
+  await prepareContainerRootfs(images, image, output);
+  assert.equal((await lstat(join(output, 'existing'))).isDirectory(), true);
+  assert.equal((await lstat(join(output, 'nested/child'))).isDirectory(), true);
+
+  const bad = op({ file: { actions: [
+    { input: -1, output: -1, mkfile: { path: '/occupied', data: Buffer.from('file'), mode: 0o644 } },
+    { input: 0, output: 0, mkdir: { path: '/occupied', mode: 0o755, makeParents: true } },
+  ] } });
+  await assert.rejects(solveLlbDefinition(context, def(bad, terminal(bad))), /directory path is not a directory/);
+});
+
+test('BuildKit file copies validate source and destination paths and preserve empty merge inputs', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'docker-ts-llb-copy-edges-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const images = new ImageStore(join(root, 'data'));
+  await images.initialize();
+  let received;
+  const context = { images, config: defaultEngineConfig(), session: 'session', signal: new AbortController().signal,
+    sessions: { async receiveFiles(_session, _name, destination) {
+      received = destination;
+      await mkdir(destination, { recursive: true });
+      await writeFile(join(destination, 'hello.txt'), 'hello');
+    } } };
+  const source = op({ source: { identifier: 'local://context', attrs: { 'local.followpaths': '["/app"]' } } });
+  await solveLlbDefinition(context, def(source, terminal(source)));
+  assert.ok(received);
+
+  const copy = (src, dest, extra = {}) => op({ inputs: [{ digest: digest(source) }], file: { actions: [
+    { input: -1, secondaryInput: 0, output: 0, copy: { src, dest, mode: -1, timestamp: -1, ...extra } },
+  ] } });
+  const traversal = copy('../outside', '/outside', { allowWildcard: true });
+  await assert.rejects(solveLlbDefinition(context, def(source, traversal, terminal(traversal))), /Invalid BuildKit copy source/);
+  const invalidPattern = copy('/hello.txt', '/outside', { includePatterns: ['../outside'] });
+  await assert.rejects(solveLlbDefinition(context, def(source, invalidPattern, terminal(invalidPattern))), /Invalid BuildKit copy pattern/);
+  const nonDirectory = copy('/hello.txt/child', '/outside', { allowWildcard: true });
+  await assert.rejects(solveLlbDefinition(context, def(source, nonDirectory, terminal(nonDirectory))), /path traverses a non-directory/);
+  const emptyWildcard = copy('/hello.txt/*', '/empty', { allowWildcard: true, allowEmptyWildcard: true });
+  assert.ok(await solveLlbDefinition(context, def(source, emptyWildcard, terminal(emptyWildcard))));
+  const base = op({ file: { actions: [{ input: -1, output: 0,
+    mkfile: { path: '/base', data: Buffer.from('base'), mode: 0o644 } }] } });
+  const merge = op({ inputs: [{ digest: digest(base) }], merge: { inputs: [{ input: -1 }, { input: 0 }] } });
+  const image = await solveLlbDefinition(context, def(base, merge, terminal(merge)));
+  const output = join(root, 'merged-output');
+  await prepareContainerRootfs(images, image, output);
+  assert.equal((await lstat(join(output, 'base'))).isFile(), true);
 });

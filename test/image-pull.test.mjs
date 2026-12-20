@@ -100,6 +100,8 @@ test('Pulls nested indexes, keeps matching attestations and reuses stored layers
   assert.ok(complete?.members.has(inner.digest));
   await assert.rejects(verifyLayerDiffId(f.store, f.plain, 'sha256:' + '0'.repeat(64)), /does not match/);
   await assert.rejects(verifyLayerDiffId(f.store, f.plain, 'invalid'), /invalid layer diff ID/);
+  await assert.rejects(layerDiffId(f.store, { ...f.plain, digest: 'sha256:' + 'f'.repeat(64) }),
+    (error) => error.statusCode === 502 && error.cause?.code === 'ENOENT');
 });
 
 test('Pulls all tags in order and supports digest-only references', async (t) => {
@@ -156,6 +158,51 @@ test('Reports missing tags, platforms, invalid descriptors and layer differences
   await assert.rejects(pullImage(f.store, reference + ':bad-diff', { platform: 'linux/amd64' }), /does not match/);
   f.tags.set('manifest', f.manifest);
   await assert.rejects(pullImage(f.store, reference + ':manifest', { platform: 'linux/arm64' }), /does not provide platform/);
+});
+
+test('Image attestations validate descriptors, enforce statement limits and fetch missing blobs', async (t) => {
+  const f = await fixture(t);
+  const addIndex = (tag, descriptors) => {
+    const index = f.put({ schemaVersion: 2, mediaType: indexType,
+      manifests: [{ ...f.manifest, platform }, ...descriptors] }, indexType);
+    f.tags.set(tag, index);
+  };
+  const attestation = (value) => f.put(value, manifestType, {
+    annotations: {
+      'vnd.docker.reference.type': 'attestation-manifest',
+      'vnd.docker.reference.digest': f.manifest.digest,
+    },
+  });
+
+  const wrongSize = attestation({ schemaVersion: 2, mediaType: manifestType, config: f.config, layers: [] });
+  addIndex('wrong-attestation-size', [{ ...wrongSize, size: wrongSize.size + 1 }]);
+  await assert.rejects(pullImage(f.store, reference + ':wrong-attestation-size', { platform: 'linux/amd64' }),
+    /attestation manifest with an unexpected size/);
+
+  const nestedIndex = attestation({ schemaVersion: 2, mediaType: indexType, manifests: [] });
+  addIndex('index-attestation', [nestedIndex]);
+  await assert.rejects(pullImage(f.store, reference + ':index-attestation', { platform: 'linux/amd64' }),
+    /Attestation descriptor must reference an image manifest/);
+
+  const oversized = attestation({ schemaVersion: 2, mediaType: manifestType, config: f.config,
+    layers: [{ mediaType: statementType, digest: 'sha256:' + 'a'.repeat(64), size: 80 * 1024 * 1024 + 1 }] });
+  addIndex('oversized-attestation', [oversized]);
+  await assert.rejects(pullImage(f.store, reference + ':oversized-attestation', { platform: 'linux/amd64' }),
+    /exceeds the 80 MiB size limit/);
+
+  const invalidInline = attestation({ schemaVersion: 2, mediaType: manifestType,
+    config: { mediaType: configType, digest: 'sha256:' + 'b'.repeat(64), size: 100, data: 'eA==' }, layers: [] });
+  addIndex('invalid-inline-attestation', [invalidInline]);
+  await assert.rejects(pullImage(f.store, reference + ':invalid-inline-attestation', { platform: 'linux/amd64' }),
+    /Inline image descriptor data does not match its declared size/);
+
+  const statementBytes = Buffer.from('{"predicateType":"provenance"}');
+  const statement = f.put(statementBytes, statementType);
+  const fetched = attestation({ schemaVersion: 2, mediaType: manifestType, config: f.config, layers: [statement] });
+  addIndex('fetched-attestation', [fetched]);
+  const [image] = await pullImage(f.store, reference + ':fetched-attestation', { platform: 'linux/amd64' });
+  assert.deepEqual(image.attestationBlobs, [f.config, statement]);
+  assert.ok(f.requests.some((path) => decodeURIComponent(path).endsWith('/blobs/' + statement.digest)));
 });
 
 test('Parses OCI documents and platform aliases with useful errors', () => {

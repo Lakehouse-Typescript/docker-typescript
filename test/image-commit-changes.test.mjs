@@ -79,3 +79,9 @@ test('Commit changes report invalid instructions and values', () => {
     });
   }
 });
+
+test('Commit changes preserve a trailing escape in an environment assignment', () => {
+  const config = {};
+  applyImageChanges(config, 'ENV TRAILING=value\\');
+  assert.deepEqual(config.Env, ['TRAILING=value\\']);
+});

@@ -111,3 +111,139 @@ test('Build session forwards a local stream in both directions', { timeout: 5000
     await once(socket, 'close');
   } finally {await stop();}
 });
+
+test('Build session preserves SSH traffic under backpressure and closes malformed frames', { timeout: 10000 }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'ts-ssh-backpressure-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  let mode = 'roundtrip';
+  const payload = Buffer.alloc(512 * 1024, 0x5a);
+  const sessions = await fixture(t, async (stream, headers) => {
+    if (headers[':path'] === check) {
+      for await (const _ of grpcMessages(stream)) {}
+      respond(stream);
+      stream.end(grpcFrame(Buffer.alloc(0)));
+      return;
+    }
+    assert.equal(headers[':path'], forward);
+    respond(stream);
+    if (mode === 'bad-frame') {
+      stream.end(Buffer.from([1, 0, 0, 0, 0]));
+      return;
+    }
+    if (mode === 'truncated-frame') {
+      stream.end(Buffer.from([0, 0, 0, 0, 3, 10]));
+      return;
+    }
+    if (mode === 'invalid-payload') {
+      stream.end(grpcFrame(Buffer.from([0x80])));
+      return;
+    }
+    await delay(30);
+    for await (const message of grpcMessages(stream)) {
+      const bytes = bytesCodec.requestDeserialize(message).data;
+      stream.write(grpcFrame(bytesCodec.responseSerialize({ data: bytes })));
+    }
+    stream.end();
+  });
+  const socketPath = join(root, 'socket');
+  const stop = await sessions.listenSshAgent('session', 'default', socketPath, { uid: 0, gid: 0, mode: 0o600 });
+  assert.equal(typeof stop, 'function');
+  try {
+    const socket = connect(socketPath);
+    await once(socket, 'connect');
+    const received = new Promise((resolve, reject) => {
+      const chunks = [];
+      let length = 0;
+      socket.on('data', (chunk) => {
+        chunks.push(chunk);
+        length += chunk.length;
+        if (length >= payload.length) {resolve(Buffer.concat(chunks, length));}
+      });
+      socket.once('error', reject);
+    });
+    socket.write(payload);
+    assert.deepEqual((await received).subarray(0, payload.length), payload);
+    socket.end();
+    await once(socket, 'close');
+
+    const paused = connect(socketPath);
+    await once(paused, 'connect');
+    paused.pause();
+    const largePayload = Buffer.alloc(8 * 1024 * 1024, 0x5a);
+    const largeResponse = new Promise((resolve, reject) => {
+      const chunks = [];
+      let length = 0;
+      paused.on('data', (chunk) => {
+        chunks.push(chunk);
+        length += chunk.length;
+        if (length >= largePayload.length) {resolve(Buffer.concat(chunks, length));}
+      });
+      paused.once('error', reject);
+    });
+    paused.write(largePayload);
+    await delay(50);
+    paused.resume();
+    assert.deepEqual((await largeResponse).subarray(0, largePayload.length), largePayload);
+    paused.end();
+    await once(paused, 'close');
+
+    for (const malformed of ['bad-frame', 'truncated-frame', 'invalid-payload']) {
+      mode = malformed;
+      const invalid = connect(socketPath);
+      await once(invalid, 'connect');
+      await once(invalid, 'close');
+      assert.equal(invalid.destroyed, true);
+    }
+  } finally {await stop();}
+});
+
+test('Build session rejects an SSH socket path that exceeds the Linux limit', { timeout: 5000 }, async (t) => {
+  const sessions = await fixture(t, async (stream, headers) => {
+    assert.equal(headers[':path'], check);
+    for await (const _ of grpcMessages(stream)) {}
+    respond(stream);
+    stream.end(grpcFrame(Buffer.alloc(0)));
+  });
+  await assert.rejects(sessions.listenSshAgent('session', 'default', '/tmp/' + 'x'.repeat(150),
+    { uid: 0, gid: 0, mode: 0o600 }), (error) => ['EINVAL', 'ENAMETOOLONG'].includes(error?.code));
+});
+
+test('Build session rejects SSH socket ownership for an unprivileged daemon', { timeout: 5000 }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'ts-ssh-owner-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const sessions = await fixture(t, async (stream, headers) => {
+    assert.equal(headers[':path'], check);
+    for await (const _ of grpcMessages(stream)) {}
+    respond(stream);
+    stream.end(grpcFrame(Buffer.alloc(0)));
+  });
+  t.mock.method(process, 'getuid', () => 1000);
+  t.mock.method(process, 'getgid', () => 1000);
+  await assert.rejects(sessions.listenSshAgent('session', 'default', join(root, 'socket'),
+    { uid: 1000, gid: 1000, mode: 0o600 }), { statusCode: 501 });
+});
+
+test('Build session assigns SSH socket ownership and closes connected agents', { timeout: 5000 }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'ts-ssh-close-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const uid = process.getuid?.() ?? 0;
+  const gid = process.getgid?.() ?? uid;
+  const sessions = await fixture(t, async (stream, headers) => {
+    if (headers[':path'] === check) {
+      for await (const _ of grpcMessages(stream)) {}
+      respond(stream);
+      stream.end(grpcFrame(Buffer.alloc(0)));
+      return;
+    }
+    await new Promise((resolve) => stream.once('close', resolve));
+  });
+  t.mock.method(process, 'getuid', () => 0);
+  t.mock.method(process, 'getgid', () => gid);
+  const socketPath = join(root, 'socket');
+  const stop = await sessions.listenSshAgent('session', 'default', socketPath, { uid, gid, mode: 0o600 });
+  const socket = connect(socketPath);
+  await once(socket, 'connect');
+  const socketClosed = once(socket, 'close');
+  await stop();
+  await socketClosed;
+});

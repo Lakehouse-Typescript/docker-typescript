@@ -38,6 +38,15 @@ test('BuildKit blob sources preserve file attributes and verify streamed content
   assert.equal(info.mode & 0o777, 0o640);
   assert.equal(info.mtimeMs, 0);
 
+  const sanitizedDirectory = join(root, 'sanitized');
+  await buildkitBlobSource(context, identifier, { 'http.filename': '..' }, sanitizedDirectory);
+  assert.deepEqual(await readFile(join(sanitizedDirectory, 'download')), data);
+  await assert.rejects(buildkitBlobSource(context, identifier, { 'http.uid': '4294967296' }, join(root, 'invalid-owner')),
+    { statusCode: 400 });
+  const ownedDirectory = join(root, 'owned');
+  await buildkitBlobSource(context, identifier, { 'http.uid': String(process.getuid()), 'http.gid': String(process.getgid()) }, ownedDirectory);
+  assert.deepEqual(await readFile(join(ownedDirectory, digest.slice('sha256:'.length))), data);
+
   exists = false;
   await assert.rejects(fetchBuildkitBlob(context, identifier, join(root, 'missing')), { statusCode: 404 });
   exists = true;

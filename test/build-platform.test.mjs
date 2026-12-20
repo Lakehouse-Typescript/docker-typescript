@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
 import { chmod, lstat, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { endianness, tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import test from 'node:test';
@@ -47,4 +49,32 @@ test('build platforms use installed emulators and fixed kernel registrations', a
   assert.equal((await lstat(prepared.source)).mode & 0o777, 0o555);
   await prepared.cleanup();
   await assert.rejects(lstat(prepared.source), { code: 'ENOENT' });
+});
+
+test('emulator preparation removes its temporary copy after a filesystem error', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'build-platform-cleanup-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const bin = join(root, 'bin');
+  await mkdir(bin);
+  await writeFile(join(bin, 'buildkit-qemu-aarch64'), 'emulator', { mode: 0o755 });
+  const originalCopyFile = fs.copyFile;
+  const originalRm = fs.rm;
+  const removed = [];
+  fs.copyFile = async () => {throw new Error('copy interrupted');};
+  fs.rm = async (path, options) => {
+    if (String(path).startsWith(join(tmpdir(), 'build-emulator-'))) {removed.push(path);}
+    return originalRm(path, options);
+  };
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(prepareBuildEmulator({ os: 'linux', architecture: 'arm64' }, {
+      path: bin, hostArchitecture: 'amd64', binfmtDirectory: join(root, 'missing-binfmt'),
+    }), /copy interrupted/);
+    assert.equal(removed.length, 1);
+    await assert.rejects(lstat(removed[0]), { code: 'ENOENT' });
+  } finally {
+    fs.copyFile = originalCopyFile;
+    fs.rm = originalRm;
+    syncBuiltinESMExports();
+  }
 });

@@ -35,3 +35,18 @@ except OSError:
   assert.deepEqual((await buildkitReadDir(root, dir, '*.txt')).map((entry) => entry.path), ['a.txt', 'b.txt']);
   assert.equal((await buildkitFileStat(root, join(dir, 'a.txt'))).size, 8);
 });
+
+test('BuildKit directory reads return an empty listing for empty directories', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'buildkit-file-stat-empty-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const empty = join(root, 'empty');
+  await mkdir(empty);
+  assert.deepEqual(await buildkitReadDir(root, empty), []);
+  assert.deepEqual(await buildkitReadDir(root, empty, '*.txt'), []);
+});
+
+test('BuildKit file stats include diagnostics from unexpected attribute errors', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'buildkit-file-stat-error-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await assert.rejects(buildkitFileStat(root, '\0'), /BuildKit file attributes failed:/);
+});

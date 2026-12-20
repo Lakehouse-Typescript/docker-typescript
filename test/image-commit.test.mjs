@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmod, link, lstat, mkdir, mkdtemp, readFile, readlink, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, link, lstat, mkdir, mkdtemp, readFile, readlink, rm, symlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { containerFilesystemChanges, containerFilesystemSizes } from '../dist/containers/diff.js';
+import { ContainerEngine } from '../dist/containers/engine.js';
 import { prepareContainerRootfs } from '../dist/containers/rootfs.js';
 import { commitContainerImage } from '../dist/images/commit.js';
 import { saveFilesystemImage } from '../dist/images/create.js';
@@ -84,6 +85,54 @@ test('Container commits retain parent layers and record OCI filesystem changes',
   assert.equal(again.parentId, committed.id);
 });
 
+test('Container filesystem changes include unchanged parents of removed nested files', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'docker-ts-commit-parent-paths-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const images = new ImageStore(join(root, 'data'));
+  await images.initialize();
+  const source = join(root, 'source');
+  await mkdir(join(source, 'stable', 'inner'), { recursive: true });
+  await writeFile(join(source, 'stable', 'inner', 'removed'), 'gone');
+  const image = await saveFilesystemImage(images, { rootfsPath: source,
+    platform: { os: 'linux', architecture: process.arch === 'x64' ? 'amd64' : process.arch },
+    config: {}, tags: [], history: [], createdBy: 'base' });
+  const rootfsPath = join(root, 'writable');
+  await prepareContainerRootfs(images, image, rootfsPath);
+  const inner = join(rootfsPath, 'stable', 'inner');
+  const innerMetadata = await lstat(inner);
+  await rm(join(inner, 'removed'));
+  await utimes(inner, innerMetadata.atime, innerMetadata.mtime);
+
+  const changes = await containerFilesystemChanges(images, { imageId: image.id, imageConfig: image.config,
+    rootfsPath, mounts: [] });
+  assert.deepEqual(changes, [
+    { Path: '/stable', Kind: 0 },
+    { Path: '/stable/inner', Kind: 0 },
+    { Path: '/stable/inner/removed', Kind: 2 },
+  ]);
+});
+
+test('Container commits reject inconsistent parent metadata before writing an image', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'docker-ts-commit-metadata-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const images = new ImageStore(join(root, 'data'));
+  await images.initialize();
+  const source = join(root, 'source');
+  await mkdir(source);
+  await writeFile(join(source, 'file'), 'contents');
+  const parent = await saveFilesystemImage(images, { rootfsPath: source,
+    platform: { os: 'linux', architecture: process.arch === 'x64' ? 'amd64' : process.arch },
+    config: {}, tags: [], history: [], createdBy: 'base' });
+  const container = { imageId: parent.id, imageSnapshot: parent, imageConfig: parent.config, rootfsPath: source, mounts: [] };
+  await assert.rejects(commitContainerImage(images, { ...container, imageSnapshot: {
+    ...parent, config: { ...parent.config, rootfs: { type: 'layers', diff_ids: [] } },
+  } }, {}), /inconsistent filesystem layers/);
+  await assert.rejects(commitContainerImage(images, { ...container, imageSnapshot: {
+    ...parent, config: { ...parent.config, history: [{ created_by: 'first' }, { created_by: 'second' }] },
+  } }, {}), /inconsistent history/);
+  await assert.rejects(commitContainerImage(images, container, { changes: 'ENV ""' }), /ENV requires one or more assignments/);
+});
+
 test('Container commits preserve and remove extended attributes', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'docker-ts-commit-attrs-'));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -110,6 +159,38 @@ test('Container commits preserve and remove extended attributes', async (t) => {
   assert.equal(attributes("print('user.directory' in os.listxattr(sys.argv[1]))", output + '/app').trim(), 'False');
   assert.equal(attributes("print(os.getxattr(sys.argv[1], 'user.file').decode())", output + '/app/file').trim(), 'new');
   assert.equal(await readFile(join(output, 'app/mounted/data'), 'utf8'), 'original');
+});
+
+test('ContainerEngine resumes a paused container after successful or failed commits', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'docker-ts-engine-commit-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const images = new ImageStore(join(root, 'data'));
+  await images.initialize();
+  const source = join(root, 'source');
+  await mkdir(source);
+  await writeFile(join(source, 'base'), 'base');
+  const parent = await saveFilesystemImage(images, { rootfsPath: source,
+    platform: { os: 'linux', architecture: process.arch === 'x64' ? 'amd64' : process.arch },
+    config: { Cmd: ['/bin/sh'] }, tags: ['engine-commit-base:latest'], history: [], createdBy: 'base' });
+  const rootfsPath = join(root, 'writable');
+  await prepareContainerRootfs(images, parent, rootfsPath);
+  await writeFile(join(rootfsPath, 'new'), 'new');
+  const container = { id: 'engine-commit-container', name: 'engine-commit-container', imageId: parent.id,
+    imageReference: 'engine-commit-base:latest', imageConfig: parent.config, config: parent.config.config,
+    hostConfig: {}, network: {}, rootfsPath, mounts: [], path: '/bin/sh', args: [], state: { running: true, paused: false } };
+  const store = { dataRoot: images.dataRoot, async list() {return [container];}, async get() {return container;} };
+  const engine = new ContainerEngine(images, store);
+  const calls = [];
+  engine.runtime.refreshState = async () => container;
+  engine.runtime.pause = async () => {calls.push('pause'); container.state.paused = true;};
+  engine.runtime.resume = async () => {calls.push('resume'); container.state.paused = false;};
+
+  const committed = await engine.commitImage(container.id, { repository: 'engine-commit-result', tag: 'latest' });
+  assert.ok(await images.find(committed.Id));
+  assert.deepEqual(calls, ['pause', 'resume']);
+  await assert.rejects(engine.commitImage(container.id, { changes: 'INVALID value' }), /Commit change instruction is not supported/);
+  assert.deepEqual(calls, ['pause', 'resume', 'pause', 'resume']);
+  assert.equal(container.state.paused, false);
 });
 
 test('Blob leases retain layers during collection and release them after failure', async (t) => {

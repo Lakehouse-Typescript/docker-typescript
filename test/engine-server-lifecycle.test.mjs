@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { access, mkdir, mkdtemp, readdir, readFile, rm, unlink, writeFile } from 'node:fs/promises';
+import { once } from 'node:events';
 import { request } from 'node:http';
+import { createConnection } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -50,11 +52,51 @@ test('Listener collisions leave the active engine available and close is idempot
   const config = { ...defaultEngineConfig(), host: 'unix://' + socket, dataRoot: join(root, 'first'), cdiSpecDirs: [] };
   engine = await startEngine(config);
   assert.deepEqual(await ping(socket), [200, 'OK']);
+  let rejectedUpgradeDestroyed = false;
+  engine.server.emit('upgrade', {}, { destroy() {rejectedUpgradeDestroyed = true;} }, Buffer.alloc(0));
+  assert.equal(rejectedUpgradeDestroyed, true);
   await assert.rejects(startEngine({ ...config, dataRoot: join(root, 'second') }), { code: 'EADDRINUSE' });
   assert.deepEqual(await ping(socket), [200, 'OK']);
   await Promise.all([engine.close(), engine.close()]);
   await assert.rejects(access(socket), { code: 'ENOENT' });
   engine = undefined;
+});
+
+test('Closing an engine drains an active local connection', { timeout: 15000 }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'docker-ts-server-drain-'));
+  const socket = join(root, 'engine.sock');
+  let engine;
+  let connection;
+  t.after(async () => {connection?.destroy(); await engine?.close(); await rm(root, { recursive: true, force: true });});
+  engine = await startEngine({ ...defaultEngineConfig(), host: 'unix://' + socket,
+    dataRoot: join(root, 'data'), cdiSpecDirs: [] });
+  connection = createConnection(socket);
+  await once(connection, 'connect');
+  const closing = engine.close();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  connection.destroy();
+  await closing;
+  engine = undefined;
+  await assert.rejects(access(socket), { code: 'ENOENT' });
+});
+
+test('Closing an engine destroys a connection that does not drain', { timeout: 10000 }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'docker-ts-server-stuck-'));
+  const socketPath = join(root, 'engine.sock');
+  let engine;
+  let connection;
+  t.after(async () => {connection?.destroy(); await engine?.close(); await rm(root, { recursive: true, force: true });});
+  engine = await startEngine({ ...defaultEngineConfig(), host: 'unix://' + socketPath,
+    dataRoot: join(root, 'data'), cdiSpecDirs: [] });
+  connection = createConnection(socketPath);
+  await once(connection, 'connect');
+  const connectionClosed = once(connection, 'close');
+  const closing = engine.close();
+  await connectionClosed;
+  await closing;
+  engine = undefined;
+  assert.equal(connection.destroyed, true);
+  await assert.rejects(access(socketPath), { code: 'ENOENT' });
 });
 
 test('Closing an engine preserves a replacement listener path', { timeout: 15000 }, async (t) => {
@@ -69,6 +111,19 @@ test('Closing an engine preserves a replacement listener path', { timeout: 15000
   await engine.close();
   engine = undefined;
   assert.equal(await readFile(socket, 'utf8'), 'replacement');
+});
+
+test('Closing an engine tolerates a removed listener path', { timeout: 15000 }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'docker-ts-server-removed-'));
+  const socket = join(root, 'engine.sock');
+  let engine;
+  t.after(async () => {await engine?.close(); await rm(root, { recursive: true, force: true });});
+  engine = await startEngine({ ...defaultEngineConfig(), host: 'unix://' + socket,
+    dataRoot: join(root, 'data'), cdiSpecDirs: [] });
+  await unlink(socket);
+  await engine.close();
+  engine = undefined;
+  await assert.rejects(access(socket), { code: 'ENOENT' });
 });
 
 test('Long Unix listener paths use a short temporary binding', { timeout: 15000 }, async (t) => {
@@ -109,4 +164,16 @@ test('Startup preserves containerd-backed records until the snapshotter is confi
   await store.remove(record.id);
   engine = await startEngine(config);
   assert.deepEqual(await ping(socket), [200, 'OK']);
+});
+
+test('Startup cleans up when persisted Swarm state cannot be read', { timeout: 15000 }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'docker-ts-server-invalid-swarm-'));
+  const dataRoot = join(root, 'data');
+  const socket = join(root, 'engine.sock');
+  await mkdir(join(dataRoot, 'swarm'), { recursive: true });
+  await writeFile(join(dataRoot, 'swarm', 'state.json'), '{');
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const config = { ...defaultEngineConfig(), host: 'unix://' + socket, dataRoot, cdiSpecDirs: [] };
+  await assert.rejects(startEngine(config), /Could not read swarm metadata/);
+  await assert.rejects(access(socket), { code: 'ENOENT' });
 });

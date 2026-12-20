@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { once } from 'node:events';
 import { createServer, request } from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
 import { createEngineUpgradeHandler } from '../dist/daemon/routes.js';
+import { ImageEngineError } from '../dist/images/errors.js';
 
 async function serverFor(t, containers) {
   const server = createServer();
@@ -108,4 +110,42 @@ test('Upgrade routes report invalid exec configuration and attach protocols', { 
     assert.equal(result.response.statusCode, status);
     assert.equal(typeof JSON.parse(result.body).message, 'string');
   }
+});
+
+test('Upgrade handlers map operation failures and ignore errors after socket closure', async () => {
+  const invoke = async (error) => {
+    const socket = new EventEmitter();
+    socket.destroyed = false;
+    socket.pause = () => {};
+    const response = new Promise((resolve) => {socket.end = (value) => resolve(value);});
+    createEngineUpgradeHandler({ async startExecHijacked() {throw error;} }, {}, {})({
+      method: 'POST', url: '/exec/example/start', headers: { 'content-length': '0' },
+    }, socket, Buffer.alloc(0));
+    return await response;
+  };
+  for (const [statusCode, reason] of [[400, 'Bad Request'], [404, 'Not Found'], [409, 'Conflict'],
+    [413, 'Payload Too Large'], [426, 'Upgrade Required'], [501, 'Not Implemented'], [503, 'Service Unavailable'],
+    [500, 'Internal Server Error']]) {
+    const response = await invoke(new ImageEngineError(statusCode, 'operation failed'));
+    assert.match(response, new RegExp('HTTP/1\\.1 ' + statusCode + ' ' + reason));
+    assert.match(response, /operation failed/);
+  }
+
+  const socket = new EventEmitter();
+  socket.destroyed = true;
+  socket.pause = () => {};
+  socket.end = () => assert.fail('A closed socket must not receive an error response');
+  createEngineUpgradeHandler({ async startExecHijacked() {throw new ImageEngineError(409, 'closed');} }, {}, {})({
+    method: 'POST', url: '/exec/example/start', headers: { 'content-length': '0' },
+  }, socket, Buffer.alloc(0));
+  await delay(0);
+
+  const failedSocket = new EventEmitter();
+  failedSocket.destroyed = false;
+  failedSocket.pause = () => {};
+  failedSocket.destroy = () => {failedSocket.destroyed = true;};
+  createEngineUpgradeHandler({}, {}, {})({ method: 'POST', url: '/unknown', headers: {} }, failedSocket, Buffer.alloc(0));
+  failedSocket.emit('error', new Error('socket failed'));
+  await delay(0);
+  assert.equal(failedSocket.destroyed, true);
 });

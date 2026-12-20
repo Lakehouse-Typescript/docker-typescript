@@ -4,12 +4,13 @@ import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { createServer as createSocketServer } from 'node:net';
-import { copyFile, link, lstat, mkdir, mkdtemp, readFile, readlink, rm, symlink, utimes, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, link, lstat, mkdir, mkdtemp, readFile, readlink, rm, symlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { Readable } from 'node:stream';
 import test from 'node:test';
 import { llbDefinitionCodec, llbOpCodec } from '../dist/daemon/buildkit-codec.js';
-import { LlbError, solveLlbDefinition } from '../dist/daemon/buildkit-llb.js';
+import { httpSource, LlbError, solveLlbDefinition } from '../dist/daemon/buildkit-llb.js';
 import { imageWithInlineCache } from '../dist/daemon/buildkit-cache.js';
 import { gitSource } from '../dist/daemon/buildkit-git.js';
 import { applySnapshotLayer } from '../dist/daemon/buildkit-snapshot.js';
@@ -20,6 +21,7 @@ import { ContainerEngine } from '../dist/containers/engine.js';
 import { ContainerStore } from '../dist/containers/store.js';
 import { ImageStore } from '../dist/images/store.js';
 import { saveFilesystemImage } from '../dist/images/create.js';
+import { importImage } from '../dist/images/import.js';
 import { readOwnership } from '../dist/images/root-ownership.js';
 
 // Generated with the BuildKit Go library, including its normal graph metadata.
@@ -66,6 +68,112 @@ test('BuildKit definitions export inline cache for their output layers', async (
   const records = JSON.parse(Buffer.from(inline.config['moby.buildkit.cache.v0'], 'base64').toString());
   assert.ok(records.some((record) => record.layers?.length));
   assert.deepEqual(inline.manifest.layers, image.manifest.layers);
+});
+
+test('BuildKit native cache exports attach the image source result to its layer nodes', async (t) => {
+  const { root, images, context } = await setup(t);
+  const rootfs = join(root, 'native-source');
+  await mkdir(rootfs);
+  await writeFile(join(rootfs, 'value'), 'layer');
+  await saveFilesystemImage(images, { rootfsPath: rootfs, platform: { os: 'linux', architecture: 'amd64' },
+    config: {}, tags: ['native-source:latest'], history: [], createdBy: 'native source fixture' });
+  let exported;
+  context.nativeCache = { exportMode: 'max', onExport(nodes) {exported = nodes;} };
+
+  await solveLlbDefinition(context, definition([{ source: { identifier: 'docker-image://native-source:latest' } }]));
+
+  assert.equal(exported.length, 2);
+  assert.ok(exported[0].result);
+  assert.deepEqual(exported[1].result, exported[0].result);
+});
+
+test('BuildKit definitions restore cached outputs and validate operation inputs', async (t) => {
+  const { root, images, context } = await setup(t);
+  const imported = [];
+  context.nativeCache = { async import(node) {imported.push(node.digest); return [];} };
+  const image = await solveLlbDefinition(context, definition([
+    { file: { actions: [{ input: -1, output: 0, mkfile: { path: '/cached', data: Buffer.from('ignored'), mode: 0o644 } }] } },
+  ]));
+  assert.equal(imported.length, 1);
+  const output = join(root, 'cached-output');
+  await prepareContainerRootfs(images, image, output);
+  await assert.rejects(lstat(join(output, 'cached')), { code: 'ENOENT' });
+
+  await assert.rejects(solveLlbDefinition(context, definition([
+    { file: { actions: [{ input: -1, output: 0, mkfile: { path: '/base', mode: 0o644 } }] } },
+    { inputs: [0], source: { identifier: 'local://context' } },
+  ])), (error) => error instanceof LlbError && /source cannot have inputs/.test(error.message));
+
+  context.nativeCache = undefined;
+  await assert.rejects(solveLlbDefinition(context, definition([
+    { file: { actions: [{ input: 2, output: 0, mkfile: { path: '/missing', mode: 0o644 } }] } },
+  ])), (error) => error instanceof LlbError && /file input was not found/.test(error.message));
+  await assert.rejects(solveLlbDefinition(context, definition([
+    { file: { actions: [{ input: -1, output: -1, mkfile: { path: '/hidden', mode: 0o644 } }] } },
+  ])), (error) => error instanceof LlbError && /has no output/.test(error.message));
+});
+
+test('BuildKit local sources validate their session and path patterns', async (t) => {
+  const { context } = await setup(t);
+  for (const [attrs, error] of [
+    [{ 'local.session': 'context:another-session' }, /different session/],
+    [{ 'local.followpaths': '{' }, /Invalid BuildKit local source patterns/],
+    [{ 'local.includepattern': '{}' }, /Invalid BuildKit local source patterns/],
+    [{ 'local.unexpected': 'value' }, /local source attributes are not supported/],
+  ]) {
+    await assert.rejects(solveLlbDefinition(context, definition([
+      { source: { identifier: 'local://context', attrs } },
+    ])), error);
+  }
+});
+
+test('BuildKit copies preserve selected descendants and skip unmatched empty directories', async (t) => {
+  const { root, images, context } = await setup(t);
+  context.sessions.receiveFiles = async (_session, _name, destination) => {
+    await mkdir(join(destination, 'empty'), { recursive: true });
+    await mkdir(join(destination, 'selected'), { recursive: true });
+    await writeFile(join(destination, 'selected', 'keep'), 'updated');
+  };
+  const image = await solveLlbDefinition(context, definition([
+    { source: { identifier: 'local://context' } },
+    { inputs: [0], file: { actions: [
+      { input: 0, output: -1, mkdir: { path: '/out/empty', mode: 0o755, makeParents: true } },
+      { input: 1, output: -1, mkdir: { path: '/out/selected', mode: 0o755, makeParents: true } },
+      { input: 2, output: 0, mkfile: { path: '/out/selected/keep', data: Buffer.from('old'), mode: 0o644 } },
+    ] } },
+    { inputs: [1], file: { actions: [{ input: 0, secondaryInput: 0, output: 0,
+      copy: { src: '/', dest: '/out', dirCopyContents: true, createDestPath: true, mode: -1,
+        includePatterns: ['selected/keep'] } }] } },
+  ]));
+  const output = join(root, 'output');
+  await prepareContainerRootfs(images, image, output);
+  assert.equal(await readFile(join(output, 'out/selected/keep'), 'utf8'), 'updated');
+  assert.ok((await lstat(join(output, 'out/empty'))).isDirectory());
+});
+
+test('BuildKit rejects special-file copies and preserves matching rootful ownership', async (t) => {
+  const { root, images, context } = await setup(t);
+  context.sessions.receiveFiles = async (_session, _name, destination) => {
+    await mkdir(destination);
+    await execFileSync('mkfifo', [join(destination, 'pipe')]);
+  };
+  await assert.rejects(solveLlbDefinition(context, definition([
+    { source: { identifier: 'local://context' } },
+    { inputs: [0], file: { actions: [{ input: -1, secondaryInput: 0, output: 0,
+      copy: { src: '/pipe', dest: '/pipe', mode: -1 } }] } },
+  ])), (error) => error instanceof LlbError && /special files/.test(error.message));
+
+  t.mock.method(process, 'getuid', () => 0);
+  t.mock.method(process, 'getgid', () => 0);
+  const image = await solveLlbDefinition(context, definition([
+    { file: { actions: [{ input: -1, output: 0, mkfile: { path: '/owned', mode: 0o600,
+      owner: { user: { byID: process.getuid?.() === 0 ? 1000 : 0 }, group: { byID: 1000 } } } }] } },
+  ]));
+  const output = join(root, 'owned-output');
+  await prepareContainerRootfs(images, image, output);
+  const info = await lstat(join(output, 'owned'));
+  assert.equal(info.uid, 1000);
+  assert.equal(info.gid, 1000);
 });
 
 test('BuildKit maps network modes to the execution container', async (t) => {
@@ -177,11 +285,25 @@ test('BuildKit retains source layers while another operation removes the source 
 
 test('BuildKit execution preserves writable mount outputs and shares readonly inputs', async (t) => {
   const { root, images, context } = await setup(t);
+  const emulatorArchitecture = process.arch === 'x64' ? 'arm64' : 'amd64';
+  const emulatorName = process.arch === 'x64' ? 'aarch64' : 'x86_64';
+  const bin = join(root, 'emulator-bin');
+  await mkdir(bin);
+  const emulator = join(bin, 'buildkit-qemu-' + emulatorName);
+  await writeFile(emulator, '#!/bin/sh\nexit 0\n');
+  await chmod(emulator, 0o755);
+  const previousPath = process.env.PATH;
+  process.env.PATH = bin + (previousPath ? ':' + previousPath : '');
+  t.after(() => {
+    if (previousPath === undefined) {delete process.env.PATH;}
+    else {process.env.PATH = previousPath;}
+  });
   const records = new Map();
   let executions = 0;
   context.containers = {
     containers: { async get(id) {return records.get(id);} },
     async create(config) {
+      assert.ok(config.HostConfig.Mounts.some((mount) => mount.Target === '/dev/.buildkit_qemu_emulator'));
       const rootfsPath = await mkdtemp(join(root, 'container-'));
       await prepareContainerRootfs(images, await images.find(config.Image), rootfsPath);
       const id = String(++executions);
@@ -196,6 +318,7 @@ test('BuildKit execution preserves writable mount outputs and shares readonly in
       assert.equal(readonly.ReadOnly, true);
       assert.equal(await readFile(join(readonly.Source, 'value'), 'utf8'), 'original');
       await writeFile(join(rootfsPath, 'root'), 'root changed');
+      await mkdir(join(rootfsPath, 'new', 'nested'), { recursive: true });
       await writeFile(join(writable.Source, 'value'), 'mount changed');
       assert.equal(await readFile(join(readonly.Source, 'value'), 'utf8'), 'original');
     },
@@ -203,14 +326,20 @@ test('BuildKit execution preserves writable mount outputs and shares readonly in
     async remove(id) {await rm(records.get(id).rootfsPath, { recursive: true, force: true }); records.delete(id);},
   };
   const bytes = definition([
-    { file: { actions: [{ input: -1, output: 0, mkfile: { path: '/root', data: Buffer.from('root'), mode: 0o644 } }] } },
+    { file: { actions: [
+      { input: -1, output: -1, mkdir: { path: '/new', mode: 0o755 } },
+      { input: 0, output: 0, mkfile: { path: '/root', data: Buffer.from('root'), mode: 0o644 } },
+    ] } },
     { file: { actions: [
       { input: -1, output: -1, mkdir: { path: '/dir', mode: 0o755 } },
       { input: 0, output: 0, mkfile: { path: '/dir/value', data: Buffer.from('original'), mode: 0o644 } },
     ] } },
-    { inputs: [0, 1], exec: { meta: { args: ['/bin/true'] }, mounts: [
+    { inputs: [0, 1], platform: { os: 'linux', architecture: emulatorArchitecture },
+      exec: { meta: { args: ['/bin/true'] }, mounts: [
       { input: 0, dest: '/', output: 0 }, { input: 1, dest: '/mnt', selector: '/dir', output: 1 },
       { input: 1, dest: '/readonly', selector: '/dir', readonly: true, output: 2 },
+      { input: -1, dest: '/new/nested', output: 3 },
+      { input: 0, dest: '/new', selector: '/new', output: 4 },
     ] } },
     { inputs: [{ op: 2, index: 0 }, { op: 2, index: 1 }, { op: 2, index: 2 }], file: { actions: [
       { input: 0, secondaryInput: 1, output: -1, copy: { src: '/dir/value', dest: '/changed', mode: -1, createDestPath: true } },
@@ -224,6 +353,8 @@ test('BuildKit execution preserves writable mount outputs and shares readonly in
   assert.equal(await readFile(join(output, 'root'), 'utf8'), 'root changed');
   assert.equal(await readFile(join(output, 'changed'), 'utf8'), 'mount changed');
   assert.equal(await readFile(join(output, 'original'), 'utf8'), 'original');
+  assert.equal((await lstat(join(output, 'new'))).isDirectory(), true);
+  await assert.rejects(lstat(join(output, 'new', 'nested')), { code: 'ENOENT' });
 });
 
 test('Concurrent BuildKit executions keep their temporary images independent', { timeout: 10000 }, async (t) => {
@@ -425,6 +556,61 @@ test('BuildKit HTTP sources honor checksums, filenames and session authenticatio
   (error) => error instanceof LlbError && error.status === 3);
 });
 
+test('BuildKit HTTP source validates attributes, resolves fallback secrets and accepts session uploads', async (t) => {
+  const { root, context } = await setup(t);
+  const server = createServer((request, response) => {
+    if (request.url === '/empty') {response.writeHead(204).end(); return;}
+    assert.equal(request.headers.authorization, 'Bearer automatic-token');
+    response.setHeader('Content-Disposition', 'attachment; filename=plain.txt');
+    response.end('automatic auth');
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+
+  context.sessions.getSecret = async (_session, id) => id === 'HTTP_AUTH_TOKEN_127.0.0.1'
+    ? Buffer.from('automatic-token') : undefined;
+  const baseUrl = 'http://127.0.0.1:' + server.address().port;
+  const destination = join(root, 'automatic');
+  const written = await httpSource(context, baseUrl + '/source', {}, destination);
+  assert.equal(written, join(destination, 'plain.txt'));
+  assert.equal(await readFile(written, 'utf8'), 'automatic auth');
+
+  let invalidIndex = 0;
+  for (const [url, attrs, status] of [
+    [baseUrl + '/source', { unsupported: 'value' }, 12],
+    [baseUrl + '/source', { 'http.checksum': 'sha256:short' }, 3],
+    [baseUrl + '/source', { 'http.perm': '1.5' }, 3],
+    [baseUrl + '/source', { 'http.perm': '040000' }, 3],
+    [baseUrl + '/source', { 'http.uid': '4294967296' }, 3],
+    ['http://buildkit-session:8080/upload', {}, 3],
+  ]) {
+    await assert.rejects(httpSource(context, url, attrs, join(root, 'invalid-' + invalidIndex++)),
+      (error) => error instanceof LlbError && error.status === status);
+  }
+  await assert.rejects(httpSource({ ...context,
+    sessions: { ...context.sessions, getSecret: async () => undefined },
+  }, baseUrl + '/source', { 'http.authheadersecret': 'required' }, join(root, 'missing-secret')),
+  (error) => error instanceof LlbError && error.status === 3 && /secret is unavailable/.test(error.message));
+  await assert.rejects(httpSource(context, baseUrl + '/empty', {}, join(root, 'empty')),
+    /HTTP source returned status 204/);
+
+  const uploads = [];
+  context.sessions.receiveUpload = async function* (session, url) {
+    uploads.push([session, url.host, url.pathname]);
+    yield Buffer.from('session upload');
+  };
+  const sessionPath = await httpSource(context, 'http://buildkit-session/upload', {
+    'http.filename': '..', 'http.perm': '0640', 'http.uid': String(process.getuid?.() ?? 0),
+    'http.gid': String(process.getgid?.() ?? 0),
+  }, join(root, 'session-upload'));
+  assert.equal(sessionPath, join(root, 'session-upload', 'download'));
+  assert.equal(await readFile(sessionPath, 'utf8'), 'session upload');
+  assert.deepEqual(uploads, [['fixture', 'buildkit-session', '/upload']]);
+  assert.equal((await lstat(sessionPath)).mode & 0o777, 0o640);
+  assert.equal((await lstat(sessionPath)).mtimeMs, 0);
+});
+
 test('BuildKit Git sources select commits and subdirectories', { timeout: 30000 }, async (t) => {
   const { root, images, context } = await setup(t);
   const repository = join(root, 'repository');
@@ -614,6 +800,28 @@ test('Image subpaths resolve absolute links inside the image', async (t) => {
   await assert.rejects(resolveImageRootfsSubpath(images, image, '../outside'), { statusCode: 400 });
 });
 
+test('BuildKit file copies resolve absolute and relative source symlinks inside snapshots', async (t) => {
+  const { root, images, context } = await setup(t);
+  context.sessions.receiveFiles = async (_session, _name, destination) => {
+    await mkdir(join(destination, 'tree'), { recursive: true });
+    await mkdir(join(destination, 'nested'));
+    await writeFile(join(destination, 'tree', 'value'), 'contents');
+    await symlink('/tree/value', join(destination, 'absolute-link'));
+    await symlink('../tree/value', join(destination, 'nested', 'relative-link'));
+  };
+  const image = await solveLlbDefinition(context, definition([
+    { source: { identifier: 'local://context' } },
+    { inputs: [0], file: { actions: [
+      { input: -1, secondaryInput: 0, output: 0, copy: { src: '/absolute-link', dest: '/absolute', mode: -1, followSymlink: true } },
+      { input: 1, secondaryInput: 0, output: 1, copy: { src: '/nested/relative-link', dest: '/relative', mode: -1, followSymlink: true } },
+    ] } },
+  ], 1));
+  const output = join(root, 'output');
+  await prepareContainerRootfs(images, image, output);
+  assert.equal(await readFile(join(output, 'absolute'), 'utf8'), 'contents');
+  assert.equal(await readFile(join(output, 'relative'), 'utf8'), 'contents');
+});
+
 test('BuildKit copies filtered paths with symbolic modes and removes wildcard matches', async (t) => {
   const { root, images, context } = await setup(t);
   context.sessions.receiveFiles = async (_session, _name, destination) => {
@@ -756,6 +964,16 @@ test('BuildKit file results retain the requested platform', async (t) => {
   assert.deepEqual(image.platform, { os: 'linux', architecture: 'arm64', variant: 'v8' });
 });
 
+test('BuildKit inherits platform metadata from upstream source operations', async (t) => {
+  const { context } = await setup(t);
+  const image = await solveLlbDefinition(context, definition([
+    { source: { identifier: 'local://context' }, platform: { os: 'linux', architecture: 'arm64' } },
+    { inputs: [0], file: { actions: [{ input: -1, output: 0,
+      mkfile: { path: '/platform', data: Buffer.from('arm64'), mode: 0o644 } }] } },
+  ]));
+  assert.deepEqual(image.platform, { os: 'linux', architecture: 'arm64' });
+});
+
 test('BuildKit resolves named owners from the requested input', async (t) => {
   const { root, images, context } = await setup(t);
   const bytes = definition([
@@ -806,6 +1024,9 @@ test('BuildKit solves a merge graph generated by the Go SDK', async (t) => {
 
 test('BuildKit execution retains cache mounts and releases SSH and secrets', async (t) => {
   const { root, images, context } = await setup(t);
+  const ownerUid = process.getuid?.() ?? 0;
+  const ownerGid = process.getgid?.() ?? 0;
+  t.mock.method(process, 'getuid', () => 0);
   let closed = 0;
   let cachePath;
   let secretPath;
@@ -827,6 +1048,7 @@ test('BuildKit execution retains cache mounts and releases SSH and secrets', asy
       assert.deepEqual(config.HostConfig.Ulimits, [{ Name: 'nofile', Soft: 1024, Hard: 2048 }]);
       const mounts = config.HostConfig.Mounts;
       cachePath = mounts.find((mount) => mount.Target === '/cache').Source;
+      assert.equal(await readFile(join(cachePath, 'base'), 'utf8'), 'base');
       secretPath = mounts.find((mount) => mount.Target === '/secret').Source;
       sshPath = mounts.find((mount) => mount.Target === '/ssh').Source;
       assert.equal(await readFile(secretPath, 'utf8'), 'secret');
@@ -849,8 +1071,9 @@ test('BuildKit execution retains cache mounts and releases SSH and secrets', asy
     { inputs: [0], exec: { meta: { args: ['/bin/true'], proxyEnv: { httpProxy: 'http://proxy' },
       extraHosts: [{ host: 'example', ip: '127.0.0.1' }], ulimit: [{ name: 'nofile', soft: 1024, hard: 2048 }] },
       secretEnv: [{ id: 'token', name: 'TOKEN' }], mounts: [
-        { input: 0, dest: '/', output: 0 }, { input: -1, dest: '/cache', mountType: 3, cacheOpt: { id: 'test-cache', sharing: 2 } },
-        { input: -1, dest: '/secret', mountType: 1, secretOpt: { id: 'token', mode: 0o400 } },
+        { input: 0, dest: '/', output: 0 }, { input: 0, dest: '/cache', output: -1, mountType: 3,
+          cacheOpt: { id: 'test-cache', sharing: 2 } },
+        { input: -1, dest: '/secret', mountType: 1, secretOpt: { id: 'token', mode: 0o400, uid: ownerUid, gid: ownerGid } },
         { input: -1, dest: '/ssh', mountType: 2, sshOpt: { id: 'default', mode: 0o600 } },
       ] } },
   ]);
@@ -973,6 +1196,44 @@ test('BuildKit paths stay inside the snapshot and unsupported operations fail', 
   await assert.rejects(solveLlbDefinition(context, definition([{ file: { actions: [
     { input: -1, output: 0, mkfile: { path: '/../outside', data: Buffer.from('changed') } },
   ] } }])), (error) => error instanceof LlbError && error.status === 3);
+  for (const path of ['', 'bad\0path']) {
+    await assert.rejects(solveLlbDefinition(context, definition([{ file: { actions: [
+      { input: -1, output: 0, mkfile: { path, data: Buffer.from('changed') } },
+    ] } }])), (error) => error instanceof LlbError && error.status === 3);
+  }
+  await solveLlbDefinition(context, definition([{ file: { actions: [
+    { input: -1, output: 0, mkdir: { path: '.', mode: 0o755 } },
+  ] } }]));
+});
+
+test('BuildKit directory actions report permission errors from inaccessible parents', async (t) => {
+  const { context } = await setup(t);
+  const archive = execFileSync('python3', ['-c', `import io,sys,tarfile
+buffer = io.BytesIO()
+with tarfile.open(fileobj=buffer, mode='w') as value:
+ entry = tarfile.TarInfo('restricted/')
+ entry.type = tarfile.DIRTYPE
+ entry.mode = 0
+ value.addfile(entry)
+sys.stdout.buffer.write(buffer.getvalue())
+`]);
+  await importImage(context.images, { source: Readable.from([archive]), repository: 'restricted', tag: 'latest' });
+  const source = { source: { identifier: 'docker-image://restricted:latest' } };
+  for (const makeParents of [false, true]) {
+    const file = { inputs: [0], file: { actions: [{ input: 0, output: 0,
+      mkdir: { path: '/restricted/child', mode: 0o755, makeParents } }] } };
+    await assert.rejects(solveLlbDefinition(context, definition([source, file])), { code: 'EACCES' });
+  }
+});
+
+test('BuildKit copy validation rejects invalid modes', async (t) => {
+  const { context } = await setup(t);
+  const source = { source: { identifier: 'local://context' } };
+  await assert.rejects(solveLlbDefinition(context, definition([
+    source,
+    { inputs: [0], file: { actions: [{ input: 0, secondaryInput: 0, output: 0,
+      copy: { src: '/hello.txt', dest: '/target', modeStr: 'invalid' } }] } },
+  ])), /Invalid BuildKit copy mode/);
 });
 
 test('BuildKit execution validates mounts and releases failed execution resources', async (t) => {
@@ -991,6 +1252,7 @@ test('BuildKit execution validates mounts and releases failed execution resource
     [{ meta, mounts: [rootMount, { input: 0, dest: '/duplicate', output: 0 }] }, /duplicate BuildKit mount output/],
     [{ meta, mounts: [rootMount, { input: -1, dest: 'relative', mountType: 4 }] }, /mount destination/],
     [{ meta, mounts: [rootMount, { input: -1, dest: '/cache', mountType: 3 }] }, /cache mount/],
+    [{ meta, mounts: [rootMount, { input: -1, dest: '/secret', mountType: 1 }] }, /secret mount has no options/],
     [{ meta, mounts: [rootMount, { input: 0, dest: '/missing', selector: '/absent', readonly: true, output: -1 }] }, /selector was not found/],
     [{ meta, mounts: [rootMount, { input: -1, dest: '/unsupported', mountType: 5 }] }, /mount type is not supported/],
   ];
@@ -1026,4 +1288,156 @@ test('BuildKit execution validates mounts and releases failed execution resource
   await prepareContainerRootfs(images, result, output);
   assert.equal(await readFile(join(output, 'base'), 'utf8'), 'base');
   assert.deepEqual(calls.slice(-3), ['create', 'start', 'remove']);
+});
+
+test('BuildKit execution kills a container when its active build is cancelled', async (t) => {
+  const { context } = await setup(t);
+  const controller = new AbortController();
+  context.signal = controller.signal;
+  const calls = [];
+  context.containers = {
+    containers: { async get() {throw new Error('container state was not requested');} },
+    async create() {calls.push('create'); return { Id: 'cancelled' };},
+    async start() {calls.push('start'); controller.abort();},
+    async wait(_id, _condition, signal) {assert.equal(signal, controller.signal); throw signal.reason;},
+    async kill(id) {calls.push('kill:' + id);},
+    async remove(id) {calls.push('remove:' + id);},
+  };
+  const base = { file: { actions: [{ input: -1, output: 0,
+    mkfile: { path: '/base', data: Buffer.from('base'), mode: 0o644 } }] } };
+  const exec = { meta: { args: ['/bin/true'] }, mounts: [{ input: 0, dest: '/', output: 0 }] };
+  await assert.rejects(solveLlbDefinition(context, definition([base, { inputs: [0], exec }])), { name: 'AbortError' });
+  assert.deepEqual(calls, ['create', 'start', 'kill:cancelled', 'remove:cancelled']);
+});
+
+test('BuildKit local sources reject invalid names and output indices', async (t) => {
+  const { context } = await setup(t);
+  for (const name of ['', 'nested/context', 'bad\0context']) {
+    await assert.rejects(solveLlbDefinition(context, definition([
+      { source: { identifier: 'local://' + name } },
+    ])), /Invalid BuildKit local source/);
+  }
+  await assert.rejects(solveLlbDefinition(context, definition([
+    { file: { actions: [{ input: -1, output: 0, mkfile: { path: '/file', mode: 0o644 } }] } },
+  ], -1)), /Invalid BuildKit operation output index/);
+  await assert.rejects(solveLlbDefinition(context, definition([
+    { file: { actions: [{ input: -1, output: 0, mkfile: { path: '/file', mode: 0o644 } }] } },
+  ], 1)), /BuildKit operation output was not found/);
+});
+
+test('BuildKit optional secret and SSH mounts skip unavailable providers', async (t) => {
+  const { root, images, context } = await setup(t);
+  context.sessions.getSecret = async () => undefined;
+  context.sessions.listenSshAgent = async () => undefined;
+  const records = new Map();
+  const hostMounts = [];
+  context.containers = {
+    containers: { async get(id) {return records.get(id);} },
+    async create(config) {
+      hostMounts.push(config.HostConfig.Mounts);
+      const rootfsPath = await mkdtemp(join(root, 'optional-mount-'));
+      await prepareContainerRootfs(images, await images.find(config.Image), rootfsPath);
+      records.set('optional', { rootfsPath });
+      return { Id: 'optional' };
+    },
+    async start() {},
+    async wait() {return { StatusCode: 0 };},
+    async remove(id) {await rm(records.get(id).rootfsPath, { recursive: true, force: true }); records.delete(id);},
+  };
+  const image = await solveLlbDefinition(context, definition([
+    { file: { actions: [{ input: -1, output: 0, mkfile: { path: '/base', data: Buffer.from('base'), mode: 0o644 } }] } },
+    { inputs: [0], exec: { meta: { args: ['/bin/true'] }, mounts: [
+      { input: 0, dest: '/', output: 0 },
+      { input: -1, dest: '/secret', mountType: 1, secretOpt: { id: 'optional', optional: true } },
+      { input: -1, dest: '/ssh', mountType: 2, sshOpt: { id: 'optional', optional: true } },
+    ] } },
+  ]));
+  assert.equal(hostMounts.length, 1);
+  assert.deepEqual(hostMounts[0], []);
+  const output = join(root, 'optional-output');
+  await prepareContainerRootfs(images, image, output);
+  assert.equal(await readFile(join(output, 'base'), 'utf8'), 'base');
+});
+
+test('BuildKit rejects cache storage that is not a directory', async (t) => {
+  const { root, context, images } = await setup(t);
+  const cacheRoot = join(images.dataRoot, 'build-cache-v2', 'run-mounts');
+  await mkdir(cacheRoot, { recursive: true });
+  const cachePath = join(cacheRoot, createHash('sha256').update('invalid-cache').digest('hex'));
+  await writeFile(cachePath, 'not a directory');
+  await assert.rejects(solveLlbDefinition(context, definition([
+    { file: { actions: [{ input: -1, output: 0, mkfile: { path: '/base', data: Buffer.from('base'), mode: 0o644 } }] } },
+    { inputs: [0], exec: { meta: { args: ['/bin/true'] }, mounts: [
+      { input: 0, dest: '/', output: 0 },
+      { input: -1, dest: '/cache', mountType: 3, cacheOpt: { id: 'invalid-cache' } },
+    ] } },
+  ])), /Invalid BuildKit cache storage/);
+  assert.ok(await readFile(cachePath));
+
+  const missingSeedId = 'missing-cache-seed';
+  await assert.rejects(solveLlbDefinition(context, definition([
+    { file: { actions: [{ input: -1, output: 0, mkfile: { path: '/base', data: Buffer.from('base'), mode: 0o644 } }] } },
+    { inputs: [0], exec: { meta: { args: ['/bin/true'] }, mounts: [
+      { input: 0, dest: '/', output: 0 },
+      { input: 0, dest: '/cache', output: -1, mountType: 3, selector: '/missing', cacheOpt: { id: missingSeedId } },
+    ] } },
+  ])), /filesystem copy failed/);
+  await assert.rejects(lstat(join(cacheRoot, createHash('sha256').update(missingSeedId).digest('hex'))), { code: 'ENOENT' });
+});
+
+test('BuildKit validates required secret and SSH declarations before starting containers', async (t) => {
+  const { context } = await setup(t);
+  context.sessions.getSecret = async () => undefined;
+  context.sessions.listenSshAgent = async () => undefined;
+  t.mock.method(process, 'getuid', () => 1000);
+  const base = { file: { actions: [{ input: -1, output: 0, mkfile: { path: '/base', mode: 0o644 } }] } };
+  const rootMount = { input: 0, dest: '/', output: 0 };
+  const run = (exec) => solveLlbDefinition(context, definition([base, { inputs: [0], exec }]));
+  const meta = { args: ['/bin/true'] };
+  await assert.rejects(run({ meta, secretEnv: [{ id: 'missing' }], mounts: [rootMount] }), /secret environment requires a name/);
+  await assert.rejects(run({ meta, secretEnv: [{ id: 'missing', name: 'TOKEN' }], mounts: [rootMount] }),
+    /Required BuildKit secret is unavailable: missing/);
+  await assert.rejects(run({ meta, mounts: [rootMount,
+    { input: -1, dest: '/secret', mountType: 1, secretOpt: { optional: true } }] }), /secret requires an ID/);
+  await assert.rejects(run({ meta, mounts: [rootMount,
+    { input: -1, dest: '/secret', mountType: 1, secretOpt: { id: 'missing' } }] }),
+  /Required BuildKit secret is unavailable: missing/);
+  context.sessions.getSecret = async () => Buffer.from('available');
+  await assert.rejects(run({ meta, mounts: [rootMount,
+    { input: -1, dest: '/secret', mountType: 1, secretOpt: { id: 'available', uid: 1000 } }] }),
+  /secret ownership requires a rootful daemon/);
+  await assert.rejects(run({ meta, mounts: [rootMount,
+    { input: -1, dest: '/ssh', mountType: 2, sshOpt: {} }] }), /SSH mount requires an ID/);
+  await assert.rejects(run({ meta, mounts: [rootMount,
+    { input: -1, dest: '/ssh', mountType: 2, sshOpt: { id: 'missing' } }] }),
+  /Required BuildKit SSH agent is unavailable: missing/);
+});
+
+test('BuildKit private cache mounts allocate separate active slots', async (t) => {
+  const { root, images, context } = await setup(t);
+  const records = new Map();
+  let cacheSources = [];
+  context.containers = {
+    containers: { async get(id) {return records.get(id);} },
+    async create(config) {
+      cacheSources = config.HostConfig.Mounts.map(({ Source }) => Source);
+      const rootfsPath = await mkdtemp(join(root, 'private-cache-'));
+      await prepareContainerRootfs(images, await images.find(config.Image), rootfsPath);
+      records.set('private', { rootfsPath });
+      return { Id: 'private' };
+    },
+    async start() {},
+    async wait() {return { StatusCode: 0 };},
+    async remove(id) {await rm(records.get(id).rootfsPath, { recursive: true, force: true }); records.delete(id);},
+  };
+  await solveLlbDefinition(context, definition([
+    { file: { actions: [{ input: -1, output: 0, mkfile: { path: '/base', data: Buffer.from('base'), mode: 0o644 } }] } },
+    { inputs: [0], exec: { meta: { args: ['/bin/true'] }, mounts: [
+      { input: 0, dest: '/', output: 0 },
+      { input: -1, dest: '/first-cache', mountType: 3, cacheOpt: { id: 'private-slots', sharing: 1 } },
+      { input: -1, dest: '/second-cache', mountType: 3, cacheOpt: { id: 'private-slots', sharing: 1 } },
+    ] } },
+  ]));
+  assert.equal(cacheSources.length, 2);
+  assert.notEqual(cacheSources[0], cacheSources[1]);
 });

@@ -9,6 +9,7 @@ import test from 'node:test';
 import { generate } from 'selfsigned';
 import { defaultEngineConfig } from '../dist/daemon/config.js';
 import { startEngine } from '../dist/daemon/server.js';
+import { ContainerdSnapshotter } from '../dist/containers/containerd-snapshotter.js';
 
 async function temporaryRoot() {
   return mkdtemp(join(tmpdir(), 'docker-ts-startup-'));
@@ -30,6 +31,18 @@ function request(port, credentials, headers = {}) {
       res.on('data', (chunk) => chunks.push(chunk));
       res.once('end', () => resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString() }));
     });
+    req.once('error', reject);
+    req.end();
+  });
+}
+
+function upgrade(port, credentials, origin, path = '/') {
+  return new Promise((resolve, reject) => {
+    const req = httpsRequest({ host: '127.0.0.1', port, path, ...credentials, headers: {
+      connection: 'Upgrade', upgrade: 'websocket', origin,
+    } });
+    req.once('response', (res) => {res.resume(); resolve(res.statusCode);});
+    req.once('upgrade', (res, socket) => {socket.destroy(); resolve(res.statusCode);});
     req.once('error', reject);
     req.end();
   });
@@ -77,5 +90,39 @@ test('Mutual TLS listener accepts same-origin requests and closes cleanly', { ti
   assert.equal((await request(port, credentials, { origin: 'https://127.0.0.1:' + port })).status, 200);
   assert.equal((await request(port, credentials, { origin: 'https://example.test' })).status, 403);
   assert.equal((await request(port, credentials, { origin: 'null' })).status, 403);
+  assert.equal(await upgrade(port, credentials, 'https://example.test'), 403);
+  assert.equal(await upgrade(port, credentials, 'https://['), 403);
+  assert.equal(await upgrade(port, credentials, 'https://127.0.0.1:' + port, '/unknown'), 404);
+  await assert.rejects(startEngine({ ...defaultEngineConfig(), host: 'tcp://127.0.0.1:' + port,
+    dataRoot: join(root, 'collision'), tls: { caCertPath, certPath, keyPath } }), { code: 'EADDRINUSE' });
   await assert.rejects(request(port, { ca: credentials.ca }));
+});
+
+test('Containerd snapshotter startup prunes persisted state and shuts down after prune failures', { timeout: 30000 }, async (t) => {
+  const root = await temporaryRoot();
+  let engine;
+  const calls = [];
+  let failPrune = false;
+  t.after(async () => {await engine?.close(); await rm(root, { recursive: true, force: true });});
+  t.mock.method(ContainerdSnapshotter.prototype, 'initialize', async () => {calls.push('initialize');});
+  t.mock.method(ContainerdSnapshotter.prototype, 'pruneContainers', async (ids) => {
+    calls.push(['pruneContainers', [...ids]]);
+  });
+  t.mock.method(ContainerdSnapshotter.prototype, 'prune', async () => {
+    calls.push('prune');
+    if (failPrune) {throw new Error('snapshot cleanup failed');}
+  });
+
+  const config = { ...defaultEngineConfig(), host: 'unix://' + join(root, 'engine.sock'),
+    dataRoot: join(root, 'data'), containerd: { address: join(root, 'containerd.sock') } };
+  engine = await startEngine(config);
+  assert.deepEqual(calls, ['initialize', ['pruneContainers', []], 'prune']);
+  await engine.close();
+  engine = undefined;
+
+  failPrune = true;
+  await assert.rejects(startEngine({ ...config, host: 'unix://' + join(root, 'failed.sock'),
+    dataRoot: join(root, 'failed-data') }), /snapshot cleanup failed/);
+  assert.deepEqual(calls, ['initialize', ['pruneContainers', []], 'prune',
+    'initialize', ['pruneContainers', []], 'prune']);
 });

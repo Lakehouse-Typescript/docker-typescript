@@ -12,7 +12,7 @@ import { gzipSync } from 'node:zlib';
 import { loadImageArchive, prepareImageArchive } from '../dist/images/archive.js';
 import { ImageStore } from '../dist/images/store.js';
 import { prepareContainerRootfs } from '../dist/containers/rootfs.js';
-import { pushImage } from '../dist/images/push.js';
+import { pushImage, pushImageByDigest } from '../dist/images/push.js';
 import { createImageIndex, saveFilesystemImage } from '../dist/images/create.js';
 import { importPreparedBuildImage } from '../dist/daemon/buildkit-image-export.js';
 
@@ -195,6 +195,12 @@ test('Overlapping image indexes retain their own tags and platforms across expor
   assert.equal((await store.find('example:second', 'linux/s390x')).id, variants[2].id);
   await assert.rejects(store.find('example:first', 'linux/s390x'), /not available/);
   assert.equal((await store.find('example:single')).indexDigest, null);
+  const untagged = await prepareImageArchive(store, [variants[0].id, variants[1].id], undefined, first.indexDigest);
+  try {
+    const exportedIndex = JSON.parse(await readFile(join(untagged.directory, 'index.json'), 'utf8'));
+    assert.ok(exportedIndex.manifests.some((descriptor) => descriptor.digest === first.indexDigest
+      && descriptor.annotations === undefined));
+  } finally {await untagged.cleanup();}
   const reopened = new ImageStore(join(root, 'store'));
   await reopened.initialize();
   assert.equal((await reopened.find('example:first', 'linux/arm64')).indexDigest, first.indexDigest);
@@ -292,6 +298,14 @@ test('pushing a complete multi-platform image publishes its index after its mani
     await loadImageArchive(store, createReadStream(archive));
     const host = '127.0.0.1:' + registry.address().port;
     await store.tag('example:multi', host + '/example', 'multi');
+    await assert.rejects(pushImage(store, host + '/example', { tag: 'sha256:' + 'a'.repeat(64) }), /tag must be a valid image tag/);
+    await assert.rejects(pushImage(store, host + '/missing', { tag: 'stable' }), /No such image/);
+    for (const platform of ['invalid', '[]', '{"os":"linux"}', '{"os":"linux","architecture":"amd64","variant":1}']) {
+      await assert.rejects(pushImage(store, host + '/example', { platform }), /platform/);
+    }
+    await assert.rejects(pushImage(store, host + '/example', {
+      tag: 'multi', platform: '{"os":"linux","architecture":"s390x"}',
+    }), /No such image/);
     const thirdRoot = join(root, 'third');
     await mkdir(thirdRoot);
     const third = await saveFilesystemImage(store, { rootfsPath: thirdRoot, platform: { os: 'linux', architecture: 's390x' },
@@ -313,9 +327,85 @@ test('pushing a complete multi-platform image publishes its index after its mani
     const selected = uploads.filter((entry) => entry.path.includes('/manifests/'));
     assert.equal(selected.length, 1);
     assert.equal(selected[0].digest, manifests[1].digest);
+    uploads.length = 0;
+    await pushImage(store, host + '/example', { tag: 'multi',
+      platform: '{"os":"linux","architecture":"aarch64","variant":"v8"}', pushByDigest: true,
+      insecureRegistries: [host] });
+    assert.equal(decodeURIComponent(uploads.filter((entry) => entry.path.includes('/manifests/')).at(-1).path)
+      .endsWith(manifests[1].digest), true);
   } finally {
     await new Promise((resolve) => registry.close(resolve));
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('image push reports missing local blobs before publishing a manifest', async () => {
+  const registry = createServer((_request, response) => {response.writeHead(200).end();});
+  registry.listen(0, '127.0.0.1');
+  await once(registry, 'listening');
+  try {
+    const host = '127.0.0.1:' + registry.address().port;
+    const repository = host + '/example';
+    const image = {
+      id: hash(Buffer.from('config')),
+      repoTags: [repository + ':latest'],
+      platform: { os: 'linux', architecture: 'amd64' },
+      manifestDigest: hash(Buffer.from('manifest')),
+      manifest: { mediaType: manifestType, config: { mediaType: configType, digest: hash(Buffer.from('config')), size: 6 }, layers: [] },
+    };
+    const missingBlobStore = {
+      async list() {return [image];},
+      async find() {return image;},
+      async hasBlob() {return false;},
+      blobPath() {return '/unused';},
+    };
+    const options = { insecureRegistries: [host] };
+    await assert.rejects(pushImage(missingBlobStore, repository, options), /missing verified blob/);
+    await assert.rejects(pushImageByDigest(missingBlobStore, repository, image, options), /missing verified blob/);
+
+    const missingManifestStore = {
+      async list() {return [image];},
+      async find() {return image;},
+      async hasBlob(digest) {return digest !== image.manifestDigest;},
+      blobPath() {return '/unused';},
+    };
+    await assert.rejects(pushImage(missingManifestStore, repository, { ...options, tag: 'latest' }), /missing its verified manifest/);
+    await assert.rejects(pushImageByDigest(missingManifestStore, repository, image, options), /missing its verified manifest/);
+  } finally {
+    registry.close();
+    await once(registry, 'close');
+  }
+});
+
+test('Image pushes skip duplicate layer descriptors in tagged and digest pushes', async () => {
+  const registry = createServer((_request, response) => {response.writeHead(200).end();});
+  registry.listen(0, '127.0.0.1');
+  await once(registry, 'listening');
+  try {
+    const host = '127.0.0.1:' + registry.address().port;
+    const repository = host + '/example';
+    const sharedDigest = hash(Buffer.from('shared config and layer'));
+    const manifestDigest = hash(Buffer.from('manifest unavailable'));
+    const image = {
+      id: hash(Buffer.from('image')),
+      repoTags: [repository + ':latest'],
+      platform: { os: 'linux', architecture: 'amd64' },
+      manifestDigest,
+      manifest: { mediaType: manifestType, config: { mediaType: configType, digest: sharedDigest, size: 22 },
+        layers: [{ mediaType: 'application/vnd.oci.image.layer.v1.tar', digest: sharedDigest, size: 22 }] },
+    };
+    const store = {
+      async list() {return [image];},
+      async find() {return image;},
+      async hasBlob(digest) {return digest !== manifestDigest;},
+      blobPath() {return '/unused';},
+    };
+    const options = { insecureRegistries: [host] };
+    await assert.rejects(pushImage(store, repository, options), /missing its verified manifest/);
+    await assert.rejects(pushImageByDigest(store, repository, image, options), /missing its verified manifest/);
+  } finally {
+    registry.close();
+    await once(registry, 'close');
   }
 });
 

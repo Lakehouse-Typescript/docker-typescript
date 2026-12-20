@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createReadStream } from 'node:fs';
-import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { defaultEngineConfig } from '../dist/daemon/config.js';
+import { prepareContainerRootfs } from '../dist/containers/rootfs.js';
 import { buildImage } from '../dist/images/build.js';
+import { saveFilesystemImage } from '../dist/images/create.js';
 import { ImageStore } from '../dist/images/store.js';
 
 test('Failed build commands report output and release intermediate resources', async (t) => {
@@ -32,7 +34,10 @@ test('Failed build commands report output and release intermediate resources', a
         if (failure === 'cancel') {controller.abort();}
         return { Id: 'runner' };
       },
-      async start() {calls.push('start'); if (failure === 'start') {throw new Error('start failed');}},
+      async start() {
+        calls.push('start');
+        if (failure === 'start') {throw new Error('start failed');}
+      },
       async wait() {calls.push('wait'); return { StatusCode: 42 };},
       async logs() {calls.push('logs'); return Buffer.from('command output\n');},
       async kill() {calls.push('kill');},
@@ -52,4 +57,73 @@ test('Failed build commands report output and release intermediate resources', a
     if (failure === 'cancel') {assert.deepEqual(calls, ['create', 'remove']);}
   }
   assert.deepEqual((await readdir(images.dataRoot)).filter((name) => name.startsWith('.build-context-')), []);
+});
+
+test('RUN restores files supplied by the original image after container execution', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'docker-ts-build-run-restore-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const context = join(root, 'context');
+  await mkdir(context);
+  await writeFile(join(context, 'Dockerfile'), 'FROM scratch\n');
+  const archive = join(root, 'context.tar');
+  execFileSync('tar', ['-cf', archive, '-C', context, '.']);
+  const images = new ImageStore(join(root, 'data'));
+  await images.initialize();
+  const baseRoot = join(root, 'base');
+  await mkdir(join(baseRoot, 'etc'), { recursive: true });
+  await writeFile(join(baseRoot, 'etc', 'hosts'), 'original host mapping\n');
+  await saveFilesystemImage(images, { rootfsPath: baseRoot, platform: { os: 'linux', architecture: 'amd64' },
+    config: {}, tags: ['runtime-path-base:latest'], history: [], createdBy: 'runtime path base' });
+  const runnerRoot = join(root, 'runner');
+  await mkdir(join(runnerRoot, 'etc'), { recursive: true });
+  await writeFile(join(runnerRoot, 'etc', 'hosts'), 'runner host mapping\n');
+  const containers = {
+    containers: { async get() {return { rootfsPath: runnerRoot };} },
+    async create() {return { Id: 'runner' };},
+    async start() {},
+    async wait() {return { StatusCode: 0 };},
+    async logs() {return Buffer.alloc(0);},
+    async kill() {},
+    async remove() {},
+  };
+  const image = await buildImage(images, containers, defaultEngineConfig(), createReadStream(archive), {
+    dockerfile: 'Dockerfile', dockerfileContent: 'FROM runtime-path-base\nRUN true\n',
+    tags: [], quiet: true, buildArgs: {}, labels: {}, pull: false, noCache: true, forceRemoveIntermediateContainers: true,
+    onProgress() {},
+  });
+  const output = join(root, 'output');
+  await prepareContainerRootfs(images, image, output);
+  assert.equal(await readFile(join(output, 'etc', 'hosts'), 'utf8'), 'original host mapping\n');
+});
+
+test('RUN completes when an optional SSH cleanup reports an error', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'docker-ts-build-ssh-cleanup-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const context = join(root, 'context');
+  await mkdir(context);
+  await writeFile(join(context, 'Dockerfile'), 'FROM scratch\n');
+  const archive = join(root, 'context.tar');
+  execFileSync('tar', ['-cf', archive, '-C', context, '.']);
+  const images = new ImageStore(join(root, 'data'));
+  await images.initialize();
+  const runnerRootfs = join(root, 'runner-rootfs');
+  await mkdir(runnerRootfs);
+  const containers = {
+    containers: { async get() {return { rootfsPath: runnerRootfs };} },
+    async create() {return { Id: 'runner' };},
+    async start() {},
+    async wait() {return { StatusCode: 0 };},
+    async logs() {return Buffer.alloc(0);},
+    async kill() {},
+    async remove() {},
+  };
+  const buildSession = { async listenSshAgent() {return async () => {throw new Error('SSH cleanup failed');};} };
+
+  const image = await buildImage(images, containers, defaultEngineConfig(), createReadStream(archive), {
+    dockerfile: 'Dockerfile', dockerfileContent: 'FROM scratch\nRUN --mount=type=ssh,id=agent true\n',
+    tags: [], quiet: true, buildArgs: {}, labels: {}, pull: false, noCache: true,
+    forceRemoveIntermediateContainers: true, buildSession, onProgress() {},
+  });
+  assert.ok(image.id);
+  assert.deepEqual((await images.list()).map(({ id }) => id), [image.id]);
 });
