@@ -82,6 +82,29 @@ test('Swarm startup reports malformed persisted state and leaves it intact', asy
   await writeFile(path, original);
 });
 
+test('Swarm startup restores missing manager security material', async (t) => {
+  const { root, path } = await fixture(t);
+  const state = JSON.parse(await readFile(path, 'utf8'));
+  state.rootCACert = '';
+  state.rootCAKey = '';
+  state.managerCertificate = 'expired or malformed certificate';
+  await writeFile(path, JSON.stringify(state));
+
+  const restarted = new SwarmEngine(root, defaultEngineConfig());
+  await restarted.initialize();
+  const repaired = JSON.parse(await readFile(path, 'utf8'));
+  assert.match(repaired.rootCACert, /BEGIN CERTIFICATE/);
+  assert.match(repaired.rootCAKey, /BEGIN PRIVATE KEY/);
+  assert.match(repaired.workerJoinToken, /^SWMTKN-1-/);
+  assert.match(repaired.managerJoinToken, /^SWMTKN-1-/);
+  assert.match(repaired.managerCertificate, /BEGIN CERTIFICATE/);
+  assert.match(repaired.managerPrivateKey, /BEGIN PRIVATE KEY/);
+
+  const stableState = await readFile(path, 'utf8');
+  await restarted.initialize();
+  assert.equal(await readFile(path, 'utf8'), stableState);
+});
+
 test('Swarm node changes enforce versions and retain valid settings', async (t) => {
   const { swarm, nodeId } = await fixture(t);
   const node = await swarm.inspectNode(nodeId);

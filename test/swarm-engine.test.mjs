@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { defaultEngineConfig } from '../dist/daemon/config.js';
+import { createCertificateSigningRequest } from '../dist/swarm/certificates.js';
 import { SwarmEngine } from '../dist/swarm/engine.js';
 
 async function createSwarm(t, spec = {}) {
@@ -41,9 +42,14 @@ test('Swarm validates initialization and inactive operations', async (t) => {
     null,
     { ForceNewCluster: 'yes' },
     { ListenAddr: '[invalid]:2377' },
+    { AdvertiseAddr: 1 },
+    { AdvertiseAddr: '::1' },
     { AdvertiseAddr: '127.0.0.1:70000' },
+    { DataPathAddr: 1 },
+    { DataPathAddr: ' ' },
     { DataPathAddr: 'invalid address' },
     { DataPathPort: 100 },
+    { DataPathPort: 65536 },
     { SubnetSize: 30 },
     { DefaultAddrPool: ['not-a-cidr'] },
     { Spec: [] },
@@ -53,6 +59,182 @@ test('Swarm validates initialization and inactive operations', async (t) => {
   for (const body of [null, {}, { JoinToken: 'token', RemoteAddrs: [] }]) {
     await assert.rejects(swarm.join(body), { statusCode: 400 });
   }
+  const nodeId = await swarm.init({ AdvertiseAddr: '127.0.0.1:2377' });
+  assert.equal(typeof nodeId, 'string');
+  await assert.rejects(swarm.init({ AdvertiseAddr: '127.0.0.1:2377' }), { statusCode: 503 });
+  await assert.rejects(swarm.join({ JoinToken: 'token', RemoteAddrs: ['127.0.0.1:2377'] }), { statusCode: 503 });
+  const cluster = await swarm.inspect();
+  const updateOptions = { rotateWorkerToken: false, rotateManagerToken: false, rotateManagerUnlockKey: false };
+  await assert.rejects(swarm.update(cluster.Version.Index, null, updateOptions), { statusCode: 400 });
+  for (const spec of [
+    { ...cluster.Spec, Name: '' },
+    { ...cluster.Spec, Labels: { invalid: 1 } },
+    { ...cluster.Spec, EncryptionConfig: { AutoLockManagers: 'true' } },
+  ]) {
+    await assert.rejects(swarm.update(cluster.Version.Index, spec, updateOptions), { statusCode: 400 });
+  }
+
+  const racingSwarm = new SwarmEngine(root, defaultEngineConfig());
+  const readState = racingSwarm.readState.bind(racingSwarm);
+  let reads = 0;
+  racingSwarm.readState = async () => ++reads === 1 ? undefined : readState();
+  await assert.rejects(racingSwarm.init({ AdvertiseAddr: '127.0.0.1:2377' }), { statusCode: 503 });
+  assert.equal(reads, 2);
+});
+
+test('Swarm manager TLS state is repaired when its certificate expires', async (t) => {
+  const { swarm, root } = await createSwarm(t);
+  const statePath = join(root, 'swarm', 'state.json');
+  const state = JSON.parse(await readFile(statePath, 'utf8'));
+  state.managerCertificate = 'malformed certificate';
+  await writeFile(statePath, JSON.stringify(state));
+  const restarted = new SwarmEngine(root, defaultEngineConfig());
+  assert.equal(await restarted.renewManagerCertificateIfNeeded(), true);
+  assert.notEqual(JSON.parse(await readFile(statePath, 'utf8')).managerCertificate, 'malformed certificate');
+
+  const missingIdentity = JSON.parse(await readFile(statePath, 'utf8'));
+  delete missingIdentity.managerCertificate;
+  delete missingIdentity.managerPrivateKey;
+  await writeFile(statePath, JSON.stringify(missingIdentity));
+  const missing = new SwarmEngine(root, defaultEngineConfig());
+  await assert.rejects(missing.controlConfiguration(), { statusCode: 503 });
+});
+
+test('Swarm dispatcher skips malformed and empty task resource references', async (t) => {
+  const { swarm, root, nodeId } = await createSwarm(t);
+  const created = await swarm.createService(service('resource-references'));
+  await swarm.scheduleService(created.ID);
+  const path = join(root, 'swarm', 'state.json');
+  const state = JSON.parse(await readFile(path, 'utf8'));
+  state.tasks[0].spec.ContainerSpec.Secrets = 'malformed';
+  state.tasks[0].spec.ContainerSpec.Configs = [null, {}, { ConfigID: '', ConfigName: '' }];
+  await writeFile(path, JSON.stringify(state));
+
+  const restarted = new SwarmEngine(root, defaultEngineConfig());
+  const [assignment] = await restarted.dispatcherAssignments(nodeId);
+  assert.deepEqual(assignment.resources, []);
+});
+
+test('Swarm managers issue certificates and track node sessions by role', async (t) => {
+  const { swarm, root, nodeId } = await createSwarm(t);
+  const cluster = await swarm.inspect();
+  const managerConfig = await swarm.controlConfiguration();
+  assert.equal(managerConfig.nodeId, nodeId);
+  assert.equal(await swarm.workerControlConfiguration(), undefined);
+  await assert.rejects(swarm.updateWorkerIdentity('certificate', 'private key'), { statusCode: 503 });
+  assert.equal(await swarm.renewManagerCertificateIfNeeded(), false);
+
+  const workerRequest = await createCertificateSigningRequest();
+  await assert.rejects(swarm.issueNodeCertificate({ csr: workerRequest.csr, token: 'invalid', availability: 0 }), { statusCode: 400 });
+  await assert.rejects(swarm.issueNodeCertificate({ csr: workerRequest.csr, token: cluster.JoinTokens.Worker, availability: 3 }), { statusCode: 400 });
+  await assert.rejects(swarm.issueNodeCertificate({ csr: Buffer.from('invalid CSR'), token: cluster.JoinTokens.Worker, availability: 0 }), { statusCode: 400 });
+
+  const worker = await swarm.issueNodeCertificate({ csr: workerRequest.csr, token: cluster.JoinTokens.Worker, availability: 1 });
+  assert.equal(worker.role, 'worker');
+  const workerCertificate = await swarm.nodeCertificateStatus(worker.nodeId);
+  assert.equal(workerCertificate.certificate.role, 0);
+  assert.equal(Buffer.from(workerCertificate.certificate.csr).toString(), workerRequest.csr.toString());
+  assert.equal((await swarm.getRemoteNode(worker.nodeId)).role, 'worker');
+  const workerNode = await swarm.dispatcherNode(worker.nodeId, null, '192.0.2.5:2377');
+  assert.equal(workerNode.spec.availability, 1);
+  assert.deepEqual(workerNode.description, {});
+  await assert.rejects(swarm.issueNodeCertificate({ csr: workerRequest.csr, token: cluster.JoinTokens.Worker, availability: 0,
+    renewal: { nodeId: worker.nodeId, role: 'manager' } }), { statusCode: 400 });
+
+  const managerRequest = await createCertificateSigningRequest();
+  const manager = await swarm.issueNodeCertificate({ csr: managerRequest.csr, token: cluster.JoinTokens.Manager, availability: 2 });
+  assert.equal(manager.role, 'manager');
+  const managerCertificate = await swarm.nodeCertificateStatus(manager.nodeId);
+  assert.equal(managerCertificate.certificate.role, 1);
+  const managerNode = await swarm.dispatcherNode(manager.nodeId, { hostname: 'manager-two' }, '192.0.2.6:2377');
+  assert.equal(managerNode.role, 1);
+  assert.equal(managerNode.spec.availability, 2);
+  assert.equal(managerNode.spec.annotations.name, manager.nodeId);
+  await assert.rejects(swarm.nodeCertificateStatus('missing'), { statusCode: 404 });
+  await assert.rejects(swarm.dispatcherNode('missing', {}, ''), { statusCode: 404 });
+  await assert.rejects(swarm.registerNodeSession('missing', {}, ''), { statusCode: 404 });
+  assert.equal(await swarm.getRemoteNode('missing'), undefined);
+  await swarm.markNodeDisconnected('missing');
+  await swarm.markNodeDisconnected(manager.nodeId);
+
+  await swarm.registerNodeSession(manager.nodeId, { hostname: '  manager-two  ', platform: { os: 'linux' } }, '192.0.2.6:2377');
+  assert.equal((await swarm.inspectNode(manager.nodeId)).ManagerStatus.Reachability, 'reachable');
+  assert.equal((await swarm.dispatcherNode(manager.nodeId, undefined, '')).spec.annotations.name, 'manager-two');
+  await swarm.markNodeDisconnected(manager.nodeId);
+  let saved = JSON.parse(await readFile(join(root, 'swarm', 'state.json'), 'utf8'));
+  const downNode = saved.remoteNodes.find((node) => node.id === manager.nodeId);
+  assert.equal(downNode.status, 'down');
+  const downVersion = downNode.version;
+  await swarm.markNodeDisconnected(manager.nodeId);
+  saved = JSON.parse(await readFile(join(root, 'swarm', 'state.json'), 'utf8'));
+  assert.equal(saved.remoteNodes.find((node) => node.id === manager.nodeId).version, downVersion);
+
+  const renewalRequest = await createCertificateSigningRequest();
+  const renewed = await swarm.issueNodeCertificate({ csr: renewalRequest.csr, token: 'not-needed', availability: 0,
+    renewal: { nodeId: manager.nodeId, role: 'manager' } });
+  assert.deepEqual(renewed, manager);
+  assert.equal((await swarm.dispatcherNode(manager.nodeId, {}, '')).spec.availability, 2);
+
+  const workerState = JSON.parse(await readFile(join(root, 'swarm', 'state.json'), 'utf8'));
+  workerState.node.spec.Role = 'worker';
+  workerState.nodeCertificate = renewalRequest.csr.toString();
+  workerState.nodePrivateKey = renewalRequest.privateKey;
+  workerState.remoteAddrs = ['192.0.2.1:2377'];
+  await writeFile(join(root, 'swarm', 'state.json'), JSON.stringify(workerState));
+  const workerSwarm = new SwarmEngine(root, defaultEngineConfig());
+  assert.equal(await workerSwarm.controlConfiguration(), undefined);
+  assert.equal((await workerSwarm.workerControlConfiguration()).nodeId, nodeId);
+  assert.equal((await workerSwarm.workerControlConfiguration()).remoteAddrs[0], '192.0.2.1:2377');
+  assert.equal(await workerSwarm.renewManagerCertificateIfNeeded(), false);
+  await assert.rejects(workerSwarm.issueNodeCertificate({ csr: workerRequest.csr, token: '', availability: 0 }), { statusCode: 503 });
+  await workerSwarm.updateWorkerIdentity('replacement certificate', 'replacement key');
+  assert.equal((await workerSwarm.workerControlConfiguration()).certificate, 'replacement certificate');
+
+  workerState.nodeCertificate = undefined;
+  workerState.nodePrivateKey = undefined;
+  workerState.rootCACert = '';
+  workerState.remoteAddrs = [];
+  await writeFile(join(root, 'swarm', 'state.json'), JSON.stringify(workerState));
+  const workerWithoutIdentity = new SwarmEngine(root, defaultEngineConfig());
+  await assert.rejects(workerWithoutIdentity.workerControlConfiguration(), { statusCode: 503 });
+});
+
+test('Removing an active worker fails its assigned tasks only when forced', async (t) => {
+  const { swarm } = await createSwarm(t);
+  const cluster = await swarm.inspect();
+  const request = await createCertificateSigningRequest();
+  const worker = await swarm.issueNodeCertificate({ csr: request.csr, token: cluster.JoinTokens.Worker, availability: 0 });
+  await swarm.registerNodeSession(worker.nodeId, { hostname: 'worker' }, '192.0.2.20:2377');
+  const { ID: serviceId } = await swarm.createService(service('worker-task'));
+  const [task] = await swarm.scheduleService(serviceId);
+  await swarm.inspect();
+  const storedTask = swarm.unlockedState.tasks.find((item) => item.id === task.ID);
+  storedTask.nodeId = worker.nodeId;
+  storedTask.status.State = 'starting';
+
+  await assert.rejects(swarm.removeNode(worker.nodeId, false), { statusCode: 409 });
+  await swarm.removeNode(worker.nodeId, true);
+  assert.equal((await swarm.inspectTask(task.ID)).Status.State, 'failed');
+  assert.equal((await swarm.getRemoteNode(worker.nodeId)), undefined);
+});
+
+test('Swarm inspection rejects ambiguous service, task and resource prefixes', async (t) => {
+  const { swarm } = await createSwarm(t);
+  const { ID: serviceId } = await swarm.createService(service('first'));
+  await swarm.createService(service('second'));
+  const [firstTask, secondTask] = await swarm.scheduleService(serviceId);
+  const secret = Buffer.from('data').toString('base64');
+  const { Id: secretId } = await swarm.createSecret({ Name: 'first-secret', Data: secret });
+  await swarm.createSecret({ Name: 'second-secret', Data: secret });
+  await swarm.inspect();
+  const state = swarm.unlockedState;
+  state.services.find((item) => item.spec.Name === 'second').id = serviceId + '-second';
+  state.tasks.find((item) => item.id === secondTask.ID).id = firstTask.ID + '-second';
+  state.secrets.find((item) => item.spec.Name === 'second-secret').id = secretId + '-second';
+
+  await assert.rejects(swarm.inspectService(serviceId.slice(0, 8)), { statusCode: 409 });
+  await assert.rejects(swarm.inspectTask(firstTask.ID.slice(0, 8)), { statusCode: 409 });
+  await assert.rejects(swarm.inspectSecret(secretId.slice(0, 8)), { statusCode: 409 });
 });
 
 test('Swarm resources retain their data and protect service references', async (t) => {
@@ -63,15 +245,21 @@ test('Swarm resources retain their data and protect service references', async (
     (value) => swarm.createConfig(value),
   ]) {
     for (const value of [
+      null,
       { Name: 'empty' },
       { Name: 'invalid.', Data: data },
       { Name: '_invalid', Data: data },
       { Name: 'invalid', Data: 'not base64!' },
       { Name: 'invalid', Data: data, Labels: { bad: 1 } },
+      { Name: 'invalid', Data: data, Templating: { Name: '', Options: {} } },
+      { Name: 'invalid', Data: data, Templating: { Name: 'template', Options: { key: 1 } } },
     ]) {
       await assert.rejects(create(value), { statusCode: 400 });
     }
   }
+  await assert.rejects(swarm.createSecret({ Name: 'driver-data', Data: data, Driver: { Name: 'external' } }), { statusCode: 400 });
+  const { Id: externalSecretId } = await swarm.createSecret({ Name: 'external', Driver: { Name: 'external', Options: {} } });
+  await assert.rejects(swarm.secretData(externalSecretId), { statusCode: 501 });
   await assert.rejects(swarm.createSecret({ Name: 'large', Data: Buffer.alloc(500 * 1024).toString('base64') }), { statusCode: 400 });
   await assert.rejects(swarm.createConfig({ Name: 'large', Data: Buffer.alloc(1000 * 1024).toString('base64') }), { statusCode: 400 });
   const { Id: secretId } = await swarm.createSecret({ Name: 'token', Data: data, Labels: { env: 'dev' } });
@@ -90,6 +278,10 @@ test('Swarm resources retain their data and protect service references', async (
   assert.equal((await swarm.listConfigs({ name: ['sett'] })).length, 1);
   await assert.rejects(swarm.listConfigs({ unknown: ['x'] }), { statusCode: 400 });
   await assert.rejects(swarm.updateSecret(secretId, 0, { Labels: {} }), { statusCode: 409 });
+  await assert.rejects(swarm.updateSecret(secretId, secret.Version.Index, null), { statusCode: 400 });
+  await assert.rejects(swarm.updateSecret(secretId, secret.Version.Index, { Data: data }), { statusCode: 400 });
+  await assert.rejects(swarm.updateConfig(configId, config.Version.Index, null), { statusCode: 400 });
+  await assert.rejects(swarm.updateConfig(configId, config.Version.Index - 1, { Labels: {} }), { statusCode: 409 });
   await assert.rejects(swarm.updateConfig(configId, config.Version.Index, { Data: 'YQ==' }), { statusCode: 400 });
   await swarm.updateSecret(secretId, secret.Version.Index, { Labels: { env: 'prod' } });
   await swarm.updateConfig(configId, config.Version.Index, { Labels: { env: 'prod' } });
@@ -103,12 +295,18 @@ test('Swarm resources retain their data and protect service references', async (
   await assert.rejects(swarm.createService(service('missing', { Configs: [{ ConfigID: 'missing', ConfigName: 'settings' }] })), { statusCode: 400 });
   await assert.rejects(swarm.createService(service('invalid', { Secrets: [{}] })), { statusCode: 400 });
   const { ID: serviceId } = await swarm.createService(service('app', references));
+  await assert.rejects(swarm.createService(service('app')), { statusCode: 409 });
+  const { ID: otherServiceId } = await swarm.createService(service('other'));
+  const otherService = await swarm.inspectService(otherServiceId);
+  await assert.rejects(swarm.updateService(otherServiceId, otherService.Version.Index, service('app'), false), { statusCode: 409 });
+  await swarm.removeService(otherServiceId);
   await assert.rejects(swarm.removeSecret(secretId), { statusCode: 409 });
   await assert.rejects(swarm.removeConfig(configId), { statusCode: 400 });
   const inspected = await swarm.inspectService(serviceId);
   await swarm.updateService(serviceId, inspected.Version.Index, service('app'), false);
   await swarm.removeSecret(secretId);
   await swarm.removeConfig(configId);
+  await swarm.removeSecret(externalSecretId);
   const updated = await swarm.inspectService(serviceId);
   await assert.rejects(swarm.updateService(serviceId, updated.Version.Index, {}, true), { statusCode: 400 });
   await swarm.removeService(serviceId);
@@ -176,6 +374,31 @@ test('Swarm jobs respect concurrency and completed slots', async (t) => {
   assert.equal((await swarm.reconcileTasks()).length, 0);
 });
 
+test('Swarm reconciliation honors non-retry policies and skips excessive job concurrency', async (t) => {
+  const { swarm, nodeId } = await createSwarm(t);
+  const noRestart = await swarm.createService({
+    ...service('no-restart'),
+    TaskTemplate: { ...service('no-restart').TaskTemplate, RestartPolicy: { Condition: 'none', Delay: 0 } },
+    Mode: { Replicated: { Replicas: 1 } },
+  });
+  const [first] = await swarm.reconcileTasks();
+  await swarm.updateTaskRuntime(first.ID, { state: 'failed', message: 'failed', exitCode: 1 }, nodeId);
+  assert.deepEqual(await swarm.reconcileTasks(Date.now() + 1000), []);
+
+  const onFailure = await swarm.createService({
+    ...service('clean-exit'),
+    TaskTemplate: { ...service('clean-exit').TaskTemplate, RestartPolicy: { Condition: 'on-failure', Delay: 0 } },
+    Mode: { Replicated: { Replicas: 1 } },
+  });
+  const [second] = await swarm.scheduleService(onFailure.ID);
+  await swarm.updateTaskRuntime(second.ID, { state: 'failed', message: 'clean failure', exitCode: 0 }, nodeId);
+  assert.deepEqual(await swarm.reconcileTasks(Date.now() + 1000), []);
+  assert.equal(typeof noRestart.ID, 'string');
+
+  await swarm.createService({ ...service('excessive-job'), Mode: { ReplicatedJob: { MaxConcurrent: 1001, TotalCompletions: 0 } } });
+  assert.deepEqual(await swarm.reconcileTasks(), []);
+});
+
 test('Swarm auto-lock persists and unlocks the manager state', async (t) => {
   const { swarm, root } = await createSwarm(t, { EncryptionConfig: { AutoLockManagers: true } });
   const { UnlockKey } = await swarm.unlockKey();
@@ -196,7 +419,9 @@ test('Swarm auto-lock persists and unlocks the manager state', async (t) => {
 
 test('Service specifications validate runtime, scheduling, networking and restart settings', async (t) => {
   const { swarm } = await createSwarm(t);
-  const base = { Name: 'app', TaskTemplate: { ContainerSpec: { Image: 'example' } } };
+  const base = { Name: 'app', TaskTemplate: {
+    ContainerSpec: { Image: 'example', Labels: { role: 'api' } }, Networks: [],
+  } };
   const template = (value) => ({ ...base, TaskTemplate: value });
   const invalid = [
     [null, 400], [{ ...base, Name: '' }, 400], [{ ...base, Labels: { bad: 1 } }, 400],
@@ -212,7 +437,7 @@ test('Service specifications validate runtime, scheduling, networking and restar
       [template({ ContainerSpec: { Image: 'example', [field]: [1] } }), 400]),
     ...[null, { Condition: 'bad' }, { Delay: -1 }, { MaxAttempts: 1.5 }, { Window: '1' }].map((policy) =>
       [template({ ContainerSpec: { Image: 'example' }, RestartPolicy: policy }), 400]),
-    ...[null, {}, { Replicated: {}, Global: {} }, { Replicated: { Replicas: -1 } },
+    ...[null, {}, { Replicated: {}, Global: {} }, { Replicated: null }, { Replicated: { Replicas: -1 } },
       { Replicated: { Replicas: 1001 } }, { ReplicatedJob: { MaxConcurrent: 0 } },
       { ReplicatedJob: { TotalCompletions: -1 } }].map((Mode) => [{ ...base, Mode }, 400]),
     ...[null, { Mode: 'bad' }, { Mode: 'dnsrr', Ports: [{ TargetPort: 80 }] }, { Ports: [null] },
@@ -233,6 +458,8 @@ test('Service specifications validate runtime, scheduling, networking and restar
   const { ID } = await swarm.createService({ ...base, Networks: [{ Target: ' host ' }], Mode: { ReplicatedJob: {} } });
   const inspected = await swarm.inspectService(ID);
   assert.equal(inspected.Spec.Networks[0].Target, 'host');
+  assert.deepEqual(inspected.Spec.TaskTemplate.ContainerSpec.Labels, { role: 'api' });
+  assert.deepEqual(inspected.Spec.TaskTemplate.Networks, []);
   assert.deepEqual(inspected.Spec.Mode.ReplicatedJob, { MaxConcurrent: 1, TotalCompletions: 1 });
   await assert.rejects(swarm.updateService(ID, inspected.Version.Index, {}, true), { statusCode: 400 });
 });

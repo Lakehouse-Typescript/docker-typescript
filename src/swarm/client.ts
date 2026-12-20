@@ -108,6 +108,13 @@ export async function renewWorkerCertificate(configuration: Readonly<{
 }>): Promise<Readonly<{ certificate: string; privateKey: string }>> {
   const remoteAddress = configuration.remoteAddrs[0];
   if (!remoteAddress) {throw new ImageEngineError(503, 'No swarm manager address is available for certificate renewal');}
+  let currentCertificate: X509Certificate;
+  try {currentCertificate = new X509Certificate(configuration.certificate);}
+  catch (error) {throw new ImageEngineError(400, 'The worker certificate is invalid', { cause: error });}
+  if (certificateField(currentCertificate.subject, 'CN') !== configuration.nodeId
+    || certificateField(currentCertificate.subject, 'OU') !== 'swarm-worker') {
+    throw new ImageEngineError(400, 'The worker certificate does not match the configured node identity');
+  }
   const nodeCAService = (swarmKitApi.docker.swarmkit.v1 as unknown as Record<string, unknown>).NodeCA as unknown as new (
     address: string,
     credentials: ChannelCredentials,

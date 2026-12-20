@@ -47,6 +47,7 @@ test('Assigned resources render nested templates and retain file ownership', asy
     { ConfigName: 'nested', File: { Name: 'nested' } },
   ];
   envelope.resources = [
+    { kind: 'config', reference: 'malformed', data: 4 },
     resource('secret', 's', 'token', 'value'),
     resource('config', 'c1', 'settings', '{{env "MODE"}}:{{secret "token"}}:{{config "nested"}}:{{.Node.Hostname}}', 'golang'),
     resource('config', 'nested', 'nested', '{{.Service.Name}}', 'golang'),
@@ -61,7 +62,7 @@ test('Assigned resources render nested templates and retain file ownership', asy
     assert.deepEqual(options.swarmFileMounts[0], { source: mounts[0].Source, kind: 'secret', mode: 0o400, uid: '123', gid: '456' });
     return { Id: 'container', Warnings: [] };
   };
-  assert.equal(await start(envelope), 'container');
+  assert.equal(await start(envelope), 'container', JSON.stringify(reports));
   assert.equal(reports.at(-1).state, 'running');
   await rm(directory, { recursive: true, force: true });
   assert.ok(directory.startsWith(swarmFileDirectoryPrefix(root)));
@@ -70,6 +71,7 @@ test('Assigned resources render nested templates and retain file ownership', asy
 test('Assigned resource errors reject the task and clean temporary files', async (t) => {
   const { root, reports, containers, envelope, start } = await fixture(t);
   const prefix = swarmFileDirectoryPrefix(root).split('/').at(-1);
+  const resources = [resource('secret', 's', 'token', 'value'), resource('config', 'c', 'settings', 'value')];
   const cases = [
     [{ Secrets: 'bad' }, [], /must be an array/],
     [{ Secrets: [null] }, [], /reference must be an object/],
@@ -77,6 +79,7 @@ test('Assigned resource errors reject the task and clean temporary files', async
     [{ Secrets: [{}] }, [], /reference requires/],
     [{ Secrets: [{ SecretID: 's', File: 'bad' }] }],
     [{ Secrets: [{ SecretID: 's', File: { Name: '../bad' } }] }],
+    [{ Secrets: [{ SecretID: 's', File: { Name: '/' } }] }, [resource('secret', 's', 'token', 'value')], /target must name an absolute file path/],
     [{ Secrets: [{ SecretID: 's', File: { Mode: 0o10000 } }] }],
     [{ Secrets: [{ SecretID: 's', File: { UID: 1 } }] }],
     [{ Configs: [{ ConfigID: 'c' }] }, [resource('config', 'c', 'settings', 'x', 'unknown')], /unsupported Swarm template driver/],
@@ -85,7 +88,6 @@ test('Assigned resource errors reject the task and clean temporary files', async
     [{ Configs: [{ ConfigID: 'c', File: { Name: 'settings' } }] },
       [resource('config', 'c', 'settings', '{{secret "missing"}}', 'golang')], /secret target missing not found/],
   ];
-  const resources = [resource('secret', 's', 'token', 'value'), resource('config', 'c', 'settings', 'value')];
   for (const [spec, assigned, expected] of cases) {
     reports.length = 0;
     const value = structuredClone(envelope);

@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { defaultEngineConfig } from '../dist/daemon/config.js';
-import { resumeSwarmTasks } from '../dist/daemon/routes.js';
+import { resumeSwarmTasks, startSwarmTaskReconciler } from '../dist/daemon/routes.js';
 import { EngineEventBus } from '../dist/engine/events.js';
 import { ImageEngineError } from '../dist/images/errors.js';
 
@@ -73,4 +74,92 @@ test('Swarm startup restores ingress and propagates unexpected recovery errors',
   await assert.rejects(resumeSwarmTasks(defaultEngineConfig(), {}, containers, swarm, {}), /unavailable/);
   swarm.info = async () => ({ cluster: null });
   await resumeSwarmTasks(defaultEngineConfig(), {}, containers, swarm, {});
+});
+
+test('Swarm task reconciliation handles missing clusters, releases stale plugin tasks and stops', async (t) => {
+  const callbacks = [];
+  t.mock.method(globalThis, 'setInterval', (callback) => {
+    callbacks.push(callback);
+    return { unref() {} };
+  });
+  t.mock.method(globalThis, 'clearInterval', () => {});
+
+  let inactiveCalls = 0;
+  const stopInactive = startSwarmTaskReconciler(defaultEngineConfig(), {}, {}, {
+    async info() {inactiveCalls++; return {};},
+  }, {});
+  callbacks[0]();
+  await delay(0);
+  stopInactive();
+  assert.equal(inactiveCalls, 1);
+
+  let reconciliations = 0;
+  let taskReads = 0;
+  const released = new Promise((resolve) => {
+    const stopActive = startSwarmTaskReconciler(defaultEngineConfig(), {}, {
+      async listNetworks() {return [];},
+      async updateSwarmNetworkDnsRecords() {},
+      async refreshSwarmNetworkRoutes() {},
+    }, {
+      async info() {return { cluster: {}, swarm: { NodeID: 'node', ControlAvailable: true } };},
+      async listTasks() {taskReads++; return [];},
+      async reconcileTasks() {reconciliations++;},
+      async dispatcherNetworkReservations() {return {};},
+      async dispatcherNetworkDnsRecords() {return [];},
+      async dispatcherNetworkRoutingTargets() {return {};},
+    }, {
+      async releaseStaleSwarmTasks(ids) {resolve(ids);},
+    });
+    callbacks[1]();
+    stopActive();
+  });
+  assert.deepEqual(await released, []);
+  assert.equal(reconciliations, 1);
+  assert.equal(taskReads, 3);
+});
+
+test('Swarm reconciliation skips overlapping ticks and keeps active plugin tasks', async (t) => {
+  const callbacks = [];
+  t.mock.method(globalThis, 'setInterval', (callback) => {
+    callbacks.push(callback);
+    return { unref() {} };
+  });
+  t.mock.method(globalThis, 'clearInterval', () => {});
+  let resolveInfo;
+  let infoCalls = 0;
+  let activeIds;
+  let releaseTasks;
+  const released = new Promise((resolve) => {releaseTasks = resolve;});
+  const task = { ID: 'plugin-task', NodeID: 'node', ServiceID: 'service', DesiredState: 'running',
+    Status: { State: 'assigned' }, Spec: { Runtime: 'plugin', PluginSpec: {} } };
+  const swarm = {
+    async info() {
+      infoCalls++;
+      if (infoCalls === 1) {return new Promise((resolve) => {resolveInfo = () => resolve({ cluster: {}, swarm: { NodeID: 'node', ControlAvailable: true } });});}
+      return { cluster: {}, swarm: { NodeID: 'node', ControlAvailable: true } };
+    },
+    async listTasks() {return [task];},
+    async reconcileTasks() {},
+    async inspectService() {return { Spec: { TaskTemplate: { Runtime: 'plugin', PluginSpec: {} } } };},
+    async claimTask() {return false;},
+    async dispatcherNetworkReservations() {return {};},
+    async dispatcherNetworkDnsRecords() {return [];},
+    async dispatcherNetworkRoutingTargets() {return {};},
+  };
+  const containers = {
+    async listNetworks() {return [];},
+    async updateSwarmNetworkDnsRecords() {},
+    async refreshSwarmNetworkRoutes() {},
+  };
+  const stop = startSwarmTaskReconciler(defaultEngineConfig(), {}, containers, swarm, {
+    async releaseStaleSwarmTasks(ids) {activeIds = ids; releaseTasks();},
+  });
+  callbacks[0]();
+  callbacks[0]();
+  assert.equal(infoCalls, 1);
+  resolveInfo();
+  await released;
+  await delay(0);
+  stop();
+  assert.deepEqual(activeIds, ['plugin-task']);
 });

@@ -15,6 +15,7 @@ test('Swarm templates expand task, node, service and payload values', () => {
   }), 'env-A/secret-B/config-C');
   assert.equal(expandSwarmTemplate('{{if .Node.Platform.OS}}{{.Node.Platform.OS}}{{end}}', context), 'linux');
   assert.throws(() => expandSwarmTemplate('{{.Unknown}}', context));
+  assert.throws(() => expandSwarmTemplate('{{join}}', context), /join requires a separator/);
   assert.throws(() => expandSwarmTemplate('{{env "A"}}', context));
   const global = swarmTemplateContext({ NodeID: 'node', Slot: 0 }, {}, {});
   assert.equal(global.Task.Slot, 'node');

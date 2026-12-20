@@ -130,6 +130,102 @@ test('Network reservations report exhausted address pools', async (t) => {
   assert.equal(reserved[network.Id].IPv4Address, '172.28.62.2');
 });
 
+test('Swarm network pools validate prefix boundaries and normalize mapped IPv6 addresses', async (t) => {
+  const { swarm } = await fixture(t);
+  const { ID } = await swarm.createService(service('prefixes'));
+  const withPool = (subnet, extra = {}, id = network.Id) => ({ ...network, Id: id, IPAM: { Config: [{ Subnet: subnet, ...extra }] } });
+
+  const ipv4Boundary = await swarm.reserveServiceNetworkVirtualIPs(ID, [withPool('172.28.63.0/31')]);
+  assert.equal(ipv4Boundary[network.Id].IPv4PrefixLength, 31);
+  await assert.rejects(swarm.reserveServiceNetworkVirtualIPs(ID, [withPool('fd42:63::/128')]), { statusCode: 400 });
+  await assert.rejects(swarm.reserveServiceNetworkVirtualIPs(ID, [withPool('fd42:64::/64', {
+    IPRange: 'fd42:64::/129',
+  })]), { statusCode: 400 });
+
+  const mapped = withPool('fd42:65::/64', { Gateway: '::ffff:192.0.2.1',
+    AuxiliaryAddresses: { first: '::ffff:192.0.2.2' } });
+  const mappedResult = await swarm.reserveServiceNetworkVirtualIPs(ID, [mapped]);
+  assert.equal(mappedResult[network.Id].IPv6Address, 'fd42:65::1');
+
+  const fullGroups = withPool('2001:db8:1:2:3:4:5:6/127', {}, 'full-groups-network');
+  const fullResult = await swarm.reserveServiceNetworkVirtualIPs(ID, [fullGroups]);
+  assert.equal(fullResult[fullGroups.Id].IPv6Address, '2001:db8:1:2:3:4:5:6');
+});
+
+test('Task address reservations validate previous addresses against narrow pools', async (t) => {
+  const { swarm } = await fixture(t);
+  const { ID } = await swarm.createService(service('narrow-pools'));
+  const [task] = await swarm.scheduleService(ID);
+  const state = swarm.unlockedState;
+  state.tasks.find((candidate) => candidate.id === task.ID).networkReservations = {
+    'narrow-v4': { IPv4Address: '172.28.63.1', IPv4Addresses: ['172.28.63.1'] },
+    'narrow-v6': { IPv6Address: 'fd42:66::1', IPv6Addresses: ['fd42:66::1'] },
+  };
+  const networks = [
+    { Id: 'narrow-v4', Name: 'narrow-v4', Scope: 'swarm', Driver: 'overlay',
+      IPAM: { Config: [{ Subnet: '172.28.63.0/31' }] } },
+    { Id: 'narrow-v6', Name: 'narrow-v6', Scope: 'swarm', Driver: 'overlay',
+      IPAM: { Config: [{ Subnet: 'fd42:66::1/128' }] } },
+  ];
+  const reserved = await swarm.reserveTaskNetworkAddresses(task.ID, networks);
+  assert.equal(reserved['narrow-v4'].IPv4Address, '172.28.63.0');
+  assert.equal(reserved['narrow-v6'].IPv6Address, 'fd42:66::1');
+});
+
+test('Swarm reservations ignore malformed pool and attachment entries and reject invalid IPv6 gateways', async (t) => {
+  const { swarm, nodeId } = await fixture(t);
+  const { ID } = await swarm.createService(service('malformed-network-data'));
+  const [task] = await swarm.scheduleService(ID);
+  await swarm.updateTaskRuntime(task.ID, { state: 'running', message: 'started', networksAttachments: [{
+    Network: { ID: 'mixed-pool' },
+    Addresses: [null, 7, '172.28.70.9/24', 'not-an-address'],
+  }] }, nodeId);
+
+  const mixed = { Id: 'mixed-pool', Name: 'mixed-pool', Scope: 'swarm', Driver: 'overlay', IPAM: { Config: [
+    null, 'invalid', {}, { Subnet: 'not-a-cidr' }, { Subnet: '172.28.70.0/24', Gateway: '172.28.70.1' },
+  ] } };
+  const reserved = await swarm.reserveTaskNetworkAddresses(task.ID, [mixed]);
+  assert.equal(reserved['mixed-pool'].IPv4Address, '172.28.70.9');
+
+  const invalidGateway = { Id: 'invalid-v6-gateway', Name: 'invalid-v6-gateway', Scope: 'swarm', Driver: 'overlay',
+    IPAM: { Config: [{ Subnet: 'fd42:70::/64', Gateway: 'not-an-ipv6-address' }] } };
+  await assert.rejects(swarm.reserveServiceNetworkVirtualIPs(ID, [invalidGateway]), { statusCode: 400 });
+});
+
+test('Swarm DNS records skip stale services and malformed network aliases', async (t) => {
+  const { root, swarm, nodeId } = await fixture(t);
+  const { ID: webId } = await swarm.createService(service('web'));
+  const { ID: directId } = await swarm.createService(service('direct', { Mode: 'dnsrr' }));
+  const [task] = await swarm.scheduleService(webId);
+  await swarm.updateTaskRuntime(task.ID, { state: 'running', message: 'started', networksAttachments: [{
+    Network: { ID: network.Id, Name: network.Name }, Addresses: ['172.28.60.20/24', 'invalid'],
+  }] }, nodeId);
+
+  await swarm.inspect();
+  const state = swarm.unlockedState;
+  const web = state.services.find((item) => item.id === webId);
+  web.networkVirtualIPs = {
+    [network.Id]: { IPv4Address: '172.28.60.21', IPv6Address: ' ' },
+    '': { IPv4Address: '192.0.2.10' },
+  };
+  const direct = state.services.find((item) => item.id === directId);
+  direct.networkVirtualIPs = { [network.Id]: { IPv4Address: '172.28.60.99' } };
+  const running = state.tasks.find((item) => item.id === task.ID);
+  running.spec.Networks = [null,
+    { Target: 'other-network', Aliases: ['ignored'] },
+    { Target: network.Id, Aliases: [null, 'api', 'web.local.'] },
+  ];
+  state.tasks.push({ ...running, id: 'task-with-missing-service', serviceId: 'removed-service' });
+
+  const records = await swarm.dispatcherNetworkDnsRecords();
+  assert.deepEqual(records.find((item) => item.name === 'web').ipv4, ['172.28.60.21']);
+  assert.deepEqual(records.find((item) => item.name === 'api').ipv4, ['172.28.60.21']);
+  assert.deepEqual(records.find((item) => item.name === 'web.local').ipv4, ['172.28.60.21']);
+  assert.deepEqual(records.find((item) => item.name === 'tasks.web').ipv4, ['172.28.60.20']);
+  assert.equal(records.some((item) => item.name === 'direct'), false);
+  assert.equal(records.some((item) => item.name === 'ignored'), false);
+});
+
 test('Swarm preserves persisted network state when invalid reservations prevent recovery', async (t) => {
   const { root, swarm } = await fixture(t);
   const { ID } = await swarm.createService(service('web'));
