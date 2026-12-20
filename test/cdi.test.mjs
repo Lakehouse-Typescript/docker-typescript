@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -68,6 +68,9 @@ test('CDI rejects malformed requests and unavailable devices', async (t) => {
   }
   await assert.rejects(discoverCdiDevices(['relative']), { statusCode: 500 });
   await assert.rejects(discoverCdiDevices([root + '/../other']), { statusCode: 500 });
+  const loop = join(root, 'loop');
+  await symlink('loop', loop);
+  await assert.rejects(discoverCdiDevices([loop]), { statusCode: 500 });
   assert.deepEqual(await discoverCdiDevices([join(root, 'gpu.yaml')]), []);
 });
 
@@ -96,6 +99,35 @@ test('CDI validates specifications, versions and edits', async (t) => {
   await assert.rejects(discoverCdiDevices([root]), /duplicate CDI device ID/);
 });
 
+test('CDI edit fields enforce their specification versions and value types', async (t) => {
+  const root = await directory(t);
+  const path = join(root, 'spec.json');
+  const rule = { type: 'c', major: 1, minor: 3, permissions: 'rw' };
+  const hostDevice = { path: '/dev/example', hostPath: '/dev/null' };
+  const invalid = [
+    [{ cdiVersion: '0.5.0', annotations: { owner: 'test' } }, /annotations requires CDI version 0.6.0/],
+    [{ cdiVersion: '0.5.0', devices: [{ name: 'one', annotations: { owner: 'test' } }] }, /device annotations requires CDI version 0.6.0/],
+    [{ cdiVersion: '0.4.0', containerEdits: { deviceNodes: [hostDevice] } }, /deviceNodes.hostPath requires CDI version 0.5.0/],
+    [{ cdiVersion: '1.0.0', containerEdits: { netDevices: [{ hostInterfaceName: 'eth0', name: 'eth1' }] } }, /netDevices requires CDI version 1.1.0/],
+    [{ cdiVersion: '1.1.0', containerEdits: { deviceCgroupRules: [rule] } }, /deviceCgroupRules requires CDI version 1.2.0/],
+    [{ cdiVersion: '0.6.0', containerEdits: { additionalGids: [42] } }, /additionalGids requires CDI version 0.7.0/],
+    [{ cdiVersion: '0.6.0', containerEdits: { intelRdt: {} } }, /intelRdt requires CDI version 0.7.0/],
+    [{ containerEdits: { hooks: [{ hookName: 'prestart', path: '/bin/true', args: [1] }] } }, /hooks.args must be an array of strings/],
+    [{ containerEdits: { hooks: [{ hookName: 'prestart', path: '/bin/true', env: ['INVALID'] }] } }, /invalid environment variable/],
+    [{ containerEdits: { hooks: [{ hookName: 'prestart', path: '/bin/true', timeout: 0 }] } }, /timeout must be a positive integer/],
+    [{ containerEdits: { intelRdt: { closID: 1 } } }, /intelRdt.closID must be a string/],
+    [{ containerEdits: { intelRdt: { enableMonitoring: 'yes' } } }, /intelRdt.enableMonitoring must be a boolean/],
+    [{ containerEdits: { deviceCgroupRules: [{ type: 'c', major: 0, minor: 1 }] } }, /require valid major and minor numbers/],
+  ];
+  for (const [changes, error] of invalid) {
+    const value = { ...spec(), ...changes,
+      devices: changes.devices ?? spec().devices,
+      containerEdits: changes.containerEdits ?? spec().containerEdits };
+    await writeFile(path, JSON.stringify(value));
+    await assert.rejects(discoverCdiDevices([root]), error, JSON.stringify(changes));
+  }
+});
+
 test('CDI validates device nodes and environment during selection', async (t) => {
   const root = await directory(t);
   const path = join(root, 'spec.json');
@@ -106,15 +138,22 @@ test('CDI validates device nodes and environment during selection', async (t) =>
     { deviceNodes: [{ path: '/dev/a', hostPath: 'relative' }] },
     { deviceNodes: [{ path: '/dev/a', type: 'invalid' }] },
     { deviceNodes: [{ path: '/dev/a', type: 'c', major: -1, minor: 3 }] },
+    { deviceNodes: [{ path: '/dev/a', type: 'c', major: 1, minor: 3, uid: 2 ** 32 }] },
     { deviceNodes: [{ path: '/dev/a', type: 'c', major: 1, minor: 3, fileMode: '999' }] },
     { deviceNodes: [{ path: '/dev/a', type: 'c', major: 1, minor: 3, permissions: 'rr' }] },
     { deviceNodes: [{ path: '/dev/a', hostPath: join(root, 'missing') }] },
     { deviceNodes: [{ path: '/dev/a', hostPath: path }] },
+    { deviceNodes: [{ path: '/dev/a', hostPath: path, type: 'c' }] },
+    { deviceNodes: [{ path: '/dev/a', hostPath: path, type: 'b' }] },
+    { deviceCgroupRules: [{ type: 'c', major: 1, minor: -2 }] },
+    { mounts: [{ hostPath: '/host', containerPath: '/dest', options: [1] }] },
   ];
   for (const edits of invalidEdits) {
     await writeFile(path, JSON.stringify(spec({}, edits)));
-    await assert.rejects(resolveCdiDeviceRequests(request('example.com/gpu=one'), [root]), { statusCode: 500 });
+    await assert.rejects(resolveCdiDeviceRequests(request('example.com/gpu=one'), [root]), { statusCode: 500 }, JSON.stringify(edits));
   }
+  await writeFile(path, JSON.stringify(spec({ additionalGids: [2 ** 32] })));
+  await assert.rejects(resolveCdiDeviceRequests(request('example.com/gpu=one'), [root]), /additionalGids entries must be unsigned 32-bit integers/);
   if (process.platform === 'linux') {
     await writeFile(path, JSON.stringify(spec({}, { deviceNodes: [{ path: '/dev/null' }] })));
     const { devices } = await resolveCdiDeviceRequests(request('example.com/gpu=one'), [root]);
@@ -122,4 +161,55 @@ test('CDI validates device nodes and environment during selection', async (t) =>
     assert.equal(devices[0].major, 1);
     assert.equal(devices[0].minor, 3);
   }
+  await writeFile(path, JSON.stringify(spec({}, { deviceNodes: [
+    { path: '/dev/fifo', type: 'p', permissions: 'none' },
+    { path: '/dev/user', type: 'u', major: 1, minor: 5, permissions: 'm' },
+  ] })));
+  const explicit = await resolveCdiDeviceRequests(request('example.com/gpu=one'), [root]);
+  assert.deepEqual(explicit.devices, [
+    { path: '/dev/fifo', type: 'p', permissions: 'none' },
+    { path: '/dev/user', type: 'u', major: 1, minor: 5, permissions: 'm' },
+  ]);
+});
+
+test('CDI reports unreadable and oversized specifications and validates boundary values', async (t) => {
+  const root = await directory(t);
+  const nonDirectory = join(root, 'not-a-directory');
+  await writeFile(nonDirectory, 'file');
+  assert.deepEqual(await discoverCdiDevices([nonDirectory]), []);
+
+  const oversized = join(root, 'oversized.json');
+  await writeFile(oversized, Buffer.alloc(16 * 1024 * 1024 + 1));
+  await assert.rejects(discoverCdiDevices([root]), /exceeds 16 MiB/);
+  await rm(oversized);
+
+  const path = join(root, 'spec.json');
+  for (const value of [
+    { ...spec(), devices: [null] },
+    { ...spec(), kind: 'a'.repeat(254) + '/gpu' },
+    { ...spec(), cdiVersion: '0.6.0-preview.1', annotations: { owner: 'test' } },
+    spec({ additionalGids: ['42'] }),
+    spec({ intelRdt: 'invalid' }),
+    spec({ mounts: [{ hostPath: '', containerPath: '/example' }] }),
+    spec({ mounts: [{ hostPath: '/host/example', containerPath: 'relative' }] }),
+  ]) {
+    await writeFile(path, JSON.stringify(value));
+    await assert.rejects(discoverCdiDevices([root]), { statusCode: 500 });
+  }
+
+  await writeFile(path, JSON.stringify(spec({}, {
+    deviceNodes: [{ path: '/dev/example', type: 'c', major: 1, minor: 3, fileMode: 0o640 }],
+  })));
+  const result = await resolveCdiDeviceRequests(request('example.com/gpu=one'), [root]);
+  assert.equal(result.devices[0].fileMode, 0o640);
+
+  await writeFile(path, JSON.stringify(spec({
+    deviceNodes: [{ path: '/dev/null', type: 'c', major: 1 }],
+    deviceCgroupRules: [{ type: 'b', major: 8, minor: 0 }],
+    hooks: [{ hookName: 'poststop', path: '/usr/bin/poststop' }],
+  })));
+  const defaults = await resolveCdiDeviceRequests(request('example.com/gpu=one'), [root]);
+  assert.equal(defaults.devices[0].minor, 3);
+  assert.deepEqual(defaults.permissions, [{ allow: true, type: 'b', major: 8, minor: 0, access: 'mrw' }]);
+  assert.deepEqual(defaults.hooks.poststop, [{ path: '/usr/bin/poststop', args: [], env: [] }]);
 });

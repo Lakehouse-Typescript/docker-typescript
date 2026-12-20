@@ -82,3 +82,23 @@ test('System info reports legacy cgroup controllers and missing mounts', async (
     assert.equal(info.MemoryLimit, false);
   });
 });
+
+test('System info skips malformed cgroup entries and paths outside mount roots', async (t) => {
+  await withCgroups(t, {
+    '/proc/self/mountinfo': '1 0 0:1 /parent /sys/fs/cgroup rw - cgroup2 cgroup rw\n',
+    '/proc/self/cgroup': 'malformed\n0::/outside\n',
+  }, false, false, async () => {
+    const info = await collectEngineSystemInfo('1.57', 0);
+    assert.equal(info.CgroupVersion, '2');
+    assert.equal(info.CgroupDriver, 'cgroupfs');
+    assert.equal(info.MemoryLimit, false);
+  });
+  await withCgroups(t, {
+    '/proc/self/mountinfo': '1 0 0:1 / /sys/fs/cgroup rw - cgroup2 cgroup rw\n',
+    '/proc/self/cgroup': '0:memory:/child\n',
+  }, false, false, async () => {
+    const info = await collectEngineSystemInfo('1.57', 0);
+    assert.equal(info.CgroupVersion, '2');
+    assert.equal(info.MemoryLimit, false);
+  });
+});

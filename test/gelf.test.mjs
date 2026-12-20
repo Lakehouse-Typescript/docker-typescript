@@ -1,14 +1,17 @@
 import assert from 'node:assert/strict';
+import dgram from 'node:dgram';
+import { EventEmitter } from 'node:events';
 import { randomBytes } from 'node:crypto';
 import { createSocket } from 'node:dgram';
 import { once } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { gunzipSync, inflateSync } from 'node:zlib';
-import { gelfDatagrams, parseGelfConfig } from '../dist/containers/gelf.js';
+import { GelfTransport, gelfDatagrams, parseGelfConfig } from '../dist/containers/gelf.js';
 import { parseLogConfig } from '../dist/containers/log-config.js';
 import { readLogBatch } from '../dist/containers/log-storage.js';
 import { PluginEngine } from '../dist/plugins/engine.js';
@@ -44,8 +47,10 @@ test('GELF validates addresses, transport options and chunk limits', () => {
   assert.equal(parseGelfConfig({ 'gelf-address': 'udp://[::1]:12201' }).host, '::1');
   for (const options of [
     {}, { 'gelf-address': 'udp://localhost' }, { 'gelf-address': 'http://localhost:1' },
+    { 'gelf-address': 'not a URL' },
     { 'gelf-address': 'tcp://localhost:1', 'gelf-compression-type': 'gzip' },
     { 'gelf-address': 'udp://localhost:1', 'gelf-tcp-max-reconnect': '2' },
+    { 'gelf-address': 'tcp://localhost:1', 'gelf-tcp-max-reconnect': 'many' },
     { 'gelf-address': 'udp://localhost:1', 'gelf-compression-level': '10' },
     { 'gelf-address': 'udp://localhost:1', 'gelf-compression-type': 'unknown' },
   ]) {assert.throws(() => parseLogConfig({ Type: 'gelf', Config: options }), { statusCode: 400 });}
@@ -81,6 +86,39 @@ for (const compression of ['gzip', 'zlib', 'none']) {
   });
 }
 
+test('GELF UDP propagates datagram send errors', { timeout: 10000 }, async (t) => {
+  const socket = createSocket('udp4');
+  socket.bind(0, '127.0.0.1');
+  await once(socket, 'listening');
+  t.after(() => socket.close());
+  const config = { 'gelf-address': 'udp://127.0.0.1:' + socket.address().port };
+  const container = await fixture(t, { Type: 'gelf', Config: config });
+  const transport = await GelfTransport.open(config, container, {}, 'tag');
+  const datagram = transport.datagram;
+  datagram.send = (_message, callback) => callback(new Error('datagram rejected'));
+  await assert.rejects(transport.send(1, Buffer.from('hello'), Date.now()), /datagram rejected/);
+  transport.close();
+});
+
+test('GELF UDP closes its socket when connection setup fails', async (t) => {
+  const originalCreateSocket = dgram.createSocket;
+  const sockets = [];
+  dgram.createSocket = () => {
+    const socket = new EventEmitter();
+    socket.connect = () => queueMicrotask(() => socket.emit('error', new Error('UDP setup failed')));
+    socket.close = () => {socket.closed = true;};
+    sockets.push(socket);
+    return socket;
+  };
+  syncBuiltinESMExports();
+  t.after(() => {dgram.createSocket = originalCreateSocket; syncBuiltinESMExports();});
+  const config = { 'gelf-address': 'udp://127.0.0.1:12201' };
+  const container = await fixture(t, { Type: 'gelf', Config: config });
+  await assert.rejects(GelfTransport.open(config, container, {}, 'tag'), /UDP setup failed/);
+  assert.equal(sockets.length, 1);
+  assert.equal(sockets[0].closed, true);
+});
+
 test('GELF TCP uses null framing and supports live attachment without cache', { timeout: 10000 }, async (t) => {
   const server = createServer();
   const received = new Promise((resolve, reject) => {
@@ -110,6 +148,48 @@ test('GELF TCP uses null framing and supports live attachment without cache', { 
   assert.equal(message.level, 6);
   assert.equal(message._tag, 'short');
   assert.deepEqual(live, [[1, 'hello\n']]);
+});
+
+test('GELF TCP handles failed connections, empty lines and closed transports', { timeout: 10000 }, async (t) => {
+  const probe = createServer();
+  probe.listen(0, '127.0.0.1');
+  await once(probe, 'listening');
+  const port = probe.address().port;
+  await new Promise((resolve) => probe.close(resolve));
+  const config = { 'gelf-address': 'tcp://127.0.0.1:' + port, 'gelf-tcp-max-reconnect': '0' };
+  const container = await fixture(t, { Type: 'gelf', Config: config });
+  await assert.rejects(GelfTransport.open(config, container, {}, 'tag'), { code: 'ECONNREFUSED' });
+
+  const server = createServer();
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => server.close());
+  const transport = await GelfTransport.open({ ...config, 'gelf-address': 'tcp://127.0.0.1:' + server.address().port },
+    container, {}, 'tag');
+  await transport.send(1, Buffer.from('\n'), 0);
+  transport.socket.write = (_message, callback) => callback(new Error('TCP write rejected'));
+  await assert.rejects(transport.send(1, Buffer.from('write error'), Date.now()), /TCP write rejected/);
+  transport.close();
+  await assert.rejects(transport.send(1, Buffer.from('closed'), 0), /GELF connection closed/);
+});
+
+test('GELF TCP close cancels a pending reconnect', { timeout: 10000 }, async (t) => {
+  const server = createServer();
+  let accepted;
+  const connection = new Promise((resolve) => {accepted = resolve;});
+  server.once('connection', (socket) => {socket.destroy(); accepted();});
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => server.close());
+  const config = { 'gelf-address': 'tcp://127.0.0.1:' + server.address().port,
+    'gelf-tcp-max-reconnect': '1', 'gelf-tcp-reconnect-delay': '1' };
+  const transport = await GelfTransport.open(config, await fixture(t, { Type: 'gelf', Config: config }), {}, 'tag');
+  await connection;
+  await once(transport.socket, 'close');
+  const pending = transport.send(1, Buffer.from('retry'), 0);
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  transport.close();
+  await assert.rejects(pending, /GELF connection closed/);
 });
 
 test('GELF TCP reconnects after the receiver closes', { timeout: 10000 }, async (t) => {

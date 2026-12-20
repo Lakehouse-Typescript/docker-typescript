@@ -5,7 +5,7 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { decodeMultiStream, encode, ExtData } from '@msgpack/msgpack';
+import { decode, decodeMultiStream, encode, ExtData } from '@msgpack/msgpack';
 import { FluentTransport, encodeFluentMessage, parseFluentConfig } from '../dist/containers/fluentd.js';
 import { parseLogConfig } from '../dist/containers/log-config.js';
 import { ContainerLogWriter } from '../dist/containers/log-writer.js';
@@ -40,14 +40,23 @@ test('Fluentd validates options and encodes event time', () => {
   assert.equal(parseFluentConfig({}).port, 24224);
   assert.equal(parseFluentConfig({ 'fluentd-max-retries': '0' }).maxRetries, 13);
   assert.equal(parseFluentConfig({ 'fluentd-buffer-limit': '1k' }).bufferLimit, 1024);
+  assert.equal(parseFluentConfig({ 'fluentd-buffer-limit': '0', 'fluentd-async-reconnect-interval': '100ms' }).bufferLimit, 8192);
+  assert.equal(parseFluentConfig({ 'fluentd-async-reconnect-interval': '10s' }).reconnectInterval, 10000);
   for (const options of [
     { 'fluentd-address': 'udp://localhost:123' }, { 'fluentd-address': 'tcp://localhost/path' },
-    { 'fluentd-address': 'unix:///' }, { 'fluentd-async': 'yes' }, { 'fluentd-max-retries': '-1' },
+    { 'fluentd-address': 'http://[' }, { 'fluentd-address': 'tcp://user:pass@localhost' },
+    { 'fluentd-address': 'tcp://localhost?query=1' }, { 'fluentd-address': 'tcp://localhost#fragment' },
+    { 'fluentd-address': 'unix:///' }, { 'fluentd-address': 'unix:///%zz' },
+    { 'fluentd-async': 'yes' }, { 'fluentd-max-retries': '-1' }, { 'fluentd-max-retries': '2147483648' },
     { 'fluentd-async-reconnect-interval': '20ms' }, { 'fluentd-read-timeout': '-1s' },
-    { 'fluentd-buffer-limit': 'abc' }, { 'fluentd-write-timeout': 'forever' },
+    { 'fluentd-async-reconnect-interval': '11s' }, { 'fluentd-buffer-limit': 'abc' },
+    { 'fluentd-buffer-limit': '3p' }, { 'fluentd-write-timeout': 'forever' },
+    { 'fluentd-write-timeout': '2147483648s' },
   ]) {assert.throws(() => parseLogConfig({ Type: 'fluentd', Config: options }), { statusCode: 400 });}
   const bytes = encodeFluentMessage('web', { log: 'hello' }, 1700000000123, true, 'chunk');
   assert.ok(bytes.includes(Buffer.from([0xd7, 0x00])));
+  assert.deepEqual(decode(encodeFluentMessage('plain', { log: 'hello' }, 1700000000123, false)),
+    ['plain', 1700000000, { log: 'hello' }, {}]);
 });
 
 test('Fluentd sends acknowledged messages and maintains the local cache', { timeout: 10000 }, async (t) => {
@@ -62,7 +71,7 @@ test('Fluentd sends acknowledged messages and maintains the local cache', { time
   await listen(server, 0, '127.0.0.1');
   const config = { Type: 'fluentd', Config: { 'fluentd-address': 'tcp://127.0.0.1:' + server.address().port,
     'fluentd-request-ack': 'true', 'fluentd-sub-second-precision': 'true', 'fluentd-read-timeout': '2s',
-    'fluentd-max-retries': '2', 'fluentd-retry-wait': '1ms' } };
+    'fluentd-write-timeout': '2s', 'fluentd-max-retries': '2', 'fluentd-retry-wait': '1ms' } };
   const container = await fixture(t, config);
   const writer = await ContainerLogWriter.open(container.stdoutPath, container.stderrPath, config,
     { tag: 'web', team: 'core' }, 'default', { container });
@@ -144,4 +153,105 @@ test('Fluentd async close cancels pending retries', { timeout: 10000 }, async (t
     'fluentd-async': 'true', 'fluentd-retry-wait': '10s' }, container, {}, 'web');
   await transport.send(1, Buffer.from('hello\n'), Date.now());
   await transport.close();
+  await transport.send(1, Buffer.from('after close'), Date.now());
+  await transport.queue;
+});
+
+test('Fluentd rejects oversized and malformed acknowledgments', { timeout: 10000 }, async (t) => {
+  for (const [payload, expected] of [[Buffer.alloc(65537), /too large/], [Buffer.from([0xc1]), /Unrecognized type byte/]]) {
+    const server = receiver(t, (_message, socket) => {socket.write(payload);});
+    await listen(server, 0, '127.0.0.1');
+    const container = await fixture(t, {});
+    const transport = await FluentTransport.open({ 'fluentd-address': '127.0.0.1:' + server.address().port,
+      'fluentd-request-ack': 'true', 'fluentd-max-retries': '1' }, container, {}, 'web');
+    try {await assert.rejects(transport.send(1, Buffer.from('hello'), Date.now()), expected);}
+    finally {await transport.close();}
+  }
+});
+
+test('Fluentd adds partial metadata and reconnects after its interval', { timeout: 10000 }, async (t) => {
+  const messages = [];
+  let connections = 0;
+  const server = receiver(t, async (message) => {messages.push(message);});
+  server.on('connection', () => {connections++;});
+  await listen(server, 0, '127.0.0.1');
+  const container = await fixture(t, {});
+  const transport = await FluentTransport.open({ 'fluentd-address': '127.0.0.1:' + server.address().port,
+    'fluentd-async': 'true', 'fluentd-async-reconnect-interval': '100ms' }, container, { team: 'core' }, 'web');
+  try {
+    await transport.send(1, Buffer.from('partial'), Date.now(), { id: 'partial-id', ordinal: 2, last: true });
+    await transport.queue;
+    while (messages.length < 1) {await new Promise((resolve) => setImmediate(resolve));}
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    await transport.send(2, Buffer.from('next'), Date.now());
+    await transport.queue;
+    while (messages.length < 2) {await new Promise((resolve) => setImmediate(resolve));}
+  } finally {await transport.close();}
+  assert.equal(connections, 2);
+  assert.equal(messages[0][2].partial_message, 'true');
+  assert.equal(messages[0][2].partial_id, 'partial-id');
+  assert.equal(messages[0][2].partial_ordinal, '2');
+  assert.equal(messages[0][2].partial_last, 'true');
+  assert.equal(messages[1][2].team, 'core');
+});
+
+test('Fluentd async delivery reports acknowledgment failures', { timeout: 10000 }, async (t) => {
+  const server = receiver(t, (_message, socket) => {socket.write(Buffer.from([0xc1]));});
+  await listen(server, 0, '127.0.0.1');
+  const container = await fixture(t, {});
+  const transport = await FluentTransport.open({ 'fluentd-address': '127.0.0.1:' + server.address().port,
+    'fluentd-async': 'true', 'fluentd-request-ack': 'true', 'fluentd-max-retries': '1' }, container, {}, 'web');
+  const logged = [];
+  t.mock.method(console, 'error', (...args) => logged.push(args));
+  await transport.send(1, Buffer.from('hello'), Date.now());
+  await transport.queue;
+  await transport.close();
+  assert.equal(logged.length, 1);
+  assert.match(logged[0][0], /Fluentd delivery failed/);
+});
+
+test('Fluentd handles failed writes and sockets closed before acknowledgment', { timeout: 10000 }, async (t) => {
+  const server = receiver(t, () => undefined);
+  await listen(server, 0, '127.0.0.1');
+  for (const failure of ['write', 'close']) {
+    const container = await fixture(t, {});
+    const transport = await FluentTransport.open({ 'fluentd-address': '127.0.0.1:' + server.address().port,
+      'fluentd-request-ack': 'true', 'fluentd-max-retries': '1' }, container, {}, 'web');
+    const socket = transport.socket;
+    if (failure === 'write') {
+      socket.write = (_message, callback) => {callback(new Error('write failed')); return false;};
+      await assert.rejects(transport.send(1, Buffer.from('hello'), Date.now()), /write failed/);
+    } else {
+      socket.write = (_message, callback) => {socket.destroy(); callback(); return false;};
+      await assert.rejects(transport.send(1, Buffer.from('hello'), Date.now()), /acknowledgment connection closed/);
+    }
+    await transport.close();
+  }
+});
+
+test('Fluentd stops a write aborted while reconnecting', { timeout: 10000 }, async (t) => {
+  const server = receiver(t, () => undefined);
+  await listen(server, 0, '127.0.0.1');
+  const container = await fixture(t, {});
+  const transport = await FluentTransport.open({ 'fluentd-address': '127.0.0.1:' + server.address().port }, container, {}, 'web');
+  transport.socket.destroy();
+  const connect = transport.connect.bind(transport);
+  let resumeConnect;
+  let reachBoundary;
+  const boundary = new Promise((resolve) => {reachBoundary = resolve;});
+  transport.connect = async () => {
+    await connect();
+    reachBoundary();
+    await new Promise((resolve) => {resumeConnect = resolve;});
+  };
+  const sending = transport.send(1, Buffer.from('hello'), Date.now());
+  try {
+    await boundary;
+    await transport.close();
+    resumeConnect();
+    await assert.rejects(sending, /aborted|Fluentd logging stopped/i);
+  } finally {
+    resumeConnect?.();
+    await transport.close();
+  }
 });

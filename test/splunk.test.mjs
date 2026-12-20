@@ -136,3 +136,45 @@ test('Splunk trusts a configured CA and server name', { timeout: 20000 }, async 
   const insecure = await SplunkTransport.open({ ...options, 'splunk-insecureskipverify': 'true' }, {}, 'web');
   await insecure.close();
 });
+
+test('Splunk drops empty raw records and stops accepting events after close', async (t) => {
+  let posts = 0;
+  const server = createServer((req, res) => {if (req.method === 'POST') {posts++;} res.writeHead(200).end();});
+  const port = await listen(t, server);
+  const transport = await SplunkTransport.open({ 'splunk-url': 'http://127.0.0.1:' + port,
+    'splunk-token': 'secret', 'splunk-format': 'raw', 'splunk-verify-connection': 'false' }, {}, 'web');
+  transport.send(1, Buffer.from('\n'), Date.now());
+  assert.equal(transport.events.length, 0);
+  transport.events = Array.from({ length: 10_000 }, () => ({ event: 'buffered', time: '0' }));
+  transport.send(1, Buffer.from('dropped'), Date.now());
+  assert.equal(transport.events.length, 10_000);
+  transport.events.length = 0;
+  await transport.close();
+  assert.equal(posts, 0);
+  assert.throws(() => transport.send(1, Buffer.from('after close'), Date.now()), /Splunk logging stopped/);
+});
+
+test('Splunk shares flushes and drops failed batches during cleanup', async (t) => {
+  const transport = await SplunkTransport.open({ 'splunk-url': 'http://127.0.0.1:1',
+    'splunk-token': 'secret', 'splunk-verify-connection': 'false' }, {}, 'web');
+  const failures = [];
+  t.mock.method(console, 'error', (...args) => failures.push(args));
+  let release;
+  const pending = new Promise((resolve) => {release = resolve;});
+  transport.request = async () => pending;
+  transport.events.push({ event: 'first', time: '0' });
+  const first = transport.flush();
+  assert.equal(transport.flush(), first);
+  release();
+  await first;
+
+  transport.request = async () => {throw new Error('delivery failed');};
+  transport.events = Array.from({ length: 10_000 }, () => ({ event: 'full', time: '0' }));
+  await transport.flush();
+  assert.equal(transport.events.length, 9_000);
+  transport.events = [{ event: 'final', time: '0' }];
+  await transport.close();
+  await transport.close();
+  assert.deepEqual(transport.events, []);
+  assert.equal(failures.length, 2);
+});

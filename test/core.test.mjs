@@ -52,6 +52,12 @@ test('CLI options preserve defaults and accept both argument forms', () => {
   assert.equal(alternate.config.tls.keyPath, resolve('key'));
 });
 
+test('CLI option parsing skips missing slots in a sparse argument list', () => {
+  assert.deepEqual(parseArguments([, '--version']), {
+    kind: 'version', version: defaultEngineConfig().serverVersion,
+  });
+});
+
 test('CLI reports missing and inconsistent options', () => {
   for (const args of [
     ['--unknown'], ['--host'], ['--data-root', '--ipv6'], ['--log-opt', 'invalid'],

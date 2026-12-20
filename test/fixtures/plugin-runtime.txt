@@ -17,6 +17,17 @@ if (args.includes('run')) {
     response.setHeader('content-type', 'application/json');
     if (request.url === '/Plugin.Activate') {
       response.end(JSON.stringify({ Implements: ['docker.volumedriver/1.0', 'docker.logdriver/1.0'] }));
+    } else if (request.url === '/VolumeDriver.Status') {
+      response.statusCode = 503;
+      response.end();
+    } else if (request.url === '/VolumeDriver.Empty') {
+      response.end();
+    } else if (request.url === '/VolumeDriver.Array') {
+      response.end('[]');
+    } else if (request.url === '/VolumeDriver.Large') {
+      response.end(Buffer.alloc(4 * 1024 * 1024 + 1));
+    } else if (request.url === '/VolumeDriver.Slow') {
+      setTimeout(() => response.end('{}'), 500);
     } else if (request.url === '/VolumeDriver.Fail') {
       response.end(JSON.stringify({ Err: 'operation failed' }));
     } else if (request.url === '/VolumeDriver.Invalid') {

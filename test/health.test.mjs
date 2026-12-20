@@ -1,11 +1,18 @@
 import assert from 'node:assert/strict';
 import { chmod, mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { readFileSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { HealthcheckManager, containerHealthInspect, containerHealthStatus, containerHealthSummary,
   effectiveHealthcheck, mergeHealthcheckConfig } from '../dist/containers/health.js';
+import { parseHealthcheckInstruction } from '../dist/images/healthcheck.js';
+
+test('Health check instruction durations reject malformed and excessively large values', () => {
+  assert.throws(() => parseHealthcheckInstruction('--interval=2seconds CMD true'), /Invalid HEALTHCHECK duration/);
+  assert.throws(() => parseHealthcheckInstruction('--interval=10000000000000000h CMD true'), /duration is too large/);
+});
 
 async function until(predicate, timeout = 10000) {
   const deadline = Date.now() + timeout;
@@ -24,7 +31,7 @@ async function fixture(t, check = {}) {
   const binary = join(root, 'runtime');
   const resultPath = join(root, 'result');
   const processPath = join(root, 'process.json');
-  await writeFile(binary, `#!${process.execPath}\nconst fs = require('node:fs');\nconst args = process.argv.slice(2);\nconst result = fs.readFileSync(${JSON.stringify(resultPath)}, 'utf8');\nfs.copyFileSync(args[args.indexOf('--process') + 1], ${JSON.stringify(processPath)});\nfs.writeFileSync(args[args.indexOf('--pid-file') + 1], String(process.pid));\nprocess.stdout.write(result === 'large' ? 'x'.repeat(5000) : result);\nif (result === 'signal') { process.kill(process.pid, 'SIGTERM'); } else if (result === 'slow') { setTimeout(() => {}, 10000); } else { process.exitCode = result === 'fail' ? 1 : 0; }\n`);
+  await writeFile(binary, `#!${process.execPath}\nconst fs = require('node:fs');\nconst args = process.argv.slice(2);\nconst result = fs.readFileSync(${JSON.stringify(resultPath)}, 'utf8');\nfs.copyFileSync(args[args.indexOf('--process') + 1], ${JSON.stringify(processPath)});\nfs.writeFileSync(args[args.indexOf('--pid-file') + 1], String(process.pid));\nif (result === 'large' || result === 'large-slow') { process.stdout.write('x'.repeat(4096)); if (result === 'large') { setTimeout(() => process.stdout.write('y'.repeat(904)), 5); } } else { process.stdout.write(result); }\nif (result === 'signal') { process.kill(process.pid, 'SIGTERM'); } else if (result === 'slow' || result === 'large-slow') { setTimeout(() => {}, 10000); } else if (result !== 'large') { process.exitCode = result === 'fail' ? 1 : 0; }\n`);
   await chmod(binary, 0o700);
   await writeFile(resultPath, 'fail');
   let container = { id: 'container', name: 'example', imageReference: 'image', bundlePath,
@@ -88,6 +95,171 @@ test('Health monitoring records timeouts and stops running probes', async (t) =>
   assert.equal(result.exitCode, -1);
   assert.match(result.output, /exceeded timeout/);
   await state.manager.stop('container');
+});
+
+test('Health monitoring preserves full output when a timed probe fills its limit', async (t) => {
+  const state = await fixture(t, { Timeout: 30000000, Retries: 1 });
+  await writeFile(state.resultPath, 'large-slow');
+  await state.manager.start('container');
+  await until(() => containerHealthStatus(state.container) === 'unhealthy');
+  const result = state.container.state.health.log.at(-1);
+  assert.equal(result.output.length, 4096);
+  assert.equal(result.output.includes('exceeded timeout'), false);
+  await state.manager.stop('container');
+});
+
+test('Health startup stops when the container changes state', async (t) => {
+  const state = await fixture(t, { StartInterval: 1000000, Interval: 1000000, Retries: 1 });
+  const update = state.store.update.bind(state.store);
+  state.store.update = async (id, change) => {
+    const current = await update(id, change);
+    return { ...current, state: { ...current.state, running: false } };
+  };
+  await state.manager.start('container');
+  await delay(50);
+  assert.equal(state.container.state.health.log.length, 0);
+  await state.manager.pause('missing');
+  await state.manager.remove('missing');
+});
+
+test('Stopping a probe tolerates a runtime that has already exited', async (t) => {
+  const state = await fixture(t, { Timeout: 10000000000 });
+  await writeFile(state.resultPath, 'slow');
+  await state.manager.start('container');
+  const pidDirectory = join(state.store.dataRoot, 'health', 'container');
+  let pid, processPidPath;
+  await until(() => {
+    try {
+      processPidPath = join(pidDirectory, readdirSync(pidDirectory).find((file) => file.endsWith('.pid')));
+      pid = Number(readFileSync(processPidPath, 'utf8'));
+      return Number.isInteger(pid) && pid > 0;
+    }
+    catch {return false;}
+  });
+  const kill = process.kill;
+  process.kill = (target, signal) => {
+    if (Number(target) === pid) {const error = new Error('process already exited'); error.code = 'ESRCH'; throw error;}
+    return kill(target, signal);
+  };
+  try {await state.manager.stop('container');}
+  finally {process.kill = kill;}
+  assert.equal(containerHealthStatus(state.container), 'starting');
+});
+
+test('Health monitor guards stale timers and runtime state changes', async (t) => {
+  const state = await fixture(t);
+  const healthcheck = effectiveHealthcheck(state.container);
+  const monitor = { healthcheck, startedAt: Date.now(), startPeriodEndsAt: Date.now() + 1000, probeSucceeded: false };
+  state.manager.schedule('orphan', monitor, 0);
+  await state.manager.runProbe('orphan', monitor);
+  assert.deepEqual(await state.manager.executeProbe(state.container, monitor), { exitCode: 255, output: '' });
+  assert.equal(state.manager.nextInterval(monitor), healthcheck.startIntervalMs);
+
+  state.manager.monitors.set('container', monitor);
+  state.manager.schedule('container', monitor, 1);
+  state.manager.monitors.delete('container');
+  await delay(5);
+
+  const realNow = Date.now;
+  const fixedNow = realNow();
+  Date.now = () => fixedNow;
+  try {
+    state.manager.monitors.set('container', monitor);
+    state.manager.schedule('container', monitor, 10);
+    await delay(25);
+    assert.ok(monitor.timer);
+    await state.manager.stop('container');
+  }
+  finally {Date.now = realNow;}
+
+  const update = state.store.update.bind(state.store);
+  state.store.update = async (id, change) => {
+    const current = await update(id, change);
+    const { health: _health, ...latestState } = current.state;
+    return { ...current, state: latestState };
+  };
+  await state.manager.start('container');
+  await state.manager.stop('container');
+});
+
+test('Health probes stop after container lookup and update races', async (t) => {
+  const state = await fixture(t);
+  const monitor = { healthcheck: { ...effectiveHealthcheck(state.container), retries: 1 }, startedAt: Date.now(), startPeriodEndsAt: 0, probeSucceeded: false };
+  state.manager.monitors.set('gone', monitor);
+  state.store.get = async () => undefined;
+  await state.manager.runProbe('gone', monitor);
+  assert.equal(state.manager.monitors.has('gone'), false);
+
+  const running = { ...state.container, state: { ...state.container.state, running: true, health: undefined } };
+  let lookups = 0;
+  state.store.get = async () => ++lookups === 1 ? running : undefined;
+  state.manager.monitors.set('container', monitor);
+  await state.manager.runProbe('container', monitor);
+  assert.equal(state.manager.monitors.has('container'), false);
+
+  state.store.get = async () => running;
+  state.manager.executeProbe = async () => ({ exitCode: 1, output: 'failed' });
+  state.manager.monitors.set('container', monitor);
+  let updated;
+  state.store.update = async (id, change) => {updated = change(running); return updated;};
+  await state.manager.runProbe('container', monitor);
+  assert.equal(updated.state.health.status, 'unhealthy');
+  await state.manager.stop('container');
+
+  const stopped = { ...running, state: { ...running.state, running: false } };
+  state.manager.monitors.set('container', monitor);
+  state.store.update = async (id, change) => change(stopped);
+  await state.manager.runProbe('container', monitor);
+  assert.equal(state.manager.monitors.has('container'), false);
+});
+
+test('Health probe startup times out when the runtime never writes its PID', async (t) => {
+  const state = await fixture(t);
+  const binary = join(state.store.dataRoot, 'runtime-without-pid');
+  await writeFile(binary, '#!' + process.execPath + '\nsetTimeout(() => {}, 10000);\n');
+  await chmod(binary, 0o700);
+  const manager = new HealthcheckManager(state.store, { binary });
+  t.after(() => manager.shutdown());
+  await manager.start('container');
+  const monitor = manager.monitors.get('container');
+  assert.ok(monitor);
+  const realNow = Date.now;
+  let calls = 0;
+  Date.now = () => realNow() + (++calls * 31_000);
+  let result;
+  try {result = await manager.executeProbe(state.container, monitor);}
+  finally {Date.now = realNow;}
+  assert.equal(result.exitCode, -1);
+  assert.match(result.output, /Timed out starting health check/);
+  await manager.stop('container');
+});
+
+test('Health probe cleanup propagates unexpected PID file and process errors', async (t) => {
+  const state = await fixture(t);
+  await assert.rejects(state.manager.terminateProbe({
+    child: { exitCode: null, signalCode: null, kill() {} }, pidPath: '/dev/null/health.pid',
+  }), { code: 'ENOTDIR' });
+
+  await writeFile(state.resultPath, 'slow');
+  await state.manager.start('container');
+  const pidDirectory = join(state.store.dataRoot, 'health', 'container');
+  let pid;
+  await until(() => {
+    try {
+      const pidFile = join(pidDirectory, readdirSync(pidDirectory).find((file) => file.endsWith('.pid')));
+      pid = Number(readFileSync(pidFile, 'utf8'));
+      return Number.isInteger(pid) && pid > 0;
+    }
+    catch {return false;}
+  });
+  const kill = process.kill;
+  process.kill = (target, signal) => {
+    if (Number(target) === pid) {const error = new Error('unexpected process error'); error.code = 'EINVAL'; throw error;}
+    return kill(target, signal);
+  };
+  try {await assert.rejects(state.manager.stop('container'), { code: 'EINVAL' });}
+  finally {process.kill = kill;}
+  try {kill(pid, 'SIGKILL');} catch {}
 });
 
 test('Health monitoring records runtime startup failures and early exits', async (t) => {

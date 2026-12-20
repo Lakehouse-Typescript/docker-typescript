@@ -55,3 +55,25 @@ test('CloudWatch initialization reports resource creation failures', async () =>
     await transport.close();
   }
 });
+
+test('CloudWatch drops pending nonblocking writes when the buffer is full and closes cleanly', async () => {
+  const config = parseAwsLogsConfig({ 'awslogs-group': 'group', 'awslogs-create-stream': 'false', 'awslogs-max-buffered-events': '1' });
+  let release;
+  const client = { async send(command) {
+    if (command.constructor.name !== 'PutLogEventsCommand') {return {};}
+    return new Promise((resolve) => {release = resolve;});
+  }, destroy() {} };
+  const transport = new AwsLogsTransport(config, client, 'stream', undefined, true);
+  await transport.send(1, Buffer.from('first'), 1);
+  await transport.send(1, Buffer.from('dropped'), 2);
+  assert.equal(transport.events.length, 1);
+  const flushing = transport.flush();
+  assert.equal(transport.flush(), flushing);
+  release({});
+  await flushing;
+  await transport.close();
+  await transport.flushTimed();
+  await transport.add('after shutdown', 3);
+  await transport.flush();
+  assert.equal(transport.events.length, 0);
+});

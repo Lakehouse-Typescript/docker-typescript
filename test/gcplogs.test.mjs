@@ -41,6 +41,7 @@ test('Google Cloud logging validates driver options and requires a project', asy
   assert.throws(() => parseLogConfig({ Type: 'gcplogs', Config: { tag: 'name' } }), { statusCode: 400 });
   const container = await fixture(t);
   await assert.rejects(GcpLogsTransport.open({}, container, {}), /project is required/);
+  await assert.rejects(GcpLogsTransport.open({ 'gcp-project': 'invalid/path/extra' }, container, {}), /Invalid Google Cloud project/);
 });
 
 test('Google Cloud logs explicit instance metadata and caches output', { timeout: 15000 }, async (t) => {
@@ -141,4 +142,78 @@ test('Google Cloud reports authentication failures during startup', async (t) =>
   t.after(() => {GoogleAuth.prototype.getClient = original;});
   const container = await fixture(t);
   await assert.rejects(GcpLogsTransport.open({ 'gcp-project': 'project' }, container, {}), /Unable to connect or authenticate/);
+});
+
+test('Google Cloud supports each resource parent type', async (t) => {
+  const resources = [];
+  const original = GoogleAuth.prototype.getClient;
+  GoogleAuth.prototype.getClient = async () => ({ request: async ({ data }) => {resources.push(data.resource); return {}; } });
+  t.after(() => {GoogleAuth.prototype.getClient = original;});
+  const container = await fixture(t);
+  for (const [parent, type, label, id] of [
+    ['folders/folder-id', 'folder', 'folder_id', 'folder-id'],
+    ['billingAccounts/account-id', 'billing_account', 'account_id', 'account-id'],
+    ['organizations/org-id', 'organization', 'organization_id', 'org-id'],
+  ]) {
+    const transport = await GcpLogsTransport.open({ 'gcp-project': parent }, container, {});
+    await transport.close();
+    assert.deepEqual(resources.at(-1), { type, labels: { [label]: id } });
+  }
+});
+
+test('Google Cloud reports exhausted delivery retries and stops after close', async (t) => {
+  let writes = 0;
+  const original = GoogleAuth.prototype.getClient;
+  GoogleAuth.prototype.getClient = async () => ({ request: async ({ data }) => {
+    if (data.logName.endsWith('/gcplogs-docker-driver')) {
+      writes++;
+      throw Object.assign(new Error('rate limited'), { response: { status: 429 } });
+    }
+    return {};
+  } });
+  t.after(() => {GoogleAuth.prototype.getClient = original;});
+  const container = await fixture(t);
+  const transport = await GcpLogsTransport.open({ 'gcp-project': 'project' }, container, {});
+  const logged = [];
+  t.mock.method(console, 'error', (...args) => logged.push(args));
+  transport.send(1, Buffer.from('hello'), Date.now());
+  await transport.close();
+  await transport.close();
+  assert.equal(writes, 3);
+  assert.equal(logged.length, 1);
+  assert.match(logged[0][0], /Google Cloud log delivery failed/);
+  assert.throws(() => transport.send(1, Buffer.from('late'), Date.now()), /stopped/);
+});
+
+test('Google Cloud bounds its buffer and splits oversized batches', { timeout: 10000 }, async (t) => {
+  let release;
+  const original = GoogleAuth.prototype.getClient;
+  GoogleAuth.prototype.getClient = async () => ({ request: async ({ data }) => {
+    if (data.logName.endsWith('/gcplogs-docker-driver') && !release) {
+      return new Promise((resolve) => {release = resolve;});
+    }
+    return {};
+  } });
+  t.after(() => {GoogleAuth.prototype.getClient = original;});
+  const container = await fixture(t);
+  const transport = await GcpLogsTransport.open({ 'gcp-project': 'project' }, container, {});
+  const logged = [];
+  t.mock.method(console, 'error', (...args) => logged.push(args));
+  for (let index = 0; index < 12000; index++) {transport.send(1, Buffer.from('line'), index);}
+  assert.equal(logged.length, 1);
+  assert.match(logged[0][0], /buffer is full/);
+  release({});
+  await transport.close();
+
+  const batches = [];
+  GoogleAuth.prototype.getClient = async () => ({ request: async ({ data }) => {
+    if (data.logName.endsWith('/gcplogs-docker-driver')) {batches.push(data.entries);}
+    return {};
+  } });
+  const split = await GcpLogsTransport.open({ 'gcp-project': 'project' }, container, {});
+  const oversizedLine = Buffer.from('x'.repeat(5 * 1024 * 1024));
+  split.send(1, oversizedLine, 1);
+  split.send(1, oversizedLine, 2);
+  await split.close();
+  assert.deepEqual(batches.map((batch) => batch.length), [1, 1]);
 });

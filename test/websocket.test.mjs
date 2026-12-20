@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
+import { once } from 'node:events';
 import test from 'node:test';
 import { acceptWebSocket } from '../dist/daemon/websocket.js';
 
@@ -49,6 +50,7 @@ test('WebSocket upgrades, receives fragments and responds to control frames', as
   stream.input.on('data', (bytes) => received.push(bytes));
   socket.emit('data', initial.subarray(3));
   socket.emit('data', frame(0, 'world'));
+  socket.backpressure = true;
   socket.emit('data', frame(9, 'ping'));
   socket.emit('data', frame(10, 'pong'));
   assert.match(socket.writes[0].toString(), /Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK\+xOo=/);
@@ -83,7 +85,7 @@ test('WebSocket validates upgrades and closes on invalid frames', () => {
   }
   for (const bytes of [
     Buffer.from([0x82, 0]), Buffer.from([0xf2, 0x80, 0, 0, 0, 0]),
-    frame(0, 'unexpected'), frame(9, 'fragmented', false), frame(3, 'unknown'),
+    frame(0, 'unexpected'), frame(9, 'fragmented', false), frame(9, Buffer.alloc(126)), frame(3, 'unknown'),
     Buffer.from([0x82, 0xff, 0, 0, 0, 0, 0, 0x80, 0, 1]),
     Buffer.concat([frame(1, 'a', false), frame(2, 'b')]),
   ]) {
@@ -97,4 +99,50 @@ test('WebSocket validates upgrades and closes on invalid frames', () => {
   stream.close();
   assert.deepEqual(socket.writes.at(-1), Buffer.from([0x88, 2, 3, 232]));
   assert.equal(socket.ended, true);
+});
+
+test('WebSocket close and socket errors finish their streams', () => {
+  const closedSocket = new TestSocket();
+  const closed = acceptWebSocket({ headers }, closedSocket, Buffer.alloc(0));
+  closedSocket.emit('close');
+  assert.equal(closed.input.writableEnded, true);
+
+  const erroredSocket = new TestSocket();
+  const errored = acceptWebSocket({ headers }, erroredSocket, Buffer.alloc(0));
+  erroredSocket.emit('error', new Error('socket failure'));
+  assert.equal(errored.input.destroyed, true);
+});
+
+test('WebSocket resumes after input backpressure and accepts split extended headers', async () => {
+  const socket = new TestSocket();
+  const payload = Buffer.alloc(65536, 65);
+  const bytes = frame(2, payload);
+  const stream = acceptWebSocket({ headers }, socket, bytes.subarray(0, 8));
+  const received = [];
+  stream.input.on('data', (chunk) => received.push(chunk));
+  socket.emit('data', bytes.subarray(8));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(socket.paused, false);
+  assert.equal(Buffer.concat(received).length, payload.length);
+  stream.close();
+
+  const destroyedSocket = new TestSocket();
+  const destroyed = acceptWebSocket({ headers }, destroyedSocket, Buffer.alloc(0));
+  destroyedSocket.destroyed = true;
+  destroyed.close();
+  assert.equal(destroyedSocket.ended, true);
+  assert.equal(destroyedSocket.writes.length, 1);
+});
+
+test('WebSocket pauses the socket when its input stream applies backpressure', async () => {
+  const socket = new TestSocket();
+  const stream = acceptWebSocket({ headers }, socket, Buffer.alloc(0));
+  socket.emit('data', frame(2, Buffer.alloc(256 * 1024, 65)));
+  assert.equal(socket.paused, true);
+  const received = [];
+  stream.input.on('data', (chunk) => received.push(chunk));
+  await once(stream.input, 'drain');
+  assert.equal(socket.paused, false);
+  assert.equal(Buffer.concat(received).length, 256 * 1024);
+  stream.close();
 });

@@ -39,9 +39,13 @@ test('Event history, subscriptions and filters follow Docker event attributes', 
   assert.equal(eventMatches(first, { label: ['team=red', 'name'] }), false);
   assert.equal(eventMatches(first, { network: ['abc'] }), false);
   assert.equal(eventMatches(first, { scope: ['local'], custom: ['abc123'] }), true);
+  const image = events.emit('image', 'tag', 'malformed reference', { name: 'alpine:latest' });
+  assert.equal(eventMatches(image, { image: ['alpine:latest'] }), true);
+  assert.equal(eventMatches(image, { image: ['malformed reference'] }), true);
+  assert.equal(eventMatches(image, { image: ['alpine'] }), true);
   unsubscribe();
   for (let i = 0; i < 512; i += 1) {events.emit('volume', 'create', String(i), { name: String(i) });}
-  assert.equal(received.length, 1);
+  assert.equal(received.length, 2);
   assert.equal(events.listenerCount, 0);
   assert.equal(events.since(0).length, 512);
   assert.equal(events.since(0)[0].Actor.ID, '0');

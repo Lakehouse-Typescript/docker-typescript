@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createReadStream } from 'node:fs';
-import { access, mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { EventEmitter, once } from 'node:events';
 import { tmpdir } from 'node:os';
@@ -10,7 +10,7 @@ import { prepareContainerAttach } from '../dist/containers/attach.js';
 import { ContainerEngine } from '../dist/containers/engine.js';
 import { encodePluginLog } from '../dist/containers/log-format.js';
 import { containerLogConfig, mergeLogConfig, parseLogConfig } from '../dist/containers/log-config.js';
-import { readPluginLogs, pluginCanRead } from '../dist/containers/log-plugin.js';
+import { readPluginLogs, pluginCanRead, LogPluginTransport } from '../dist/containers/log-plugin.js';
 import { ContainerLogWriter, subscribeLiveLogs } from '../dist/containers/log-writer.js';
 import { readLogBatch } from '../dist/containers/log-storage.js';
 import { callPluginSocket } from '../dist/plugins/client.js';
@@ -148,6 +148,79 @@ test('Plugin readers reject malformed frames', async (t) => {
   await assert.rejects(async () => {
     for await (const chunk of readPluginLogs(client, container, parseLogConfig(config, true), { tail: 1, follow: false })) {void chunk;}
   }, { statusCode: 502 });
+});
+
+test('Plugin reader validates frame limits, protobuf fields and time filters', async (t) => {
+  const { client, container, config, records } = await fixture(t, true);
+  const parsed = parseLogConfig(config, true);
+  const oversized = Buffer.alloc(4);
+  oversized.writeUInt32BE(16 * 1024 * 1024 + 1);
+  records.push(oversized);
+  await assert.rejects(async () => {
+    for await (const chunk of readPluginLogs(client, container, parsed, { tail: 1, follow: false })) {void chunk;}
+  }, /exceeds size limit/);
+  records.length = 0;
+  const framed = (bytes) => {
+    const header = Buffer.alloc(4);
+    header.writeUInt32BE(bytes.length);
+    return Buffer.concat([header, bytes]);
+  };
+  records.push(framed(Buffer.from([0x1a, 0x05, 0x01])));
+  await assert.rejects(async () => {
+    for await (const chunk of readPluginLogs(client, container, parsed, { tail: 1, follow: false })) {void chunk;}
+  }, /Invalid logging plugin protobuf/);
+  records.length = 0;
+  const valid = encodePluginLog(1, Buffer.from('filtered'), 100);
+  const payload = valid.subarray(4);
+  records.push(framed(Buffer.concat([
+    payload, Buffer.from([0x39, 1, 2, 3, 4, 5, 6, 7, 8, 0x45, 1, 2, 3, 4]),
+  ])));
+  const chunks = [];
+  for await (const chunk of readPluginLogs(client, container, parsed, { since: 200, until: 50, tail: 1, follow: false })) {chunks.push(chunk);}
+  assert.deepEqual(chunks, []);
+});
+
+test('Plugin logging cleans up failed starts and handles short and blocked writes', async (t) => {
+  const { client, container, config, directory } = await fixture(t, true);
+  const parsed = parseLogConfig(config, true);
+  const unavailable = { ...client, callForCapability: async () => {throw new Error('start failed');} };
+  await assert.rejects(LogPluginTransport.open(unavailable, container, parsed), /start failed/);
+  assert.deepEqual(await readdir(directory), []);
+
+  const path = join(directory, 'fixture');
+  await writeFile(path, '');
+  let attempts = 0, closed = 0;
+  const handle = {
+    async write(_message, _offset, length) {
+      attempts++;
+      if (attempts === 1) {throw Object.assign(new Error('busy'), { code: 'EAGAIN' });}
+      return { bytesWritten: Math.min(3, length) };
+    },
+    async close() {closed++;},
+  };
+  const calls = [];
+  const plugin = new LogPluginTransport({ async callForCapability(...args) {calls.push(args); return {}; } },
+    'example', path, '/run/docker/logging/fixture', handle);
+  await plugin.send(1, Buffer.from('hello'), 100);
+  assert.ok(attempts > 2);
+  await plugin.close();
+  assert.equal(closed, 1);
+  assert.equal(calls[0][2], 'LogDriver.StopLogging');
+  await assert.rejects(access(path), { code: 'ENOENT' });
+
+  const blocked = new LogPluginTransport({ async callForCapability() {return {};} }, 'example', path, 'file', {
+    async write() {return { bytesWritten: 0 };}, async close() {},
+  });
+  await assert.rejects(blocked.send(1, Buffer.from('hello'), 100), /FIFO closed/);
+  await blocked.close();
+
+  const times = [100, 5100];
+  t.mock.method(Date, 'now', () => times.shift() ?? 5100);
+  const expired = new LogPluginTransport({ async callForCapability() {return {};} }, 'example', path, 'file', {
+    async write() {throw Object.assign(new Error('busy'), { code: 'EAGAIN' });}, async close() {},
+  });
+  await assert.rejects(expired.send(1, Buffer.from('hello'), 100), { code: 'EAGAIN' });
+  await expired.close();
 });
 
 test('Native plugin logs reach the engine and attach replay', async (t) => {

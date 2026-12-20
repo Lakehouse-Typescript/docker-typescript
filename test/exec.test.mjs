@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
+import childProcess from 'node:child_process';
 import { spawn, spawnSync } from 'node:child_process';
-import { once } from 'node:events';
+import { EventEmitter, once } from 'node:events';
+import { syncBuiltinESMExports } from 'node:module';
 import { access, chmod, mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer, request } from 'node:http';
 import { connect, createServer as createSocketServer } from 'node:net';
@@ -71,6 +73,37 @@ test('Exec validates configuration and resolves image users and environment', as
   await assert.rejects(manager.resize(Id, 24, 80), { statusCode: 409 });
 });
 
+test('Exec rejects malformed start configurations and changed container states', async (t) => {
+  const { container, manager } = await fixture(t);
+  for (const config of [
+    { Cmd: ['true'], User: 123 },
+    { Cmd: ['true'], WorkingDir: 123 },
+    { Cmd: ['true'], DetachKeys: 1 },
+  ]) {
+    await assert.rejects(manager.create(container, config), { statusCode: 400 });
+  }
+  const { Id } = await manager.create(container, { Cmd: ['true'] });
+  await assert.rejects(manager.startHijacked(Id, null, {}, Buffer.alloc(0)), { statusCode: 400 });
+  manager.starting.add(Id);
+  try {
+    await assert.rejects(manager.startHttp(Id, {}, { resume() {} }, {}), { statusCode: 409 });
+  } finally {
+    manager.starting.delete(Id);
+  }
+  for (const config of [null, 'invalid', { Tty: 'yes' }, { Detach: 'yes' }]) {
+    await assert.rejects(manager.startHttp(Id, config, {}, {}), { statusCode: 400 });
+  }
+  const stdinExec = await manager.create(container, { Cmd: ['true'], AttachStdin: true });
+  await assert.rejects(manager.startHttp(stdinExec.Id, {}, {}, {}),
+    /Attached stdin requires an upgraded Engine API connection/);
+
+  container.state.paused = true;
+  await assert.rejects(manager.startHttp(Id, { Detach: true }, {}, {}), { statusCode: 409, message: /paused/ });
+  container.state.paused = false;
+  container.state.running = false;
+  await assert.rejects(manager.startHttp(Id, { Detach: true }, {}, {}), { statusCode: 409, message: /not running/ });
+});
+
 test('Exec streams multiplexed output and records exit status', async (t) => {
   const { container, manager } = await fixture(t);
   const { Id } = await manager.create(container, { Cmd: ['fail'], AttachStdout: true, AttachStderr: true });
@@ -126,6 +159,29 @@ test('Exec can be retried after the runtime executable is missing', async (t) =>
   const { Id } = await manager.create(container, { Cmd: ['echo'] });
   await assert.rejects(manager.startHttp(Id, {}, { resume() {} }, {}), { statusCode: 500 });
   assert.equal((await manager.inspect(Id)).CanRemove, true);
+});
+
+test('Exec cleans up a console bridge after synchronous runtime launch failure', async (t) => {
+  const { root, container, manager } = await fixture(t);
+  const binary = join(root, 'runtime');
+  const { Id } = await manager.create(container, { Cmd: ['echo'], Tty: true, ConsoleSize: [40, 80] });
+  const originalSpawn = childProcess.spawn;
+  childProcess.spawn = (command, ...args) => {
+    if (command === binary || args[0]?.[0]?.endsWith('tty-supervisor.py')) {
+      throw new Error('runtime launch was rejected');
+    }
+    return originalSpawn(command, ...args);
+  };
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(manager.startHttp(Id, { Tty: true }, { resume() {} }, {}),
+      /Could not start exec process: runtime launch was rejected/);
+  } finally {
+    childProcess.spawn = originalSpawn;
+    syncBuiltinESMExports();
+  }
+  assert.equal((await manager.inspect(Id)).CanRemove, true);
+  await assert.rejects(access(consoleBridgePaths(root, 'exec:' + Id).directory), { code: 'ENOENT' });
 });
 
 test('Detached exec can be retried when the runtime omits its process ID', async (t) => {
@@ -246,6 +302,57 @@ test('Detached exec retries after missing runtime or supervisor executables', as
   assert.equal((await releaseDetached(root, manager, Id)).ExitCode, 0);
 });
 
+test('Detached exec rejects concurrent starts and resets after an early supervisor exit', { timeout: 10000 }, async (t) => {
+  const { root, container, manager } = await fixture(t);
+  const wrapper = join(root, 'python-wrapper');
+  await writeFile(wrapper, '#!/bin/sh\nsleep 0.2\nexec /usr/bin/python3 "$@"\n');
+  await chmod(wrapper, 0o700);
+  const previousPython = process.env.PYTHON;
+  process.env.PYTHON = wrapper;
+  try {
+    const { Id } = await manager.create(container, { Cmd: ['fail'] });
+    const first = manager.startHttp(Id, { Detach: true }, {}, { end() {} });
+    for (let attempt = 0; attempt < 100 && !manager.detachedStarts?.has(Id); attempt++) {await delay(5);}
+    await assert.rejects(manager.startHttp(Id, { Detach: true }, {}, { end() {} }), { statusCode: 409 });
+    await first;
+    assert.equal((await releaseDetached(root, manager, Id)).ExitCode, 7);
+  } finally {
+    if (previousPython === undefined) {delete process.env.PYTHON;}
+    else {process.env.PYTHON = previousPython;}
+  }
+
+  const failingPython = join(root, 'failing-python');
+  await writeFile(failingPython, '#!/bin/sh\nexit 1\n');
+  await chmod(failingPython, 0o700);
+  process.env.PYTHON = failingPython;
+  try {
+    const { Id } = await manager.create(container, { Cmd: ['fail'] });
+    await assert.rejects(manager.startHttp(Id, { Detach: true }, {}, { end() {} }), /supervisor exited before reporting startup/);
+    assert.equal((await manager.inspect(Id)).CanRemove, true);
+  } finally {
+    if (previousPython === undefined) {delete process.env.PYTHON;}
+    else {process.env.PYTHON = previousPython;}
+  }
+});
+
+test('Exec skips output for an already closed response', { timeout: 10000 }, async (t) => {
+  const { container, manager } = await fixture(t);
+  const { Id } = await manager.create(container, { Cmd: ['echo'], AttachStdout: true, AttachStderr: true });
+  let ended = false;
+  const response = {
+    destroyed: false,
+    writableEnded: true,
+    setHeader() {},
+    write() {assert.fail('closed response received output');},
+    end() {ended = true;},
+  };
+  await manager.startHttp(Id, {}, { resume() {} }, response);
+  await until(async () => !(await manager.inspect(Id)).Running);
+  await until(async () => ended);
+  assert.equal(ended, true);
+  assert.equal((await manager.inspect(Id)).ExitCode, 0);
+});
+
 test('Detached exec reports damaged status and recovers when its supervisor is gone', async (t) => {
   const { root, container, manager } = await fixture(t);
   const { Id } = await manager.create(container, { Cmd: ['ok'] });
@@ -257,6 +364,10 @@ test('Detached exec reports damaged status and recovers when its supervisor is g
     await writeFile(statusPath, status);
     await assert.rejects(manager.inspect(Id), { statusCode: 500 });
   }
+  await rm(statusPath, { force: true });
+  await mkdir(statusPath);
+  await assert.rejects(manager.inspect(Id));
+  await rm(statusPath, { recursive: true });
   await writeFile(statusPath, JSON.stringify({ state: 'failed', message: 'startup failed' }));
   assert.equal((await manager.inspect(Id)).CanRemove, true);
   await writeFile(recordPath, JSON.stringify({ ...record, status: 'running', running: true, pid: 0 }));
@@ -285,6 +396,129 @@ test('Attached exec records signal exits with output streams disabled', async (t
   assert.equal(response.status, 200);
   assert.equal(await response.text(), '');
   assert.equal((await manager.inspect(Id)).ExitCode, 143);
+});
+
+test('Attached exec handles missing output and process ID streams', async (t) => {
+  const { root, container, manager } = await fixture(t);
+  const binary = join(root, 'runtime');
+  await writeFile(binary, '#!' + process.execPath + '\nsetTimeout(() => process.exit(0), 30);\n');
+  await chmod(binary, 0o700);
+  const { Id } = await manager.create(container, { Cmd: ['no-pid'] });
+  const originalSpawn = childProcess.spawn;
+  childProcess.spawn = (command, ...args) => {
+    const child = originalSpawn(command, ...args);
+    if (command === binary) {child.stdout = null;}
+    return child;
+  };
+  syncBuiltinESMExports();
+  try {
+    const response = {
+      destroyed: false,
+      writableEnded: false,
+      statusCode: 0,
+      setHeader() {},
+      write() {return true;},
+      end() {this.writableEnded = true;},
+    };
+    await manager.startHttp(Id, {}, { resume() {} }, response);
+    await until(async () => !(await manager.inspect(Id)).Running && response.writableEnded);
+    assert.equal((await manager.inspect(Id)).ExitCode, 0);
+  } finally {
+    childProcess.spawn = originalSpawn;
+    syncBuiltinESMExports();
+  }
+  const originalNow = Date.now;
+  let nowCalls = 0;
+  Date.now = () => nowCalls++ === 0 ? 0 : 10_000;
+  try {
+    await assert.rejects(manager.waitForPid(join(root, 'never-reported.pid'), new Promise(() => {})),
+      { statusCode: 500, message: /did not report an exec process ID/ });
+  } finally {
+    Date.now = originalNow;
+  }
+});
+
+test('Attached exec cleans up its terminal bridge when the runtime cannot start', async (t) => {
+  const { root, container, manager } = await fixture(t);
+  const failing = new ExecManager({ dataRoot: root }, { binary: join(root, 'missing-runtime') }, async () => container);
+  await failing.initialize();
+  const { Id } = await manager.create(container, { Cmd: ['missing-runtime'], Tty: true, ConsoleSize: [40, 80] });
+  const originalSpawn = childProcess.spawn;
+  childProcess.spawn = (command, ...args) => {
+    const spawnArguments = args[0];
+    if (Array.isArray(spawnArguments) && spawnArguments[0]?.endsWith('tty-supervisor.py')) {
+      return originalSpawn(join(root, 'missing-python'), ...args);
+    }
+    return originalSpawn(command, ...args);
+  };
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(failing.startHttp(Id, { Tty: true }, { resume() {} }, {}), { statusCode: 500 });
+  } finally {
+    childProcess.spawn = originalSpawn;
+    syncBuiltinESMExports();
+  }
+  assert.equal((await manager.inspect(Id)).CanRemove, true);
+  await assert.rejects(access(consoleBridgePaths(root, 'exec:' + Id).directory), { code: 'ENOENT' });
+});
+
+test('Attached terminal exec cleans up an unused console bridge after exit', async (t) => {
+  const { root, container, manager } = await fixture(t);
+  const binary = join(root, 'runtime');
+  await writeFile(binary, '#!' + process.execPath + '\nprocess.exit(0);\n');
+  await chmod(binary, 0o700);
+  const { Id } = await manager.create(container, { Cmd: ['exit'], Tty: true, ConsoleSize: [40, 80] });
+  let ended = false;
+  await manager.startHttp(Id, { Tty: true }, { resume() {} }, {
+    destroyed: false,
+    setHeader() {},
+    write() {return true;},
+    end() {ended = true;},
+  });
+  const result = await until(async () => {const value = await manager.inspect(Id); return value.Running ? undefined : value;});
+  await until(() => ended);
+  assert.ok(Number.isInteger(result.ExitCode));
+  await assert.rejects(access(consoleBridgePaths(root, 'exec:' + Id).directory), { code: 'ENOENT' });
+});
+
+test('Attached exec ignores an unreadable process ID file while the runtime exits', async (t) => {
+  const { root, container, manager } = await fixture(t);
+  const binary = join(root, 'runtime');
+  await writeFile(binary, '#!' + process.execPath + '\nconst fs = require("node:fs");\n'
+    + 'const args = process.argv.slice(2); const pidPath = args[args.indexOf("--pid-file") + 1];\n'
+    + 'fs.mkdirSync(pidPath); setTimeout(() => process.exit(0), 100);\n');
+  await chmod(binary, 0o700);
+  const { Id } = await manager.create(container, { Cmd: ['bad-pid-file'] });
+  const response = {destroyed: false, writableEnded: false, setHeader() {}, write() {return true;}, end() {this.writableEnded = true;}};
+  await manager.startHttp(Id, {}, { resume() {} }, response);
+  const result = await until(async () => {const value = await manager.inspect(Id); return value.Running ? undefined : value;});
+  assert.equal(result.ExitCode, 0);
+});
+
+test('Hijacked exec closes runtime stdin when the client socket closes', async (t) => {
+  const { root, container, manager } = await fixture(t);
+  const binary = join(root, 'runtime');
+  await writeFile(binary, '#!' + process.execPath + '\nconst fs = require("node:fs");\n'
+    + 'const args = process.argv.slice(2); fs.writeFileSync(args[args.indexOf("--pid-file") + 1], String(process.pid));\n'
+    + 'process.stdin.on("end", () => process.exit(0)); process.stdin.resume();\n');
+  await chmod(binary, 0o700);
+  const { Id } = await manager.create(container, { Cmd: ['wait-input'], AttachStdin: true });
+  const destination = new EventEmitter();
+  Object.assign(destination, {
+    destroyed: false,
+    readableEnded: false,
+    write() {return true;},
+    resume() {},
+    end() {},
+  });
+  await manager.startHijacked(Id, {}, destination, Buffer.alloc(0));
+  try {
+    destination.emit('close');
+    const result = await until(async () => {const value = await manager.inspect(Id); return value.Running ? undefined : value;});
+    assert.equal(result.ExitCode, 0);
+  } finally {
+    destination.destroyed = true;
+  }
 });
 
 test('Interactive terminal exec forwards input, resizes and records its exit', {

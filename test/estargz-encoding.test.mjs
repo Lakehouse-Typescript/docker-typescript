@@ -140,3 +140,18 @@ test('eStargz carries global PAX fields and device metadata across entries', asy
   assert.equal(entries[1].xattrs['user.shared'], Buffer.from('global').toString('base64'));
   assert.equal(entries[1].modtime, new Date(1234 * 1000).toISOString().replace('.000Z', 'Z'));
 });
+
+test('eStargz flushes large metadata before processing the next entry', async () => {
+  const metadata = encodePax(new Map([['SCHILY.xattr.user.large', 'x'.repeat(4 * 1024 * 1024)]]));
+  const archive = Buffer.concat([entryHeader('metadata', 'x', metadata.length), metadata,
+    Buffer.alloc((512 - metadata.length % 512) % 512), entryHeader('file', '0'), Buffer.alloc(1024)]);
+  const { compressed } = await encode(archive, 1);
+  assert.deepEqual(gunzipSync(compressed).subarray(0, archive.length), archive);
+});
+
+test('eStargz preserves payload bytes attached to a non-regular tar entry', async () => {
+  const payload = Buffer.alloc(4 * 1024 * 1024, 0x6a);
+  const archive = Buffer.concat([entryHeader('device-payload', '3', payload.length), payload, Buffer.alloc(1024)]);
+  const { compressed } = await encode(archive, 1);
+  assert.deepEqual(gunzipSync(compressed).subarray(0, archive.length), archive);
+});

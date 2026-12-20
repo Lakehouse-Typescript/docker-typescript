@@ -32,6 +32,15 @@ test('Journal reads filter priorities and time ranges', async (t) => {
   assert.throws(() => decodeJournalEntry(JSON.stringify({ MESSAGE: 'x', PRIORITY: '6', __REALTIME_TIMESTAMP: 'bad' })), { statusCode: 502 });
 });
 
+test('Journal reader skips blank and irrelevant entries', async (t) => {
+  const valid = { MESSAGE: 'visible', PRIORITY: '6', __REALTIME_TIMESTAMP: '1000000' };
+  const ignored = { MESSAGE: null, PRIORITY: '6', __REALTIME_TIMESTAMP: '1000000' };
+  const path = await command(t, 'process.stdout.write(' + JSON.stringify('\n' + JSON.stringify(ignored) + '\n' + JSON.stringify(valid) + '\n') + ');');
+  const entries = [];
+  for await (const entry of readJournalLogs({ id: 'abc' }, { tail: Infinity, follow: false }, path)) {entries.push(entry);}
+  assert.deepEqual(entries.map((entry) => entry.content.toString()), ['visible\n']);
+});
+
 test('Journal reader reports command failures and stops on cancellation', { timeout: 10000 }, async (t) => {
   const failed = await command(t, 'process.stderr.write("journal unavailable"); process.exitCode = 1;');
   const collect = async (options, path) => {

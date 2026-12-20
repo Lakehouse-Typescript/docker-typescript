@@ -13,6 +13,7 @@ import { defaultEngineConfig } from '../dist/daemon/config.js';
 import { startEngine } from '../dist/daemon/server.js';
 import { EngineEventBus } from '../dist/engine/events.js';
 import { ImageStore } from '../dist/images/store.js';
+import { RegistryClient } from '../dist/images/registry-client.js';
 import { PluginEngine } from '../dist/plugins/engine.js';
 
 async function pluginFixture(t) {
@@ -50,6 +51,27 @@ async function pluginFixture(t) {
   return { root, archive, plugins, images, events, engineConfig, config };
 }
 
+function rewriteTarMember(bytes, previousName, nextName) {
+  const archive = Buffer.from(bytes);
+  for (let offset = 0; offset + 512 <= archive.length;) {
+    const header = archive.subarray(offset, offset + 512);
+    if (header.every((byte) => byte === 0)) {break;}
+    const name = header.subarray(0, 100).toString('utf8').replace(/\0.*$/, '');
+    const size = Number.parseInt(header.subarray(124, 136).toString('ascii').replace(/\0.*$/, '').trim() || '0', 8);
+    if (name === previousName) {
+      assert.ok(Buffer.byteLength(nextName) < 100);
+      header.fill(0, 0, 100);
+      header.write(nextName, 0, 'utf8');
+      header.fill(0x20, 148, 156);
+      const checksum = header.reduce((sum, byte) => sum + byte, 0);
+      header.write(checksum.toString(8).padStart(6, '0') + '\0 ', 148, 'ascii');
+      return archive;
+    }
+    offset += 512 + Math.ceil(size / 512) * 512;
+  }
+  assert.fail('Tar member was not found: ' + previousName);
+}
+
 test('Local plugins validate settings, activate, communicate and persist', { timeout: 30000 }, async (t) => {
   const { root, archive, plugins, images, events, engineConfig } = await pluginFixture(t);
   await plugins.createFromArchive('demo', Readable.from(archive));
@@ -57,13 +79,17 @@ test('Local plugins validate settings, activate, communicate and persist', { tim
   assert.equal(plugin.Name, 'demo:latest');
   assert.equal(plugin.Enabled, false);
   assert.equal(plugins.canonicalName(plugin.Id.slice(0, 12)), 'demo:latest');
+  assert.equal((await plugins.list({ enabled: ['true'] })).length, 0);
   assert.equal((await plugins.list({ capability: ['volumedriver'] })).length, 1);
   assert.equal((await plugins.list({ capability: ['networkdriver'] })).length, 0);
+  await assert.rejects(plugins.list({ enabled: ['enabled-ish'] }), { statusCode: 400 });
   assert.equal(plugins.referencedBlobDigests().length, 3);
   await assert.rejects(plugins.createFromArchive('demo', Readable.from(archive)), { statusCode: 409 });
   await assert.rejects(plugins.inspect('missing'), { statusCode: 404 });
   await assert.rejects(plugins.enable('missing'), { statusCode: 404 });
   await assert.rejects(plugins.call('demo', 'VolumeDriver.Get', {}), { statusCode: 503 });
+  await assert.rejects(plugins.callForCapability('demo', 'networkdriver', 'NetworkDriver.Get', {}), { statusCode: 501 });
+  assert.equal(plugins.info().Volume.includes('demo:latest'), false);
   assert.throws(() => plugins.socketPathForCapability('demo', 'volumedriver'), { statusCode: 503 });
   assert.throws(() => plugins.socketPathForCapability('demo', 'networkdriver'), { statusCode: 501 });
   for (const values of [null, ['bad'], ['FIXED=changed'], ['unknown=value']]) {
@@ -76,7 +102,19 @@ test('Local plugins validate settings, activate, communicate and persist', { tim
   assert.equal(settings.Mounts[0].Source, root);
   assert.equal(settings.Devices[0].Path, '/dev/null');
 
+  const originalWaitForActivation = plugins.waitForActivation.bind(plugins);
+  let activationStarted;
+  const activationStartedPromise = new Promise((resolve) => {activationStarted = resolve;});
+  let releaseActivation;
+  const activationGate = new Promise((resolve) => {releaseActivation = resolve;});
+  plugins.waitForActivation = async (...args) => {activationStarted(); await activationGate; await originalWaitForActivation(...args);};
+  const initialEnable = plugins.enable('demo', 10);
+  await activationStartedPromise;
   await plugins.enable('demo', 10);
+  releaseActivation();
+  plugins.waitForActivation = originalWaitForActivation;
+  await initialEnable;
+  assert.equal((await plugins.list({ enabled: ['true'] })).length, 1);
   assert.equal((await plugins.inspect('demo')).Enabled, true);
   assert.ok(plugins.info().Volume.includes('demo:latest'));
   assert.ok(plugins.info().Log.includes('demo:latest'));
@@ -106,6 +144,277 @@ test('Local plugins validate settings, activate, communicate and persist', { tim
     assert.equal((await restored.list()).length, 0);
   } finally {
     await restored.shutdown();
+  }
+});
+
+test('Plugin privilege discovery covers host resources and validates accepted privileges', async (t) => {
+  const { plugins, root } = await pluginFixture(t);
+  const config = {
+    Network: { Type: 'host' }, IpcHost: true, PidHost: true,
+    Mounts: [{ Name: 'data', Source: root, Destination: '/data' }],
+    Linux: { Devices: [{ Name: 'null', Path: '/dev/null' }], AllowAllDevices: true, Capabilities: ['CAP_NET_ADMIN'] },
+  };
+  plugins.fetchPlugin = async () => ({ config });
+  const privileges = await plugins.privileges('example/plugin:latest');
+  assert.deepEqual(privileges.map(({ Name }) => Name), [
+    'network', 'host ipc namespace', 'host pid namespace', 'mount', 'device', 'allow-all-devices', 'capabilities',
+  ]);
+  await assert.rejects(plugins.pull('example/plugin:latest', 'copy', null), { statusCode: 400 });
+  await assert.rejects(plugins.pull('example/plugin:latest', 'copy', [{ Name: 'capabilities', Value: [1] }]), { statusCode: 400 });
+});
+
+test('Plugin pulls remove temporary roots when a referenced layer is unavailable', async (t) => {
+  const { plugins, config, engineConfig } = await pluginFixture(t);
+  const publicConfig = { ...config, Network: { Type: 'null' }, IpcHost: false, PidHost: false,
+    Mounts: [], Linux: {}, rootfs: { type: 'layers', diff_ids: ['sha256:' + 'f'.repeat(64)] } };
+  const layer = { mediaType: 'application/vnd.docker.image.rootfs.diff.tar.gzip',
+    digest: 'sha256:' + 'e'.repeat(64), size: 1 };
+  plugins.fetchPlugin = async () => ({ reference: { registry: 'docker.io', repository: 'example/plugin' },
+    pluginReference: 'example/plugin:latest', config: publicConfig, configBytes: Buffer.from(JSON.stringify(publicConfig)),
+    configDigest: 'sha256:' + 'a'.repeat(64), manifestDigest: 'sha256:' + 'b'.repeat(64), layers: [layer],
+    manifest: { schemaVersion: 2, mediaType: 'application/vnd.docker.distribution.manifest.v2+json',
+      config: { mediaType: 'application/vnd.docker.plugin.v1+json', digest: 'sha256:' + 'a'.repeat(64), size: 1 }, layers: [layer] } });
+  await assert.rejects(plugins.pull('example/plugin:latest', 'missing-layer', []), /rootfs layer is missing from local storage/);
+  assert.deepEqual(await readdir(join(engineConfig.dataRoot, 'plugins', 'tmp')), []);
+});
+
+test('Plugin creation removes partial installation after a metadata save failure', async (t) => {
+  const { archive, plugins, engineConfig } = await pluginFixture(t);
+  const pluginDirectory = join(engineConfig.dataRoot, 'plugins');
+  const before = await readdir(pluginDirectory);
+  const save = plugins.save.bind(plugins);
+  plugins.save = async () => {throw new Error('metadata unavailable');};
+  try {
+    await assert.rejects(plugins.createFromArchive('save-failure', Readable.from(archive)), /metadata unavailable/);
+  } finally {plugins.save = save;}
+  assert.equal((await plugins.list()).length, 0);
+  assert.deepEqual(await readdir(pluginDirectory), before);
+  assert.deepEqual(await readdir(join(engineConfig.dataRoot, 'plugins', 'tmp')), []);
+});
+
+test('Plugin startup ignores unrelated entries in its record directory', async (t) => {
+  const { plugins, images, events, engineConfig } = await pluginFixture(t);
+  const records = join(engineConfig.dataRoot, 'plugins', 'records');
+  await writeFile(join(records, 'notes.txt'), 'not a plugin record');
+  await mkdir(join(records, 'temporary-directory'));
+  const restored = new PluginEngine(engineConfig, images, events);
+  await restored.initialize();
+  try {assert.deepEqual(await restored.list(), []);}
+  finally {await restored.shutdown();}
+  assert.equal((await plugins.list()).length, 0);
+});
+
+test('Swarm task release ignores missing IDs and removes the last task-owned plugin', async (t) => {
+  const { archive, plugins } = await pluginFixture(t);
+  await plugins.createFromArchive('ordinary', Readable.from(archive));
+  await plugins.releaseSwarmTask('missing-task');
+  const plugin = await plugins.inspect('ordinary');
+  plugins.records.set(plugin.Id, { ...plugins.records.get(plugin.Id), swarmServiceId: undefined, swarmTaskIds: ['unowned-task'] });
+  await plugins.releaseSwarmTask('unowned-task');
+  assert.equal((await plugins.inspect('ordinary')).Id, plugin.Id);
+  plugins.records.set(plugin.Id, { ...plugins.records.get(plugin.Id), swarmServiceId: 'service', swarmTaskIds: ['orphan-task'] });
+  await plugins.releaseSwarmTask('orphan-task');
+  await assert.rejects(plugins.inspect('ordinary'), { statusCode: 404 });
+});
+
+test('Plugin lookup reports ambiguous ID prefixes and invalid references', async (t) => {
+  const { archive, plugins } = await pluginFixture(t);
+  await plugins.createFromArchive('first', Readable.from(archive));
+  const original = plugins.records.get((await plugins.inspect('first')).Id);
+  const first = { ...original, plugin: { ...original.plugin, Id: 'abcdef' + '1'.repeat(58) } };
+  const second = { ...original, plugin: { ...original.plugin, Id: 'abcdef' + '2'.repeat(58), Name: 'second:latest' } };
+  plugins.records.clear();
+  plugins.records.set(first.plugin.Id, first);
+  plugins.records.set(second.plugin.Id, second);
+  await assert.rejects(plugins.inspect('abcdef'), { statusCode: 409 });
+  await assert.rejects(plugins.inspect('invalid@reference'), { statusCode: 404 });
+});
+
+test('Plugin runtime specifications reject unsafe and malformed settings before launch', async (t) => {
+  const { archive, plugins } = await pluginFixture(t);
+  await plugins.createFromArchive('runtime-spec-edges', Readable.from(archive));
+  const plugin = await plugins.inspect('runtime-spec-edges');
+  const original = plugins.records.get(plugin.Id);
+  const cases = [
+    [{ Interface: { ...original.plugin.Config.Interface, Socket: '../escape' } }, /relative path/],
+    [{ Interface: { ...original.plugin.Config.Interface, Socket: 's'.repeat(120) } }, /socket path exceeds/],
+    [{ Entrypoint: [] }, /non-empty Entrypoint/],
+    [{ Entrypoint: [1] }, /Expected an array of strings/],
+    [{ Linux: { ...original.plugin.Config.Linux, Capabilities: ['bad!'] } }, /Invalid plugin Linux capability/],
+  ];
+  for (const [changes, expected] of cases) {
+    const record = { ...original, plugin: { ...original.plugin,
+      Config: { ...original.plugin.Config, ...changes } } };
+    plugins.records.set(plugin.Id, record);
+    await assert.rejects(plugins.enable(plugin.Id), expected);
+  }
+  plugins.records.set(plugin.Id, original);
+  const callSocket = plugins.callSocket.bind(plugins);
+  plugins.callSocket = async () => ({ Implements: ['docker.networkdriver/1.0'] });
+  try {
+    await assert.rejects(plugins.enable(plugin.Id, 1), /did not activate within 1 seconds/);
+  } finally {
+    plugins.callSocket = callSocket;
+  }
+});
+
+test('Plugin pushes verify blobs and skip duplicate descriptors', async (t) => {
+  const { archive, plugins, images } = await pluginFixture(t);
+  await plugins.createFromArchive('push-edges', Readable.from(archive));
+  const plugin = await plugins.inspect('push-edges');
+  const record = plugins.records.get(plugin.Id);
+  assert.ok(record.layers.length > 0);
+
+  images.hasBlob = async () => false;
+  await assert.rejects(plugins.push(plugin.Name), /Plugin blob is missing from local storage/);
+
+  const pushed = [];
+  t.mock.method(RegistryClient.prototype, 'pushBlob', async (...args) => {pushed.push(args);});
+  t.mock.method(RegistryClient.prototype, 'pushManifest', async () => 'sha256:published');
+  images.hasBlob = async (digest, size) => size === undefined || digest === record.configDigest;
+  await assert.rejects(plugins.push(plugin.Name), /Plugin is missing verified registry blob/);
+  assert.equal(pushed.length, 1);
+
+  plugins.records.set(plugin.Id, { ...record, layers: [{ digest: record.configDigest, size: 1 }] });
+  images.hasBlob = async () => true;
+  pushed.length = 0;
+  await plugins.push(plugin.Name);
+  assert.equal(pushed.length, 1);
+});
+
+test('Plugin RPC handles empty, invalid, oversized and timed-out responses', { timeout: 30000 }, async (t) => {
+  const { archive, plugins } = await pluginFixture(t);
+  await plugins.createFromArchive('rpc-edges', Readable.from(archive));
+  await plugins.enable('rpc-edges', 10);
+  assert.deepEqual(await plugins.call('rpc-edges', 'VolumeDriver.Empty', {}), {});
+  await assert.rejects(plugins.call('rpc-edges', 'VolumeDriver.Status', {}),
+    (error) => error.statusCode === 500 && /HTTP 503/.test(error.message));
+  await assert.rejects(plugins.call('rpc-edges', 'VolumeDriver.Array', {}),
+    (error) => error.statusCode === 502 && /invalid JSON/.test(error.message));
+  await assert.rejects(plugins.call('rpc-edges', 'VolumeDriver.Large', {}),
+    (error) => error.statusCode === 502 && /4 MiB size limit/.test(error.message));
+  await assert.rejects(plugins.callSocket(plugins.records.get((await plugins.inspect('rpc-edges')).Id),
+    'VolumeDriver.Slow', {}, 100), /timed out/);
+
+  const plugin = await plugins.inspect('rpc-edges');
+  const record = plugins.records.get(plugin.Id);
+  plugins.records.set(plugin.Id, { ...record, plugin: { ...record.plugin,
+    Config: { ...record.plugin.Config, Interface: { ...record.plugin.Config.Interface, Socket: '../escape' } } } });
+  await assert.rejects(plugins.call('rpc-edges', 'VolumeDriver.Get', {}),
+    (error) => error.statusCode === 500 && /socket path is invalid/.test(error.message));
+  assert.throws(() => plugins.socketPathForCapability('rpc-edges', 'volumedriver'),
+    (error) => error.statusCode === 500 && /socket path is invalid/.test(error.message));
+  plugins.records.set(plugin.Id, record);
+  await assert.rejects(plugins.upgrade('rpc-edges', 'registry/plugin:latest', []),
+    (error) => error.statusCode === 409 && /disabled before it can be upgraded/.test(error.message));
+  await plugins.disable('rpc-edges', true);
+});
+
+test('Plugin registry manifests validate schemas, descriptors and config layer metadata', async (t) => {
+  const { plugins, engineConfig, config } = await pluginFixture(t);
+  let configBytes = Buffer.from(JSON.stringify({ ...config, rootfs: { type: 'layers', diff_ids: [] } }));
+  let configDigest = 'sha256:' + createHash('sha256').update(configBytes).digest('hex');
+  const configDescriptor = { mediaType: 'application/vnd.docker.plugin.v1+json', digest: configDigest, size: configBytes.length };
+  const configBlobs = new Map([[configDigest, configBytes]]);
+  let manifest = { schemaVersion: 2, mediaType: 'application/vnd.docker.distribution.manifest.v2+json',
+    config: configDescriptor, layers: [] };
+  const registry = createServer((request, response) => {
+    const url = new URL(request.url, 'http://registry.local');
+    const path = decodeURIComponent(url.pathname);
+    if (path.endsWith('/manifests/latest')) {
+      response.writeHead(200, { 'content-type': 'application/vnd.docker.distribution.manifest.v2+json' });
+      response.end(JSON.stringify(manifest));
+      return;
+    }
+    const blobDigest = path.split('/blobs/')[1];
+    if (blobDigest && configBlobs.has(blobDigest)) {
+      const bytes = configBlobs.get(blobDigest);
+      response.writeHead(200, { 'content-length': bytes.length });
+      response.end(bytes);
+      return;
+    }
+    response.writeHead(404).end();
+  });
+  registry.listen(0, '127.0.0.1');
+  await once(registry, 'listening');
+  t.after(async () => {
+    registry.closeAllConnections();
+    await new Promise((resolve) => registry.close(resolve));
+  });
+  const host = '127.0.0.1:' + registry.address().port;
+  engineConfig.insecureRegistries.push(host);
+  const remote = host + '/plugin:latest';
+
+  for (const [value, expected] of [
+    [null, /invalid plugin manifest/],
+    [{ ...manifest, schemaVersion: 1 }, /invalid plugin manifest/],
+    [{ ...manifest, mediaType: 'application/json' }, /not a Docker plugin manifest/],
+    [{ ...manifest, config: null }, /not a Docker plugin manifest/],
+    [{ ...manifest, config: { ...configDescriptor, size: -1 } }, /invalid plugin config descriptor/],
+    [{ ...manifest, config: { ...configDescriptor, digest: 'invalid' } }, /invalid plugin config digest/],
+    [{ ...manifest, config: { ...configDescriptor, mediaType: 'application/json' } }, /does not contain a Docker plugin config/],
+    [{ ...manifest, config: { ...configDescriptor, size: 16 * 1024 * 1024 + 1 } }, /16 MiB size limit/],
+    [{ ...manifest, layers: [{ mediaType: 'application/json', digest: configDigest, size: 1 }] }, /unsupported rootfs layer type/],
+    [{ ...manifest, layers: [{ mediaType: 'application/vnd.docker.image.rootfs.diff.tar.gzip', digest: 'invalid', size: 1 }] }, /invalid plugin layer 0 digest/],
+    [{ ...manifest, layers: [{ mediaType: 'application/vnd.docker.image.rootfs.diff.tar.gzip', digest: configDigest, size: 1 }] }, /diff_ids do not match/],
+  ]) {
+    manifest = value;
+    await assert.rejects(plugins.privileges(remote), expected);
+  }
+  configBytes = Buffer.from('{');
+  configDigest = 'sha256:' + createHash('sha256').update(configBytes).digest('hex');
+  configBlobs.set(configDigest, configBytes);
+  manifest = { schemaVersion: 2, mediaType: 'application/vnd.docker.distribution.manifest.v2+json',
+    config: { ...configDescriptor, digest: configDigest, size: configBytes.length }, layers: [] };
+  await assert.rejects(plugins.privileges(remote), /Registry plugin config is not valid JSON/);
+});
+
+test('Plugin shutdown logs runtime cleanup errors and can be retried', { timeout: 30000 }, async (t) => {
+  const { archive, plugins } = await pluginFixture(t);
+  await plugins.createFromArchive('shutdown-error', Readable.from(archive));
+  await plugins.enable('shutdown-error', 10);
+  const originalStopRuntime = plugins.stopRuntime.bind(plugins);
+  const errors = [];
+  t.mock.method(console, 'error', (...args) => {errors.push(args);});
+  plugins.stopRuntime = async () => {throw new Error('runtime cleanup unavailable');};
+  await plugins.shutdown();
+  assert.ok(errors.some(([message]) => message === 'Plugin shutdown failed:'));
+  plugins.stopRuntime = originalStopRuntime;
+  await plugins.shutdown();
+});
+
+test('Concurrent plugin disable requests serialize and failed rollback is reported', { timeout: 30000 }, async (t) => {
+  const { archive, plugins } = await pluginFixture(t);
+  await plugins.createFromArchive('concurrent-disable', Readable.from(archive));
+  await plugins.enable('concurrent-disable', 10);
+  const stopRuntime = plugins.stopRuntime.bind(plugins);
+  let continueStop;
+  let stopStarted;
+  const gate = new Promise((resolve) => {continueStop = resolve;});
+  const started = new Promise((resolve) => {stopStarted = resolve;});
+  plugins.stopRuntime = async (record) => {stopStarted(); await gate; await stopRuntime(record);};
+  const first = plugins.disable('concurrent-disable', true);
+  await started;
+  await assert.rejects(plugins.disable('concurrent-disable', true), { statusCode: 409 });
+  continueStop();
+  await first;
+  assert.equal((await plugins.inspect('concurrent-disable')).Enabled, false);
+
+  await plugins.createFromArchive('rollback-error', Readable.from(archive));
+  await plugins.enable('rollback-error', 10);
+  const originalSave = plugins.save.bind(plugins);
+  const originalStartRuntime = plugins.startRuntime.bind(plugins);
+  const errors = [];
+  t.mock.method(console, 'error', (...args) => {errors.push(args);});
+  plugins.save = async () => {throw new Error('metadata unavailable');};
+  plugins.startRuntime = async () => {throw new Error('runtime unavailable');};
+  try {
+    await assert.rejects(plugins.disable('rollback-error', true), /metadata unavailable/);
+    assert.ok(errors.some(([message]) => message === 'Plugin rollback restart failed:'));
+    assert.equal((await plugins.inspect('rollback-error')).Enabled, true);
+  } finally {
+    plugins.save = originalSave;
+    plugins.startRuntime = originalStartRuntime;
   }
 });
 
@@ -211,9 +520,22 @@ test('Swarm plugin tasks share ownership and release the plugin after the last t
   const second = await plugins.prepareSwarmTask('second', 'service', { ...spec, Disabled: false });
   assert.equal(second.Id, first.Id);
   assert.equal(second.Enabled, true);
+  const third = await plugins.prepareSwarmTask('third', 'service', spec);
+  assert.equal(third.Enabled, false);
+  assert.equal(await plugins.swarmTaskMatches('second', 'service', false), false);
+  const enabledAgain = await plugins.prepareSwarmTask('second', 'service', { ...spec, Disabled: false });
+  assert.equal(enabledAgain.Enabled, true);
   await plugins.releaseSwarmTask('first');
   assert.equal(await plugins.swarmTaskMatches('first', 'service', true), false);
   assert.equal(await plugins.swarmTaskMatches('second', 'service', false), true);
+  await plugins.releaseStaleSwarmTasks([]);
+  await assert.rejects(plugins.inspect('swarm-demo'), { statusCode: 404 });
+
+  const orphan = await plugins.prepareSwarmTask('orphan', 'service', spec);
+  const record = plugins.records.get(orphan.Id);
+  const orphaned = { ...record, swarmTaskIds: [] };
+  await plugins.save(orphaned);
+  plugins.records.set(orphan.Id, orphaned);
   await plugins.releaseStaleSwarmTasks([]);
   await assert.rejects(plugins.inspect('swarm-demo'), { statusCode: 404 });
 });
@@ -230,11 +552,27 @@ test('Failed Swarm plugin activation removes the task-owned installation', async
   await assert.rejects(plugins.inspect('failed'), { statusCode: 404 });
 });
 
+test('Swarm task cleanup failures are reported after activation errors', async (t) => {
+  const { root, plugins, config } = await pluginFixture(t);
+  const publicConfig = { ...config, Network: { Type: 'null' }, IpcHost: false, PidHost: false, Mounts: [], Linux: {} };
+  const hash = 'sha256:' + 'b'.repeat(64);
+  t.mock.method(plugins, 'fetchPlugin', async (remote) => ({ pluginReference: remote, config: publicConfig,
+    configDigest: hash, manifestDigest: hash, layers: [] }));
+  t.mock.method(plugins, 'unpackPulledRootfs', async () => mkdtemp(join(root, 'unpacked-')));
+  t.mock.method(plugins, 'enable', async () => {throw new Error('activation failed');});
+  t.mock.method(plugins, 'releaseSwarmTaskLocked', async () => {throw new Error('cleanup failed');});
+  const logged = [];
+  t.mock.method(console, 'error', (...args) => {logged.push(args);});
+
+  await assert.rejects(plugins.prepareSwarmTask('task', 'service', { Name: 'failed-cleanup', Remote: 'demo:latest' }), /activation failed/);
+  assert.deepEqual(logged, [['Swarm plugin task cleanup failed:', 'task', 'cleanup failed']]);
+});
+
 test('Plugin archives reject missing and malformed configuration', async (t) => {
   const { root, plugins, config, engineConfig } = await pluginFixture(t);
   const source = join(root, 'invalid');
   await mkdir(join(source, 'rootfs'), { recursive: true });
-  const archive = () => Readable.from(execFileSync('tar', ['-cf', '-', '-C', source, '.']));
+  const archive = () => Readable.from(execFileSync('tar', ['-cf', '-', '-C', source, '.'], { maxBuffer: 32 * 1024 * 1024 }));
   await assert.rejects(plugins.createFromArchive('invalid', archive()), { statusCode: 400 });
   for (const value of [
     null,
@@ -249,6 +587,9 @@ test('Plugin archives reject missing and malformed configuration', async (t) => 
     await assert.rejects(plugins.createFromArchive('invalid', archive()), { statusCode: 400 });
   }
   await writeFile(join(source, 'config.json'), JSON.stringify(config));
+  await writeFile(join(source, 'config.json'), Buffer.alloc(16 * 1024 * 1024 + 1, 0x20));
+  await assert.rejects(plugins.createFromArchive('oversized-config', archive()), { statusCode: 413 });
+  await writeFile(join(source, 'config.json'), JSON.stringify(config));
   const oversized = Readable.from([]);
   oversized.headers = { 'content-length': String(32 * 1024 ** 3 + 1) };
   await assert.rejects(plugins.createFromArchive('invalid', oversized), { statusCode: 413 });
@@ -261,6 +602,91 @@ test('Plugin archives reject missing and malformed configuration', async (t) => 
   await assert.rejects(plugins.createFromArchive('invalid', archive()), /does not contain a rootfs/);
   await writeFile(join(source, 'rootfs'), 'file');
   await assert.rejects(plugins.createFromArchive('invalid', archive()), /rootfs must be a directory/);
+  const unsafe = rewriteTarMember(execFileSync('tar', ['-cf', '-', '-C', source, '.']), './config.json', '../config.json');
+  await assert.rejects(plugins.createFromArchive('unsafe', Readable.from(unsafe)), /unsafe path/);
+  const absolute = rewriteTarMember(execFileSync('tar', ['-cf', '-', '-C', source, '.']), './config.json', 'C:/config.json');
+  await assert.rejects(plugins.createFromArchive('absolute', Readable.from(absolute)), /unsafe path/);
+  assert.deepEqual(await readdir(join(engineConfig.dataRoot, 'plugins', 'tmp')), []);
+});
+
+test('Plugin archive creation reports rootfs packaging failures and removes temporary data', async (t) => {
+  const { root, archive, plugins, engineConfig } = await pluginFixture(t);
+  const bin = join(root, 'bin');
+  await mkdir(bin);
+  const tar = join(bin, 'tar');
+  await writeFile(tar, '#!/bin/sh\ncase " $* " in *" --create "*) printf "archive refused\\n" >&2; exit 2;; esac\nexec /usr/bin/tar "$@"\n');
+  await chmod(tar, 0o700);
+  const previousPath = process.env.PATH;
+  process.env.PATH = bin + ':' + (previousPath ?? '');
+  try {
+    await assert.rejects(plugins.createFromArchive('failed-layer', Readable.from(archive)), /archive refused/);
+  } finally {
+    if (previousPath === undefined) {delete process.env.PATH;} else {process.env.PATH = previousPath;}
+  }
+  assert.deepEqual(await readdir(join(engineConfig.dataRoot, 'plugins', 'tmp')), []);
+});
+
+test('Plugin archive creation reports failures while reading indexed members', async (t) => {
+  const { root, archive, plugins, engineConfig } = await pluginFixture(t);
+  const bin = join(root, 'bin');
+  await mkdir(bin);
+  const tar = join(bin, 'tar');
+  await writeFile(tar, '#!/bin/sh\ncase " $* " in *" --to-stdout "*) printf "entry read failed\\n" >&2; exit 2;; esac\nexec /usr/bin/tar "$@"\n');
+  await chmod(tar, 0o700);
+  const previousPath = process.env.PATH;
+  process.env.PATH = bin + ':' + (previousPath ?? '');
+  try {
+    await assert.rejects(plugins.createFromArchive('read-failure', Readable.from(archive)), /entry read failed/);
+  } finally {
+    if (previousPath === undefined) {delete process.env.PATH;} else {process.env.PATH = previousPath;}
+  }
+  assert.deepEqual(await readdir(join(engineConfig.dataRoot, 'plugins', 'tmp')), []);
+});
+
+test('Plugin archive creation reports a rootfs omitted during extraction', async (t) => {
+  const { root, archive, plugins, engineConfig } = await pluginFixture(t);
+  const bin = join(root, 'bin');
+  await mkdir(bin);
+  const tar = join(bin, 'tar');
+  await writeFile(tar, '#!/bin/sh\ncase " $* " in *" --extract --file="*) exit 0;; esac\nexec /usr/bin/tar "$@"\n');
+  await chmod(tar, 0o700);
+  const previousPath = process.env.PATH;
+  process.env.PATH = bin + ':' + (previousPath ?? '');
+  try {
+    await assert.rejects(plugins.createFromArchive('missing-rootfs', Readable.from(archive)), /does not contain a rootfs directory/);
+  } finally {
+    if (previousPath === undefined) {delete process.env.PATH;} else {process.env.PATH = previousPath;}
+  }
+  assert.deepEqual(await readdir(join(engineConfig.dataRoot, 'plugins', 'tmp')), []);
+});
+
+test('Plugin upgrades restore the previous rootfs when the new rootfs cannot be installed', async (t) => {
+  const { root, archive, plugins, engineConfig, config } = await pluginFixture(t);
+  await plugins.createFromArchive('rollback', Readable.from(archive));
+  const plugin = await plugins.inspect('rollback');
+  const installedFile = join(engineConfig.dataRoot, 'plugins', plugin.Id, 'rootfs', 'plugin');
+  const publicConfig = { ...config, Network: { Type: 'null' }, IpcHost: false, PidHost: false, Mounts: [], Linux: {} };
+  plugins.fetchPlugin = async (remote) => ({ pluginReference: remote, config: publicConfig, configDigest: 'sha256:' + 'a'.repeat(64),
+    manifestDigest: 'sha256:' + 'b'.repeat(64), layers: [] });
+  plugins.unpackPulledRootfs = async () => join(root, 'missing-rootfs');
+
+  await assert.rejects(plugins.upgrade('rollback', 'demo:v2', []), { code: 'ENOENT' });
+  assert.equal(await readFile(installedFile, 'utf8'), 'fixture');
+});
+
+test('Plugin archive creation verifies stored layers and reports store errors', async (t) => {
+  const { archive, plugins, images, engineConfig } = await pluginFixture(t);
+  const putBlobStream = images.putBlobStream.bind(images);
+  images.putBlobStream = async (...args) => {
+    await putBlobStream(...args);
+    return { digest: 'sha256:' + '0'.repeat(64), size: 0 };
+  };
+  await assert.rejects(plugins.createFromArchive('bad-digest', Readable.from(archive)), /failed its digest check/);
+
+  images.putBlobStream = async () => {throw 'store stream failed';};
+  await assert.rejects(plugins.createFromArchive('bad-store', Readable.from(archive)), /Could not package plugin rootfs: store stream failed/);
+  images.putBlobStream = putBlobStream;
+  await assert.rejects(plugins.createFromArchive('invalid-tar', Readable.from(Buffer.from('not a tar archive'))), /does not look like a tar archive/);
   assert.deepEqual(await readdir(join(engineConfig.dataRoot, 'plugins', 'tmp')), []);
 });
 
@@ -345,12 +771,21 @@ test('Plugin manifests validate mounts, devices, settings and runtime metadata',
   const env = { Name: 'MODE', Description: '', Value: 'test', Settable: ['value'] };
   const device = { Name: 'device', Description: '', Path: '/dev/null', Settable: ['path'] };
   const invalid = [
+    [{ Interface: { ...config.Interface, Types: [] } }, /Interface.Types must contain strings/],
+    [{ Interface: { ...config.Interface, Socket: '../plugin.sock' } }, /Interface.Socket must be a safe relative path/],
     [{ Interface: { ...config.Interface, ProtocolScheme: 'other' } }, /ProtocolScheme/],
+    [{ Entrypoint: [] }, /Entrypoint must contain executable strings/],
     [{ Entrypoint: ['/plugin', '\0'] }, /Entrypoint/], [{ Network: null }, /Network.Type/],
+    [{ Network: { Type: 1 } }, /Network.Type must be a string/],
     [{ Linux: null }, /Linux config/], [{ Linux: { AllowAllDevices: 'yes' } }, /AllowAllDevices/],
+    [{ Linux: { Capabilities: [1] } }, /Linux.Capabilities must be an array of strings/],
+    [{ Linux: { Devices: 'invalid' } }, /Devices must be an array/],
     [{ IpcHost: 1 }, /IpcHost/], [{ PidHost: 'true' }, /PidHost/],
     [{ Linux: { Capabilities: [1] } }, /Capabilities/], [{ Linux: { Devices: [null] } }, /must be an object/],
-    [{ Mounts: [null] }, /must be an object/], [{ Mounts: [{ ...mount, Description: null }] }, /Description/],
+    [{ Mounts: [null] }, /must be an object/], [{ Mounts: 'invalid' }, /Mounts must be an array/],
+    [{ Env: 'invalid' }, /Env must be an array/], [{ Mounts: [{ ...mount, Description: null }] }, /Description/],
+    [{ Mounts: [{ ...mount, Name: 1 }] }, /Mounts\[0\].Name must be a string/],
+    [{ Mounts: [{ ...mount, Destination: 'relative' }] }, /Destination must be an absolute path/],
     [{ Mounts: [{ ...mount, Destination: '/data/../other' }] }, /back traversals/],
     [{ Mounts: [{ ...mount, Source: 1 }] }, /Source must be a string/],
     [{ Mounts: [{ ...mount, Source: 'relative' }] }, /Source must be an absolute/],
@@ -359,15 +794,20 @@ test('Plugin manifests validate mounts, devices, settings and runtime metadata',
     [{ Mounts: [{ ...mount, Settable: ['destination'] }] }, /unsupported field/],
     [{ Mounts: [{ ...mount, Options: [1] }] }, /Options/], [{ Mounts: [mount, mount] }, /names must be unique/],
     [{ Env: [{ ...env, Settable: ['name'] }] }, /unsupported field/], [{ Env: [env, env] }, /names must be unique/],
+    [{ Env: [{ ...env, Name: 'BAD-NAME' }] }, /valid Name and string Value/],
+    [{ Env: [{ ...env, Value: 1 }] }, /Plugin Env\[0\]\.Value must be a string/],
     [{ Linux: { Devices: [{ ...device, Path: 3 }] } }, /Path must be a string/],
     [{ Linux: { Devices: [{ ...device, Path: '/dev/../etc/passwd' }] } }, /below \/dev/],
     [{ Linux: { Devices: [device, device] } }, /names must be unique/],
     [{ Args: null }, /Args must contain/], [{ Args: { Name: 'args', Description: '', Value: ['\0'] } }, /NUL bytes/],
+    [{ Args: { Name: 'args', Description: '', Value: 1 } }, /Args.Value must be an array of strings/],
     [{ WorkDir: 3 }, /WorkDir must be a string/], [{ WorkDir: '/a/../b' }, /safe absolute path/],
     [{ Description: 1 }, /Description must be a string/], [{ Documentation: false }, /Documentation must be a string/],
     [{ User: null }, /User must be an object/], [{ User: { UID: -1 } }, /User.UID/],
     [{ User: { GID: 2 ** 32 } }, /User.GID/], [{ PropagatedMount: 'relative' }, /safe absolute path/],
     [{ rootfs: { diff_ids: [1] } }, /diff_ids string array/], [{ rootfs: { diff_ids: ['invalid'] } }, /invalid diff ID/],
+    [{ rootfs: { diff_ids: 'invalid' } }, /rootfs must contain a diff_ids string array/],
+    [{ User: { UID: '123' } }, /Plugin User\.UID must be an unsigned 32-bit integer/],
   ];
   for (const [changes, error] of invalid) {
     await writeFile(join(source, 'config.json'), JSON.stringify({ ...config, ...changes }));
@@ -546,6 +986,8 @@ test('Plugin runtime specifications reflect settings and reject unavailable reso
   t.after(() => rm(deviceDirectory, { recursive: true, force: true }));
   const ordinaryDevice = join(deviceDirectory, 'file');
   await writeFile(ordinaryDevice, 'fixture');
+  await plugins.set('runtime-spec', ['Data=' + root, 'Device=relative']);
+  await assert.rejects(plugins.enable('runtime-spec'), /Plugin device Path must be an absolute \/dev path/);
   await plugins.set('runtime-spec', ['Data=' + root, 'Device=' + ordinaryDevice]);
   await assert.rejects(plugins.enable('runtime-spec'), /must name a character or block device/);
   await plugins.set('runtime-spec', ['Device=/dev/null', 'MODE=runtime', 'args=one two']);
@@ -566,4 +1008,42 @@ test('Plugin runtime specifications reflect settings and reject unavailable reso
   assert.ok(spec.mounts.some((mount) => mount.destination === '/etc/resolv.conf'));
   await plugins.disable('runtime-spec');
   await plugins.remove('runtime-spec');
+});
+
+test('Plugin startup rejects malformed persisted metadata', async (t) => {
+  const { archive, plugins, images, events, engineConfig } = await pluginFixture(t);
+  await plugins.createFromArchive('persisted', Readable.from(archive));
+  const plugin = await plugins.inspect('persisted');
+  const recordPath = join(engineConfig.dataRoot, 'plugins', 'records', plugin.Id + '.json');
+  const original = JSON.parse(await readFile(recordPath, 'utf8'));
+  const recordsPath = join(engineConfig.dataRoot, 'plugins', 'records');
+  await writeFile(join(recordsPath, 'ignored.txt'), 'not a record');
+  await mkdir(join(recordsPath, 'directory.json'));
+  const invalidRecords = [
+    ['invalid JSON', '{', /Could not read plugin metadata/],
+    ['invalid outer shape', '{}', /Plugin metadata has an invalid shape/],
+    ['invalid identifier', { ...original, plugin: { ...original.plugin, Id: 1 } }, /invalid shape/],
+    ['invalid service owner', { ...original, swarmServiceId: 1 }, /invalid shape/],
+    ['invalid task identifiers', { ...original, swarmTaskIds: [1] }, /invalid shape/],
+    ['invalid layer shape', { ...original, layers: [{ ...original.layers[0], size: -1 }] }, /invalid shape/],
+    ['invalid argument settings', { ...original, plugin: { ...original.plugin, Settings: { ...original.plugin.Settings, Args: null } } }, /invalid settings/],
+    ['invalid environment settings', { ...original, plugin: { ...original.plugin, Settings: { ...original.plugin.Settings, Env: [1] } } }, /invalid settings/],
+    ['invalid mount settings', { ...original, plugin: { ...original.plugin, Settings: { ...original.plugin.Settings, Mounts: [null] } } }, /invalid settings/],
+    ['invalid device settings', { ...original, plugin: { ...original.plugin, Settings: { ...original.plugin.Settings, Devices: [null] } } }, /invalid settings/],
+    ['invalid config digest', { ...original, configDigest: 'invalid' }, /invalid plugin data/],
+    ['invalid manifest digest', { ...original, manifestDigest: 'invalid' }, /invalid plugin data/],
+    ['invalid layer digest', { ...original, layers: original.layers.map((layer, index) => index === 0 ? { ...layer, digest: 'invalid' } : layer) }, /invalid plugin data/],
+    ['invalid config', { ...original, plugin: { ...original.plugin, Config: { ...original.plugin.Config, Interface: { Types: [1] } } } }, /invalid plugin data/],
+    ['digest plugin name', { ...original, plugin: { ...original.plugin, Name: 'persisted@sha256:' + '0'.repeat(64) } }, /invalid plugin data/],
+  ];
+  for (const [label, value, error] of invalidRecords) {
+    await writeFile(recordPath, typeof value === 'string' ? value : JSON.stringify(value));
+    const restored = new PluginEngine(engineConfig, images, events);
+    try {
+      await assert.rejects(restored.initialize(), error, label);
+    } finally {
+      await restored.shutdown();
+    }
+  }
+  await writeFile(recordPath, JSON.stringify(original));
 });

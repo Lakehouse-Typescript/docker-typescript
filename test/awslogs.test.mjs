@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -45,12 +45,21 @@ test('CloudWatch validates options and entity attributes', () => {
   const valid = parseAwsLogsConfig({ 'awslogs-group': 'group', 'awslogs-entity-service-name': 'web',
     'awslogs-entity-environment': 'prod', 'awslogs-entity-attributes': 'team=core,"detail=a,b"' });
   assert.equal(valid.attributes.detail, 'a,b');
+  assert.equal(parseAwsLogsConfig({ 'awslogs-group': 'group', 'awslogs-entity-service-name': 'web',
+    'awslogs-entity-environment': 'prod', 'awslogs-entity-attributes': '"detail=a""b"' }).attributes.detail, 'a"b');
+  assert.deepEqual(Object.keys(parseAwsLogsConfig({ 'awslogs-group': 'group', 'awslogs-entity-service-name': 'web',
+    'awslogs-entity-environment': 'prod', 'awslogs-entity-attributes': 'a=b,,c=d' }).attributes), ['a', 'c']);
   for (const options of [{}, { 'awslogs-group': 'g', 'awslogs-create-group': 'yes' },
     { 'awslogs-group': 'g', 'awslogs-force-flush-interval-seconds': '0' },
     { 'awslogs-group': 'g', 'awslogs-multiline-pattern': '[bad' },
     { 'awslogs-group': 'g', 'awslogs-format': 'json/emf', 'awslogs-multiline-pattern': '^x' },
     { 'awslogs-group': 'g', 'awslogs-entity-service-name': 'web' },
+    { 'awslogs-group': 'g', 'awslogs-entity-service-name': 'web', 'awslogs-entity-environment': 'prod', 'awslogs-entity-attributes': 'x="a"b' },
+    { 'awslogs-group': 'g', 'awslogs-entity-service-name': 'web', 'awslogs-entity-environment': 'prod', 'awslogs-entity-attributes': '"x=a' },
+    { 'awslogs-group': 'g', 'awslogs-entity-service-name': 'web', 'awslogs-entity-environment': 'prod',
+      'awslogs-entity-attributes': Array.from({ length: 11 }, (_, index) => 'a' + index + '=x').join(',') },
     { 'awslogs-group': 'g', 'awslogs-credentials-endpoint': '//example.com' },
+    { 'awslogs-group': 'g', 'awslogs-endpoint': 'https://user:pass@example.com' },
     { 'awslogs-group': 'g', 'awslogs-entity-service-name': 'a', 'awslogs-entity-environment': 'b', 'awslogs-entity-attributes': 'x=1,x=2' }]) {
     assert.throws(() => parseLogConfig({ Type: 'awslogs', Config: options }), { statusCode: 400 });
   }
@@ -193,4 +202,116 @@ test('CloudWatch resolves the region through instance metadata', { timeout: 1500
   assert.equal(requests.find((request) => request.path === '/latest/dynamic/instance-identity/document')
     .headers['x-aws-ec2-metadata-token'], 'metadata-token');
   assert.match(requests.find((request) => request.headers.authorization).headers.authorization, /us-west-2\/logs\/aws4_request/);
+});
+
+test('CloudWatch rejects missing template values in entity names', async (t) => {
+  const container = await fixture(t);
+  await assert.rejects(AwsLogsTransport.open({ 'awslogs-group': 'group',
+    'awslogs-entity-service-name': '{{.Missing}}', 'awslogs-entity-environment': 'prod' }, container, {}), { statusCode: 400 });
+});
+
+test('CloudWatch cancels nonblocking initialization when closed during a retry', { timeout: 10000 }, async (t) => {
+  let calls = 0;
+  const endpoint = await listen(t, (_req, res) => {calls++; reply(res, 400, { __type: 'AccessDeniedException' });});
+  const container = await fixture(t);
+  const transport = await AwsLogsTransport.open({ 'awslogs-group': 'group', 'awslogs-endpoint': endpoint }, container, {}, true);
+  await transport.close();
+  await transport.close();
+  assert.equal(calls, 1);
+});
+
+test('CloudWatch reports disabled instance metadata when region discovery fails', { timeout: 10000 }, async (t) => {
+  const keys = ['AWS_REGION', 'AWS_DEFAULT_REGION', 'AWS_EC2_METADATA_DISABLED'];
+  const old = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
+  t.after(() => {for (const key of keys) {if (old[key] === undefined) {delete process.env[key];} else {process.env[key] = old[key];}}});
+  delete process.env.AWS_REGION;
+  delete process.env.AWS_DEFAULT_REGION;
+  process.env.AWS_EC2_METADATA_DISABLED = 'true';
+  const container = await fixture(t);
+  await assert.rejects(AwsLogsTransport.open({ 'awslogs-group': 'group', 'awslogs-endpoint': 'http://127.0.0.1:1' }, container, {}),
+    /AWS instance metadata is disabled/);
+});
+
+test('CloudWatch discovers a region from the selected shared profile', async (t) => {
+  const keys = ['AWS_REGION', 'AWS_DEFAULT_REGION', 'AWS_EC2_METADATA_DISABLED', 'AWS_PROFILE', 'AWS_CONFIG_FILE', 'AWS_SDK_LOAD_CONFIG'];
+  const old = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
+  t.after(() => {for (const key of keys) {if (old[key] === undefined) {delete process.env[key];} else {process.env[key] = old[key];}}});
+  const container = await fixture(t);
+  const configPath = container.stdoutPath + '.aws-config';
+  await writeFile(configPath, '[profile test]\nregion = us-west-2\n');
+  delete process.env.AWS_REGION;
+  delete process.env.AWS_DEFAULT_REGION;
+  process.env.AWS_EC2_METADATA_DISABLED = 'true';
+  process.env.AWS_PROFILE = 'test';
+  process.env.AWS_CONFIG_FILE = configPath;
+  process.env.AWS_SDK_LOAD_CONFIG = '1';
+  const transport = await AwsLogsTransport.open({ 'awslogs-group': 'group', 'awslogs-endpoint': 'http://127.0.0.1:1',
+    'awslogs-create-stream': 'false' }, container, {});
+  await transport.close();
+});
+
+test('CloudWatch treats existing groups and streams as initialized', async () => {
+  const calls = [];
+  const transport = new AwsLogsTransport({ group: 'group', createStream: true, createGroup: true }, {
+    async send(command) {
+      calls.push(command.constructor.name);
+      const error = new Error('already exists');
+      error.name = calls.length === 1 ? 'ResourceNotFoundException' : 'ResourceAlreadyExistsException';
+      throw error;
+    },
+  }, 'stream');
+  await transport.initialize();
+  assert.equal(transport.ready, true);
+  assert.deepEqual(calls, ['CreateLogStreamCommand', 'CreateLogGroupCommand', 'CreateLogStreamCommand']);
+
+  const existing = new AwsLogsTransport({ group: 'group', createStream: true }, {
+    async send() {const error = new Error('exists'); error.name = 'ResourceAlreadyExistsException'; throw error;},
+  }, 'stream');
+  await existing.initialize();
+  assert.equal(existing.ready, true);
+});
+
+test('CloudWatch stops retrying initialization after shutdown and logs delivery failures', async (t) => {
+  const errors = [];
+  t.mock.method(console, 'error', (...args) => errors.push(args));
+  const transport = new AwsLogsTransport({ group: 'group', createStream: true }, {
+    async send() {throw new Error('request failed');},
+  }, 'stream');
+  transport.retryStop.abort();
+  await transport.initializeWithRetry();
+  assert.equal(errors.length, 1);
+  transport.initializing = Promise.resolve();
+  transport.events.push({ message: 'event', timestamp: Date.now() });
+  await transport.flush();
+  assert.equal(errors.length, 2);
+  assert.equal(transport.events.length, 0);
+  transport.shutdown.abort();
+});
+
+test('CloudWatch validates instance metadata tokens and region documents', { timeout: 15000 }, async (t) => {
+  const keys = ['AWS_REGION', 'AWS_DEFAULT_REGION', 'AWS_EC2_METADATA_DISABLED', 'AWS_EC2_METADATA_V1_DISABLED',
+    'AWS_EC2_METADATA_SERVICE_ENDPOINT'];
+  const old = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
+  t.after(() => {for (const key of keys) {if (old[key] === undefined) {delete process.env[key];} else {process.env[key] = old[key];}}});
+  delete process.env.AWS_REGION;
+  delete process.env.AWS_DEFAULT_REGION;
+  delete process.env.AWS_EC2_METADATA_DISABLED;
+
+  for (const [v1Disabled, documentStatus, document, expected] of [
+    ['true', 200, '{}', /AWS instance metadata token is unavailable/],
+    ['false', 404, 'unavailable', /Cannot determine AWS region from instance metadata/],
+    ['false', 200, '{}', /Invalid AWS instance identity document/],
+  ]) {
+    const endpoint = await listen(t, (req, res) => {
+      if (req.url === '/latest/api/token') {res.writeHead(403).end('token unavailable');}
+      else {res.writeHead(documentStatus).end(document);}
+    });
+    process.env.AWS_EC2_METADATA_V1_DISABLED = v1Disabled;
+    process.env.AWS_EC2_METADATA_SERVICE_ENDPOINT = endpoint;
+    await assert.rejects(AwsLogsTransport.open({ 'awslogs-group': 'group' }, await fixture(t), {}), expected);
+  }
+  process.env.AWS_REGION = 'us-east-1';
+  await assert.rejects(AwsLogsTransport.open({ 'awslogs-group': 'group',
+    'awslogs-entity-service-name': 'n'.repeat(513), 'awslogs-entity-environment': 'prod' }, await fixture(t), {}),
+  { statusCode: 400 });
 });

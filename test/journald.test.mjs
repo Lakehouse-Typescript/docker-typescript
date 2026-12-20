@@ -116,6 +116,23 @@ test('Journal reader uses host journal filters and propagates failures', async (
   }, { statusCode: 501 });
 });
 
+test('Journal reader stops when cancellation reaches a buffered record', async (t) => {
+  const root = await fixture(t);
+  const command = join(root, 'journalctl-buffered');
+  const records = [
+    { MESSAGE: 'first', PRIORITY: '6', __REALTIME_TIMESTAMP: '1000000' },
+    { MESSAGE: 'second', PRIORITY: '6', __REALTIME_TIMESTAMP: '2000000' },
+  ];
+  await writeFile(command, '#!/usr/bin/env node\nprocess.stdout.write('
+    + JSON.stringify(records.map((entry) => JSON.stringify(entry)).join('\n') + '\n') + ');\n');
+  await chmod(command, 0o755);
+  const controller = new AbortController();
+  const reader = readJournalLogs({ id: 'abc' }, { tail: 2, follow: false, signal: controller.signal }, command);
+  assert.equal((await reader.next()).value.content.toString(), 'first\n');
+  controller.abort();
+  assert.deepEqual(await reader.next(), { value: undefined, done: true });
+});
+
 test('Journal logs are available through the engine and attach replay', { timeout: 10000 }, async (t) => {
   const root = await fixture(t);
   const command = join(root, 'journalctl');
