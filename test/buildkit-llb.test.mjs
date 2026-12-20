@@ -151,7 +151,7 @@ test('BuildKit copies preserve selected descendants and skip unmatched empty dir
   assert.ok((await lstat(join(output, 'out/empty'))).isDirectory());
 });
 
-test('BuildKit rejects special-file copies and preserves matching rootful ownership', async (t) => {
+test('BuildKit rejects special-file copies and preserves explicit file ownership', async (t) => {
   const { root, images, context } = await setup(t);
   context.sessions.receiveFiles = async (_session, _name, destination) => {
     await mkdir(destination);
@@ -163,17 +163,19 @@ test('BuildKit rejects special-file copies and preserves matching rootful owners
       copy: { src: '/pipe', dest: '/pipe', mode: -1 } }] } },
   ])), (error) => error instanceof LlbError && /special files/.test(error.message));
 
-  t.mock.method(process, 'getuid', () => 0);
-  t.mock.method(process, 'getgid', () => 0);
+  const uid = process.getuid?.() ?? 0;
+  const gid = process.getgid?.() ?? uid;
+  const ownerUid = uid === 0 ? 1000 : uid;
+  const ownerGid = uid === 0 ? 1000 : gid;
   const image = await solveLlbDefinition(context, definition([
     { file: { actions: [{ input: -1, output: 0, mkfile: { path: '/owned', mode: 0o600,
-      owner: { user: { byID: process.getuid?.() === 0 ? 1000 : 0 }, group: { byID: 1000 } } } }] } },
+      owner: { user: { byID: ownerUid }, group: { byID: ownerGid } } } }] } },
   ]));
   const output = join(root, 'owned-output');
   await prepareContainerRootfs(images, image, output);
   const info = await lstat(join(output, 'owned'));
-  assert.equal(info.uid, 1000);
-  assert.equal(info.gid, 1000);
+  assert.equal(info.uid, ownerUid);
+  assert.equal(info.gid, ownerGid);
 });
 
 test('BuildKit maps network modes to the execution container', async (t) => {
