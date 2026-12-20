@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createServer, request } from 'node:http';
 import { once } from 'node:events';
-import { ContainerEngine } from '../dist/containers/engine.js';
+import { ContainerEngine, swarmFileDirectoryPrefix } from '../dist/containers/engine.js';
 import { ContainerStore } from '../dist/containers/store.js';
 import { normalizeSignal, RuncRuntime } from '../dist/containers/runtime.js';
 import { EngineEventBus } from '../dist/engine/events.js';
@@ -164,6 +164,86 @@ test('manual restart cancels an automatic restart that is waiting to run', async
   await engine.restart(container.id);
 });
 
+test('reconciliation restores eligible containers, logs failures, and stops cleanly', async (t) => {
+  const failed = record('failed-start');
+  failed.state.restartAfterDaemonShutdown = true;
+  const eligible = record('eligible-start');
+  eligible.state.restartAfterDaemonShutdown = true;
+  const alreadyRunning = record('already-running');
+  alreadyRunning.state = { ...alreadyRunning.state, running: true, restartAfterDaemonShutdown: true };
+  const ordinary = record('ordinary');
+  const store = { dataRoot: '/unused', async list() {return [failed, eligible, alreadyRunning, ordinary];} };
+  const engine = new ContainerEngine({ setContainerImages() {} }, store);
+  engine.runtime.reconcileUnsupervised = async () => {};
+  let cancelled = false;
+  let healthchecksStopped = false;
+  engine.runtime.cancelPendingRestarts = () => {cancelled = true;};
+  engine.healthchecks.shutdown = async () => {healthchecksStopped = true;};
+  const started = [];
+  let releaseStart;
+  const startGate = new Promise((resolve) => {releaseStart = resolve;});
+  engine.start = async (id) => {
+    started.push(id);
+    if (id === failed.id) {throw new Error('recovery failed');}
+    await startGate;
+  };
+  const errors = [];
+  const originalError = console.error;
+  const originalSetInterval = globalThis.setInterval;
+  const originalClearInterval = globalThis.clearInterval;
+  let tick;
+  globalThis.setInterval = (callback) => {tick = callback; return { unref() {} };};
+  globalThis.clearInterval = () => {};
+  console.error = (...args) => {errors.push(args);};
+  try {
+    const stop = engine.startReconciliation();
+    tick();
+    await new Promise((resolve) => setImmediate(resolve));
+    const stopping = stop();
+    tick();
+    releaseStart();
+    await stopping;
+
+    const broken = new ContainerEngine({ setContainerImages() {} }, store);
+    broken.runtime.reconcileUnsupervised = async () => {throw new Error('reconcile failed');};
+    broken.runtime.cancelPendingRestarts = () => {};
+    broken.healthchecks.shutdown = async () => {};
+    await broken.startReconciliation()();
+  } finally {
+    console.error = originalError;
+    globalThis.setInterval = originalSetInterval;
+    globalThis.clearInterval = originalClearInterval;
+  }
+  assert.deepEqual(started, ['failed-start', 'eligible-start']);
+  assert.match(errors[0]?.[0], /Container startup recovery failed/);
+  assert.match(errors[1]?.[0], /Container reconciliation failed/);
+  assert.equal(cancelled, true);
+  assert.equal(healthchecksStopped, true);
+});
+
+test('container initialization removes orphaned Swarm file directories and keeps active ones', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'docker-ts-swarm-file-cleanup-'));
+  const prefix = swarmFileDirectoryPrefix(root);
+  const orphan = prefix + 'orphan';
+  const active = prefix + 'active';
+  t.after(async () => {
+    await Promise.all([rm(orphan, { recursive: true, force: true }), rm(active, { recursive: true, force: true }),
+      rm(root, { recursive: true, force: true })]);
+  });
+  await mkdir(orphan);
+  await mkdir(active);
+  await writeFile(join(orphan, 'stale'), 'stale');
+  const store = new ContainerStore(root);
+  await store.initialize();
+  const container = record('active-files');
+  container.swarmFileDirectory = active;
+  await store.create(container);
+  const engine = new ContainerEngine({ setContainerImages() {} }, store);
+  await engine.initialize();
+  await assert.rejects(access(orphan), { code: 'ENOENT' });
+  await access(join(active, '.'));
+});
+
 test('container waits release subscriptions on cancellation and retain the final exit code', async () => {
   const container = record('example');
   const events = new EngineEventBus();
@@ -207,6 +287,88 @@ test('wait acknowledges the subscription before the container exits', async () =
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }
+});
+
+test('Container shutdown persists restart policy recovery and logs failed stops', async (t) => {
+  const running = (name, policy) => {
+    const container = record(name);
+    container.hostConfig.RestartPolicy = { Name: policy };
+    container.state = { ...container.state, status: 'running', running: true };
+    return container;
+  };
+  let records = [running('auto', 'always'), running('ordinary', 'no'), running('failed', 'unless-stopped')];
+  const containers = {
+    dataRoot: '/unused',
+    async list() {return records;},
+    async update(id, update) {
+      records = records.map((container) => container.id === id ? update(container) : container);
+    },
+  };
+  const engine = new ContainerEngine({ setContainerImages() {} }, containers);
+  const failures = [];
+  const namespaces = [];
+  t.mock.method(console, 'error', (...args) => {failures.push(args);});
+  engine.stop = async (id) => {
+    records = records.map((container) => container.id === id
+      ? { ...container, state: { ...container.state, status: 'exited', running: false } } : container);
+    if (id === 'failed') {throw new Error('stop failed');}
+  };
+  engine.runtime.shutdownRootlessNamespace = async () => {namespaces.push('shutdown');};
+
+  await engine.shutdown();
+  assert.equal(records.find((container) => container.id === 'auto').state.restartAfterDaemonShutdown, true);
+  assert.equal(records.find((container) => container.id === 'auto').state.manuallyStopped, false);
+  assert.equal(records.find((container) => container.id === 'ordinary').state.restartAfterDaemonShutdown, undefined);
+  assert.equal(records.find((container) => container.id === 'failed').state.restartAfterDaemonShutdown, undefined);
+  assert.equal(failures.length, 1);
+  assert.deepEqual(namespaces, ['shutdown']);
+});
+
+test('Plugin usage checks include volume, network and logging drivers', async () => {
+  const pluginContainer = record('plugin-logger');
+  pluginContainer.hostConfig.LogConfig = { Type: 'logger' };
+  let records = [pluginContainer];
+  let volumeInUse = false;
+  let networkInUse = false;
+  const containers = { dataRoot: '/unused', async list() {return records;} };
+  const engine = new ContainerEngine({ setContainerImages() {} }, containers);
+  engine.volumes.usesDriver = async () => volumeInUse;
+  engine.networks.usesDriver = async () => networkInUse;
+  engine.logPlugins = { canonicalName(reference) {
+    if (reference === 'missing') {throw new Error('plugin is unavailable');}
+    return reference;
+  } };
+
+  volumeInUse = true;
+  assert.equal(await engine.isPluginInUse('logger'), true);
+  volumeInUse = false;
+  networkInUse = true;
+  assert.equal(await engine.isPluginInUse('logger'), true);
+  networkInUse = false;
+  assert.equal(await engine.isPluginInUse('logger'), true);
+  pluginContainer.hostConfig.LogConfig = { Type: 'missing' };
+  assert.equal(await engine.isPluginInUse('missing'), false);
+  pluginContainer.hostConfig.LogConfig = { Type: 'json-file' };
+  assert.equal(await engine.isPluginInUse('logger'), false);
+  records = [];
+  assert.equal(await engine.isPluginInUse('logger'), false);
+});
+
+test('Container waits return exited status and reject a pre-aborted signal', async () => {
+  const container = record('stopped');
+  container.state = { ...container.state, status: 'exited', running: false, exitCode: 23 };
+  const events = new EngineEventBus();
+  const engine = new ContainerEngine({ setContainerImages() {} }, { dataRoot: '/unused', get: async () => container }, { events });
+  let ready = false;
+  assert.deepEqual(await engine.wait(container.id, 'not-running', undefined, () => {ready = true;}), {
+    StatusCode: 23, Error: null,
+  });
+  assert.equal(ready, true);
+
+  const controller = new AbortController();
+  controller.abort(new Error('cancelled before wait'));
+  await assert.rejects(engine.wait(container.id, 'next-exit', controller.signal), /cancelled before wait/);
+  assert.equal(events.listenerCount, 0);
 });
 
 test('concurrent renames reserve a container name once', async () => {

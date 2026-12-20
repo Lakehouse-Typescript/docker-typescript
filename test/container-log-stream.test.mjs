@@ -65,8 +65,56 @@ test('Container log streaming filters, tails, follows and stops with the origina
   const pending = engine.streamLogs(container.id, query('stdout=1&follow=1&tail=0'), cancelled.signal).next();
   cancelled.abort();
   assert.equal((await pending).done, true);
+
+  const duringPoll = new AbortController();
+  const polling = engine.streamLogs(container.id, query('stdout=1&follow=1&tail=0'), duringPoll.signal).next();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  duringPoll.abort();
+  assert.equal((await polling).done, true);
   container.hostConfig.LogConfig = { Type: 'none' };
   await assert.rejects(engine.logs(container.id, query('stdout=1')), { statusCode: 501 });
+});
+
+test('Container log readers validate booleans and discard chunks after cancellation', { timeout: 5000 }, async (t) => {
+  const { container, engine } = await fixture(t);
+  const query = (value) => new URLSearchParams(value);
+  await assert.rejects(engine.validateLogs(container.id, query('stdout=1&timestamps=maybe')), /timestamps must be true or false/);
+
+  container.hostConfig.LogConfig = { Type: 'example:latest' };
+  container.logPluginRead = true;
+  engine.runtime.canReadPluginLogs = async () => true;
+  const cancelled = new AbortController();
+  engine.runtime.readPluginLogs = async function* () {
+    cancelled.abort();
+    yield { stream: 1, content: Buffer.from('after-cancel\n') };
+  };
+  const output = [];
+  for await (const chunk of engine.streamLogs(container.id, query('stdout=1&follow=1'), cancelled.signal)) {
+    output.push(chunk);
+  }
+  assert.deepEqual(output, []);
+
+  const failed = new AbortController();
+  engine.runtime.readPluginLogs = async function* () {
+    failed.abort();
+    throw new Error('reader closed during cancellation');
+  };
+  const discarded = [];
+  for await (const chunk of engine.streamLogs(container.id, query('stdout=1&follow=1'), failed.signal)) {
+    discarded.push(chunk);
+  }
+  assert.deepEqual(discarded, []);
+
+  engine.runtime.readPluginLogs = async function* () {
+    yield { stream: 1, content: Buffer.from('untimed plugin output\n'), sequence: 0 };
+  };
+  assert.equal((await engine.logs(container.id, query('stdout=1&since=1'))).length, 0);
+});
+
+test('Container log snapshots flush a final record without a newline', async (t) => {
+  const { container, engine, write } = await fixture(t);
+  await write('stdout', 'final partial record');
+  assert.equal((await engine.logs(container.id, new URLSearchParams('stdout=1'), true)).toString(), 'final partial record');
 });
 
 test('Attach replays logs and handles detach keys across input chunks', { timeout: 10000 }, async (t) => {
@@ -84,6 +132,8 @@ test('Attach replays logs and handles detach keys across input chunks', { timeou
   await assert.rejects(prepareContainerAttach(store, engine.runtime, container.id, new URLSearchParams('logs=1&stdin=1')),
     { statusCode: 400 });
   await assert.rejects(prepareContainerAttach(store, engine.runtime, container.id, new URLSearchParams('stream=1&detachKeys=invalid')),
+    { statusCode: 400 });
+  await assert.rejects(prepareContainerAttach(store, engine.runtime, container.id, new URLSearchParams('stream=maybe')),
     { statusCode: 400 });
   container.state.paused = true;
   await assert.rejects(prepareContainerAttach(store, engine.runtime, container.id, new URLSearchParams('stream=1')), { statusCode: 409 });
@@ -110,11 +160,23 @@ test('Attach replays logs and handles detach keys across input chunks', { timeou
   input.destroy();
 });
 
+test('Container engine forwards resize, attach and stdin operations', async (t) => {
+  const { container, engine, stdin } = await fixture(t);
+  const calls = [];
+  engine.runtime.resize = async (value, height, width) => {calls.push([value.id, height, width]);};
+  await engine.resize(container.id, 27, 91);
+  const session = await engine.prepareAttach(container.id, new URLSearchParams('stream=1&stdin=1'));
+  assert.equal(typeof session.run, 'function');
+  assert.equal(engine.containerStdin(container.id), stdin);
+  assert.deepEqual(calls, [[container.id, 27, 91]]);
+});
+
 test('Attach accepts literal, control and DEL detach sequences', { timeout: 10000 }, async (t) => {
   const { container, store, engine } = await fixture(t);
   for (const [keys, bytes, expected] of [
     ['a,!', [97, 33], 'before'],
     ['DEL', [127], 'before'],
+    ['ctrl-[', [27], 'before'],
     ['ctrl-\\,ctrl-]', [28, 29], 'before'],
     ['ctrl-@,ctrl-^,ctrl-_', [0, 30, 31], 'before'],
     ['x,x,y', [120, 120, 120, 121], 'beforex'],
@@ -141,6 +203,115 @@ test('Attach accepts literal, control and DEL detach sequences', { timeout: 1000
     await assert.rejects(prepareContainerAttach(store, engine.runtime, container.id,
       new URLSearchParams({ stream: '1', detachKeys: keys })), { statusCode: 400 }, keys);
   }
+});
+
+test('Attach filters replay, rejects unavailable stdin, and flushes partial detach keys', { timeout: 10000 }, async (t) => {
+  const { container, store, engine, stdin, write } = await fixture(t);
+  await write('stdout', 'visible\n');
+  await write('stderr', 'hidden\n');
+  const filtered = await prepareContainerAttach(store, engine.runtime, container.id,
+    new URLSearchParams('logs=1&stdout=1'));
+  const output = [];
+  await filtered.run(new PassThrough(), async (chunk) => {output.push(chunk);}, new AbortController().signal, () => {});
+  assert.deepEqual(frames(output), [[1, 'visible\n']]);
+
+  const cancelled = await prepareContainerAttach(store, engine.runtime, container.id,
+    new URLSearchParams('logs=1&stdout=1'));
+  const controller = new AbortController();
+  controller.abort();
+  const discarded = [];
+  await cancelled.run(new PassThrough(), async (chunk) => {discarded.push(chunk);}, controller.signal, () => {});
+  assert.deepEqual(discarded, []);
+
+  engine.runtime.stdin = () => undefined;
+  await assert.rejects(prepareContainerAttach(store, engine.runtime, container.id,
+    new URLSearchParams('stream=1&stdin=1')), { statusCode: 409 });
+
+  container.state = { running: false, status: 'exited', startedAt: 'first' };
+  let stateChecks = 0;
+  engine.runtime.refreshState = async () => {
+    stateChecks++;
+    return stateChecks === 1 ? container : { ...container, state: { running: true, status: 'running', startedAt: 'second' } };
+  };
+  const reconnect = await prepareContainerAttach(store, engine.runtime, container.id,
+    new URLSearchParams('stream=1&stdin=1'));
+  const reconnectController = new AbortController();
+  await assert.rejects(reconnect.run(new PassThrough(), async () => {}, reconnectController.signal, () => {}),
+    { statusCode: 409 });
+
+  container.state = { running: true, status: 'running', startedAt: 'first' };
+  engine.runtime.refreshState = async () => container;
+  engine.runtime.stdin = () => stdin;
+  const partial = await prepareContainerAttach(store, engine.runtime, container.id,
+    new URLSearchParams('stream=1&stdin=1&detachKeys=ctrl-p,ctrl-q'));
+  const input = new PassThrough();
+  const partialController = new AbortController();
+  const received = [];
+  stdin.on('data', (chunk) => received.push(chunk));
+  const running = partial.run(input, async () => {}, partialController.signal, () => {});
+  input.end(Buffer.from([16]));
+  await new Promise((resolve) => setImmediate(resolve));
+  partialController.abort();
+  await running;
+  assert.deepEqual(Buffer.concat(received), Buffer.from([16]));
+});
+
+test('Attach unpipes stdin after it closes and ignores input after detach', { timeout: 10000 }, async (t) => {
+  const { container, store, engine, stdin } = await fixture(t);
+  const attach = await prepareContainerAttach(store, engine.runtime, container.id,
+    new URLSearchParams('stream=1&stdin=1&detachKeys=ctrl-p,ctrl-q'));
+  const input = new PassThrough();
+  const controller = new AbortController();
+  let unpipeCalls = 0;
+  let resumeCalls = 0;
+  const originalUnpipe = input.unpipe.bind(input);
+  const originalResume = input.resume.bind(input);
+  input.unpipe = (...args) => {unpipeCalls++; return originalUnpipe(...args);};
+  input.resume = (...args) => {resumeCalls++; return originalResume(...args);};
+  const running = attach.run(input, async () => {}, controller.signal, () => {});
+  await new Promise((resolve) => setImmediate(resolve));
+  const previousUnpipes = unpipeCalls;
+  const previousResumes = resumeCalls;
+  stdin.emit('close');
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.ok(unpipeCalls > previousUnpipes);
+  assert.ok(resumeCalls > previousResumes);
+  controller.abort();
+  await running;
+
+  const detachingStdin = new PassThrough();
+  engine.runtime.stdin = () => detachingStdin;
+  const detaching = await prepareContainerAttach(store, engine.runtime, container.id,
+    new URLSearchParams('stream=1&stdin=1&detachKeys=ctrl-p,ctrl-q'));
+  const detachingInput = new PassThrough();
+  const detachingController = new AbortController();
+  const received = [];
+  detachingStdin.on('data', (chunk) => received.push(chunk));
+  let detached = false;
+  const detachedRun = detaching.run(detachingInput, async () => {}, detachingController.signal, () => {detached = true;});
+  detachingInput.write(Buffer.from([16, 17]));
+  detachingInput.write('after');
+  await new Promise((resolve) => setImmediate(resolve));
+  detachingController.abort();
+  await detachedRun;
+  assert.equal(detached, true);
+  assert.deepEqual(Buffer.concat(received), Buffer.alloc(0));
+});
+
+test('Attach propagates an unexpected cancellation error from its polling delay', { timeout: 5000 }, async (t) => {
+  const { container, store, engine } = await fixture(t);
+  const attach = await prepareContainerAttach(store, engine.runtime, container.id,
+    new URLSearchParams('stream=1&stdout=1'));
+  const controller = new AbortController();
+  Object.defineProperty(controller.signal, 'aborted', { get: () => false });
+  const addEventListener = controller.signal.addEventListener.bind(controller.signal);
+  controller.signal.addEventListener = (type, listener, options) => {
+    const result = addEventListener(type, listener, options);
+    if (type === 'abort') {setImmediate(() => controller.abort());}
+    return result;
+  };
+  const running = attach.run(new PassThrough(), async () => {}, controller.signal, () => {});
+  await assert.rejects(running, { name: 'AbortError' });
 });
 
 test('Historical logs finish immediately for stopped containers and cancelled readers', async (t) => {

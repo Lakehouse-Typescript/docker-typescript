@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { access, mkdir, mkdtemp, readlink, rm, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readFile, readlink, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -123,4 +123,78 @@ test('Native snapshot errors clean up failed views and container preparations', 
   await assert.rejects(snapshotter.createContainerRootfs(store, image, existing, id), { code: 'EEXIST' });
   assert.equal(entries.has('container-' + id), false);
   await access(existing);
+});
+
+test('Native snapshot metadata and containerd command errors are explicit', async (t) => {
+  const { root, snapshotter } = await fixture(t);
+  assert.throws(() => snapshotter.imageName('sha512:' + 'a'.repeat(128)), { statusCode: 400 });
+  await assert.rejects(snapshotter.mountSource(JSON.stringify([{ Type: 'tmpfs', Source: root }])), { statusCode: 500 });
+
+  const missingBinary = new ContainerdSnapshotter({ address: join(root, 'containerd.sock'),
+    ctrBinary: join(root, 'missing-ctr') }, root);
+  await assert.rejects(missingBinary.ctr(['version']), (error) => error.statusCode === 500
+    && /Containerd request failed/.test(error.message));
+  await assert.rejects(missingBinary.exists(['snapshots', 'info', 'missing']), (error) => error.statusCode === 500);
+
+  snapshotter.ctr = async () => {throw new Error('snapshot does not exist');};
+  assert.equal(await snapshotter.exists(['snapshots', 'info', 'missing']), false);
+  snapshotter.ctr = async () => {throw new Error('permission denied');};
+  await assert.rejects(snapshotter.exists(['snapshots', 'info', 'blocked']), /permission denied/);
+});
+
+test('Native snapshot imports report containerd rejection and clean temporary layouts', async (t) => {
+  const { root, snapshotter, store, image } = await fixture(t);
+  const binary = join(root, 'ctr-fail.mjs');
+  await writeFile(binary, '#!' + process.execPath + '\n'
+    + 'for await (const _chunk of process.stdin) {}\n'
+    + 'process.stderr.write("fixture import rejected")\n'
+    + 'process.exitCode = 7\n', { mode: 0o700 });
+  const failing = new ContainerdSnapshotter({ address: join(root, 'containerd.sock'), ctrBinary: binary }, root);
+  await assert.rejects(failing.importImage(store, image, 'fixture/image:latest'),
+    (error) => error.statusCode === 500 && /fixture import rejected/.test(error.message));
+  assert.deepEqual((await readdir(root)).filter((name) => name.startsWith('.containerd-import-')), []);
+});
+
+test('Native snapshot imports copy blobs across filesystems and handle missing runtimes', async (t) => {
+  const { root, snapshotter, store, image, archive } = await fixture(t);
+  const external = await mkdtemp('/dev/shm/docker-ts-snapshotter-blobs-');
+  t.after(() => rm(external, { recursive: true, force: true }));
+  const digests = [image.manifest.config.digest, ...image.manifest.layers.map((layer) => layer.digest), image.manifestDigest];
+  for (const digest of digests) {
+    await writeFile(join(external, digest.slice(7)), await readFile(store.blobPath(digest)));
+  }
+  const externalStore = { blobPath: (digest) => join(external, digest.slice(7)) };
+  await snapshotter.importImage(externalStore, image, 'fixture/cross-device:latest');
+  assert.match(execFileSync('tar', ['-xOf', archive, './index.json']).toString(), /fixture\/cross-device:latest/);
+  const repeatedLayer = { ...image, manifest: { ...image.manifest, layers: [...image.manifest.layers, image.manifest.layers[0]] } };
+  await snapshotter.importImage(store, repeatedLayer, 'fixture/repeated-layer:latest');
+  await assert.rejects(snapshotter.importImage({ blobPath: () => join(root, 'missing-blob') }, image, 'fixture/missing-blob:latest'),
+    { code: 'ENOENT' });
+  const commandBinary = join(root, 'ctr-success');
+  await writeFile(commandBinary, '#!/bin/sh\nprintf "version output\\n"\n', { mode: 0o700 });
+  const commandSnapshotter = new ContainerdSnapshotter({ address: join(root, 'containerd.sock'), ctrBinary: commandBinary }, root);
+  assert.equal(await commandSnapshotter.ctr(['version']), 'version output\n');
+
+  const missing = new ContainerdSnapshotter({ address: join(root, 'containerd.sock'),
+    ctrBinary: join(root, 'missing-ctr') }, root);
+  await assert.rejects(missing.importImage(store, image, 'fixture/missing:latest'), /Containerd image import failed/);
+
+  const previousPath = process.env.PATH;
+  process.env.PATH = '';
+  try {
+    await assert.rejects(snapshotter.importImage(store, image, 'fixture/missing-tar:latest'), /Containerd image import failed/);
+  } finally {if (previousPath === undefined) {delete process.env.PATH;} else {process.env.PATH = previousPath;}}
+
+  const largeLayer = Buffer.alloc(12 * 1024 * 1024, 0x5a);
+  const largeDigest = 'sha256:' + createHash('sha256').update(largeLayer).digest('hex');
+  await writeFile(store.blobPath(largeDigest), largeLayer);
+  const earlyExitBinary = join(root, 'ctr-early-exit.mjs');
+  await writeFile(earlyExitBinary, '#!' + process.execPath + '\n'
+    + 'process.stderr.write("fixture rejected stream")\n'
+    + 'process.exit(7)\n', { mode: 0o700 });
+  const earlyExit = new ContainerdSnapshotter({ address: join(root, 'containerd.sock'), ctrBinary: earlyExitBinary }, root);
+  const largeImage = { ...image, manifest: { ...image.manifest,
+    layers: [{ ...image.manifest.layers[0], digest: largeDigest }] } };
+  await assert.rejects(earlyExit.importImage(store, largeImage, 'fixture/early-exit:latest'),
+    (error) => error.statusCode === 500 && /Containerd image import failed/.test(error.message));
 });

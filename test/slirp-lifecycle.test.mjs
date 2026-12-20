@@ -3,7 +3,7 @@ import { chmod, lstat, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { slirpApi, startSlirp, stopRootlessNetwork } from '../dist/containers/network-hook.js';
+import { configureContainerNetwork, connectContainerEndpoint, disconnectContainerEndpoint, slirpApi, startSlirp, stopRootlessNetwork } from '../dist/containers/network-hook.js';
 
 test('Rootless transport starts, publishes ports and cleans up failed starts', { timeout: 15000 }, async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'docker-ts-slirp-'));
@@ -70,4 +70,54 @@ while True:
   process.env.SLIRP_MODE = 'exit';
   await assert.rejects(startSlirp(process.pid, plan), /transport unavailable|exited before becoming ready/);
   await assert.rejects(lstat(pidPath + '.socket-path'), { code: 'ENOENT' });
+  delete process.env.SLIRP_MODE;
+  await assert.rejects(startSlirp(process.pid, { ...plan, ports: { '80/sctp': plan.ports['80/tcp'] } }), /publishes TCP and UDP/);
+  await assert.rejects(startSlirp(process.pid, { ...plan, ports: { '80/tcp': [{ HostIp: '::', HostPort: '18080' }] } }), /requires an IPv4 HostIp/);
+});
+
+test('Rootless network hook and endpoint helpers use the slirp transport', { timeout: 15000 }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'docker-ts-slirp-hook-'));
+  const pidPath = join(root, 'slirp.pid');
+  const previous = { PATH: process.env.PATH, SLIRP_LOG: process.env.SLIRP_LOG, SLIRP_MODE: process.env.SLIRP_MODE };
+  const helper = `#!/usr/bin/python3
+import json, os, socket, sys
+path = next(arg.split('=', 1)[1] for arg in sys.argv if arg.startswith('--api-socket='))
+server = socket.socket(socket.AF_UNIX)
+server.bind(path)
+server.listen()
+os.write(3, b'1')
+os.close(3)
+while True:
+    client, _ = server.accept()
+    with client:
+        data = b''
+        while True:
+            chunk = client.recv(4096)
+            if not chunk: break
+            data += chunk
+        client.sendall(json.dumps({'entries': []}).encode())
+`;
+  await writeFile(join(root, 'slirp4netns'), helper);
+  await chmod(join(root, 'slirp4netns'), 0o700);
+  await writeFile(join(root, 'nsenter'), '#!/bin/sh\nexit 0\n');
+  await chmod(join(root, 'nsenter'), 0o700);
+  process.env.PATH = root + ':' + previous.PATH;
+  process.env.SLIRP_LOG = join(root, 'commands');
+  delete process.env.SLIRP_MODE;
+  t.after(async () => {
+    await stopRootlessNetwork(pidPath).catch(() => undefined);
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) {delete process.env[key];} else {process.env[key] = value;}
+    }
+    await rm(root, { recursive: true, force: true });
+  });
+  const plan = { mode: 'bridge', rootless: true, containerId: 'rootless-network', ipAddress: '10.0.2.100',
+    ipv6Address: '', ipv6Gateway: '', ports: {}, slirpPidPath: pidPath, networkName: 'bridge' };
+  await configureContainerNetwork({ id: plan.containerId, pid: process.pid, bundle: root }, plan);
+  await stopRootlessNetwork(pidPath, process.pid);
+
+  const endpoint = { endpointId: 'endpoint', interfaceName: 'eth0', networkId: 'network', networkName: 'bridge',
+    driver: 'bridge', rootless: true, ipAddress: '10.0.2.100', ports: {}, bridgeName: 'bridge' };
+  await connectContainerEndpoint('container', process.pid, endpoint, true, true, pidPath);
+  await disconnectContainerEndpoint(process.pid, endpoint, true, undefined, undefined, true, undefined, pidPath);
 });

@@ -1486,9 +1486,6 @@ function buildRlimits(hostConfig: Record<string, unknown>): readonly Record<stri
     'RSS', 'RTPRIO', 'RTTIME', 'SIGPENDING', 'STACK',
   ]);
   const limits = new Map<string, Record<string, unknown>>();
-  if ((process.getuid?.() ?? 0) === 0) {
-    limits.set('RLIMIT_NOFILE', { type: 'RLIMIT_NOFILE', hard: 1048576, soft: 1048576 });
-  }
   const rawLimits = hostConfig.Ulimits;
   if (rawLimits !== undefined && rawLimits !== null && !Array.isArray(rawLimits)) {
     throw new ImageEngineError(400, 'HostConfig.Ulimits must be an array');

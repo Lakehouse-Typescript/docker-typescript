@@ -60,6 +60,8 @@ test('Container listing combines lifecycle, network, port, health and image filt
   assert.deepEqual(await list({ id: ['a'], name: ['/alpha'], label: ['team=blue'], annotation: ['owner=ops'],
     network: ['network1'], volume: ['/data'], expose: ['79-81/tcp'], publish: ['18080/tcp'], health: ['healthy'] }), ['alpha']);
   assert.deepEqual(await list({ expose: ['53/udp'] }), ['alpha']);
+  assert.deepEqual(await list({ publish: ['not-a-port'] }), []);
+  assert.deepEqual(await list({ publish: ['18000-18100/tcp'] }), ['alpha']);
   assert.deepEqual(await list({ status: ['exited'], exited: ['7'], health: ['none'] }), ['beta']);
   assert.deepEqual(await list({ ancestor: ['base'], since: ['alpha'] }), ['beta', 'gamma']);
   assert.deepEqual(await list({ before: ['gamma'], isolation: ['default'], 'is-task': ['false'] }), ['alpha', 'beta']);
@@ -73,6 +75,31 @@ test('Container listing combines lifecycle, network, port, health and image filt
   await assert.rejects(engine.list(new URLSearchParams('limit=-1')), { statusCode: 400 });
   await assert.rejects(engine.list(new URLSearchParams('all=invalid')), { statusCode: 400 });
   await assert.rejects(engine.list(new URLSearchParams('filters=%7B')), { statusCode: 400 });
+});
+
+test('Container listing validates filter shapes and formats status ages', async (t) => {
+  const { store, engine } = await fixture(t);
+  for (const filter of ['null', '[]', '"name"', '{"id":"alpha"}', '{"id":[1]}', '{"id":{"alpha":"true"}}']) {
+    await assert.rejects(engine.list(new URLSearchParams({ all: '1', filters: filter })), { statusCode: 400 }, filter);
+  }
+  assert.deepEqual((await engine.list(new URLSearchParams({ all: '1', filters: JSON.stringify({
+    name: { alpha: true, beta: false },
+  }) }))).map(({ Id }) => Id), ['alpha']);
+
+  for (const [timestamp, expected] of [
+    [new Date(Date.now() - 30_000).toISOString(), 'Up 30 seconds'],
+    [new Date(Date.now() - 121_000).toISOString(), 'Up 2 minutes'],
+    [new Date(Date.now() - 7_201_000).toISOString(), 'Up 2 hours'],
+    [new Date(Date.now() - 172_801_000).toISOString(), 'Up 2 days'],
+    ['invalid', 'Up 0 seconds'],
+  ]) {
+    await store.update('alpha', (current) => ({
+      ...current,
+      state: { ...current.state, status: 'running', running: true, startedAt: timestamp },
+    }));
+    const summary = (await engine.list(new URLSearchParams('all=1'))).find(({ Id }) => Id === 'alpha');
+    assert.ok(summary.Status.startsWith(expected), summary.Status);
+  }
 });
 
 test('Container updates apply resources atomically and validate restart policies', async (t) => {
@@ -96,13 +123,58 @@ test('Container updates apply resources atomically and validate restart policies
   assert.equal(updates.length, 1);
   assert.equal((await store.get('beta')).hostConfig.CpuQuota, 0);
   for (const body of [null, { Memory: -1 }, { Memory: 1.5 }, { MemorySwappiness: 101 },
-    { MemorySwap: -2 }, { CpuQuota: -2 }, { BlkioWeight: 2 }, { CpusetCpus: 1 },
-    { BlkioWeightDevice: 'bad' }, { OomKillDisable: 1 }, { RestartPolicy: { Name: 'bad' } },
-    { RestartPolicy: { Name: 'always', MaximumRetryCount: 1 } }]) {
+    { MemorySwappiness: -2 }, { MemorySwap: -2 }, { CpuQuota: -2 }, { CpuRealtimeRuntime: -2 },
+    { PidsLimit: -2 }, { BlkioWeight: 2 }, { BlkioWeight: 1001 }, { BlkioLeafWeight: 2 },
+    { CpusetCpus: 1 }, { CpusetMems: 1 }, { BlkioWeightDevice: 'bad' },
+    { BlkioDeviceReadBps: 'bad' }, { OomKillDisable: 1 }, { RestartPolicy: { Name: 'bad' } },
+    { RestartPolicy: { Name: 'always', MaximumRetryCount: 1 } },
+    { RestartPolicy: { Name: 'on-failure', MaximumRetryCount: -1 } }]) {
     await assert.rejects(engine.update('alpha', body), { statusCode: 400 }, JSON.stringify(body));
   }
   engine.runtime.runRunc = async () => {throw new Error('runtime failed');};
   await assert.rejects(engine.update('alpha', { Memory: 2097152 }), /runtime failed/);
   assert.equal((await store.get('alpha')).hostConfig.Memory, 1048576);
   assert.deepEqual((await readdir(join(root, 'alpha'))).sort(), ['config.json']);
+});
+
+test('Container updates accept supported resource sentinels and nullable device lists', async (t) => {
+  const { store, engine } = await fixture(t);
+  const applied = [];
+  engine.runtime.updateResources = async (_container, hostConfig, fields) => applied.push({ hostConfig, fields });
+  await engine.update('alpha', {
+    MemorySwap: -1,
+    MemorySwappiness: -1,
+    NanoCpus: 500_000_000,
+    CpuPeriod: 50_000,
+    CpuRealtimeRuntime: -1,
+    PidsLimit: -1,
+    BlkioWeight: 0,
+    BlkioLeafWeight: 1000,
+    CpusetCpus: '0-2',
+    CpusetMems: '0',
+    BlkioWeightDevice: null,
+    BlkioDeviceReadBps: [],
+    BlkioDeviceWriteBps: [],
+    BlkioDeviceReadIOps: [],
+    BlkioDeviceWriteIOps: [],
+    OomKillDisable: true,
+  });
+  const updated = await store.get('alpha');
+  assert.equal(updated.hostConfig.MemorySwap, -1);
+  assert.equal(updated.hostConfig.MemorySwappiness, -1);
+  assert.equal(updated.hostConfig.CpuQuota, 25_000);
+  assert.equal(updated.hostConfig.CpuRealtimeRuntime, -1);
+  assert.equal(updated.hostConfig.PidsLimit, -1);
+  assert.equal(updated.hostConfig.BlkioWeight, 0);
+  assert.equal(updated.hostConfig.BlkioLeafWeight, 1000);
+  assert.deepEqual(updated.hostConfig.BlkioWeightDevice, []);
+  assert.equal(updated.hostConfig.OomKillDisable, true);
+  assert.ok(applied[0].fields.includes('CpuQuota'));
+
+  const calls = applied.length;
+  await engine.update('alpha', { MemorySwappiness: null });
+  assert.equal((await store.get('alpha')).hostConfig.MemorySwappiness, -1);
+  assert.equal(applied.length, calls);
+  await engine.update('gamma', {});
+  assert.equal(applied.length, calls);
 });

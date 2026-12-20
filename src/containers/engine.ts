@@ -1161,7 +1161,7 @@ export class ContainerEngine {
     const hostConfig = { ...container.hostConfig };
     const updatedResourceFields: string[] = [];
     for (const key of updateNumericFields) {
-      if (body[key] === undefined) {continue;}
+      if (body[key] === undefined || body[key] === null) {continue;}
       const value = body[key];
       if (typeof value !== 'number' || !Number.isSafeInteger(value)) {
         throw new ImageEngineError(400, key + ' must be an integer');
@@ -1182,7 +1182,7 @@ export class ContainerEngine {
       updatedResourceFields.push(key);
     }
     for (const key of updateStringFields) {
-      if (body[key] !== undefined) {
+      if (body[key] !== undefined && body[key] !== null) {
         if (typeof body[key] !== 'string') {throw new ImageEngineError(400, key + ' must be a string');}
         hostConfig[key] = body[key];
         updatedResourceFields.push(key);
@@ -1194,30 +1194,36 @@ export class ContainerEngine {
       hostConfig[key] = body[key] ?? [];
       updatedResourceFields.push(key);
     }
-    if ((body.NanoCpus !== undefined || body.CpuPeriod !== undefined) && body.CpuQuota === undefined) {
+    const nanoCpusProvided = body.NanoCpus !== undefined && body.NanoCpus !== null;
+    const cpuPeriodProvided = body.CpuPeriod !== undefined && body.CpuPeriod !== null;
+    const cpuQuotaProvided = body.CpuQuota !== undefined && body.CpuQuota !== null;
+    if ((nanoCpusProvided || cpuPeriodProvided) && !cpuQuotaProvided) {
       const nanoCpus = typeof hostConfig.NanoCpus === 'number' ? hostConfig.NanoCpus : 0;
       if (nanoCpus > 0) {
         const period = typeof hostConfig.CpuPeriod === 'number' && hostConfig.CpuPeriod > 0 ? hostConfig.CpuPeriod : 100_000;
         hostConfig.CpuPeriod = period;
         hostConfig.CpuQuota = cpuQuotaForNanoCpus(nanoCpus, period);
         updatedResourceFields.push('CpuPeriod', 'CpuQuota');
-      } else if (body.NanoCpus !== undefined) {
+      } else if (nanoCpusProvided) {
         hostConfig.CpuQuota = 0;
         updatedResourceFields.push('CpuQuota');
       }
     }
-    if (body.OomKillDisable !== undefined) {
+    if (body.OomKillDisable !== undefined && body.OomKillDisable !== null) {
       if (typeof body.OomKillDisable !== 'boolean') {throw new ImageEngineError(400, 'OomKillDisable must be a boolean');}
       hostConfig.OomKillDisable = body.OomKillDisable;
       updatedResourceFields.push('OomKillDisable');
     }
-    if (body.RestartPolicy !== undefined) {hostConfig.RestartPolicy = validateRestartPolicy(body.RestartPolicy);}
+    const restartPolicyProvided = body.RestartPolicy !== undefined && body.RestartPolicy !== null;
+    if (restartPolicyProvided) {hostConfig.RestartPolicy = validateRestartPolicy(body.RestartPolicy);}
+
+    if (updatedResourceFields.length === 0 && !restartPolicyProvided) {return { Warnings: [] };}
 
     if (updatedResourceFields.length > 0) {
       await this.runtime.updateResources(container, hostConfig, updatedResourceFields);
     }
     const changedFields = new Set(updatedResourceFields);
-    if (body.RestartPolicy !== undefined) {changedFields.add('RestartPolicy');}
+    if (restartPolicyProvided) {changedFields.add('RestartPolicy');}
     await this.containers.update(container.id, (current) => ({
       ...current,
       hostConfig: { ...current.hostConfig, ...Object.fromEntries([...changedFields].map((key) => [key, hostConfig[key]])) },

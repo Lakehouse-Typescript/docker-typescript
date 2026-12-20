@@ -111,7 +111,7 @@ test('Network modes and endpoint settings validate their inputs', async (t) => {
   store.get = async () => ({ state: { running: true, pid: 1234 }, network: { mode: 'bridge', ports: {} } });
   assert.equal((await networks.allocate('id', {}, { NetworkMode: 'container:other' }, {})).namespacePath, '/proc/1234/ns/net');
   for (const config of [null, { Aliases: [1] }, { Links: ['a:b:c'] }, { GwPriority: 1.5 }, { MacAddress: 'bad' },
-    { IPAMConfig: { IPv4Address: 'fd00::1' } }, { IPAMConfig: { IPv6Address: 'not-an-ip' } }]) {
+    { Links: [1] }, { IPAMConfig: { IPv4Address: 'fd00::1' } }, { IPAMConfig: { IPv6Address: 'not-an-ip' } }]) {
     await assert.rejects(networks.allocateEndpoint('bridge', 'eth0', config), { statusCode: 400 });
   }
   await assert.rejects(networks.allocateEndpoint('bridge', 'eth01', {}), { statusCode: 400 });

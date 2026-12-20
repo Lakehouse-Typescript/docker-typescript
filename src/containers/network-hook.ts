@@ -436,6 +436,11 @@ async function ensureBridge(plan: ContainerNetworkEndpoint): Promise<void> {
   if (ipamPools.some((pool) => pool.family === 6 && pool.gateway) && !plan.internal) {await run('sysctl', ['-w', 'net.ipv6.conf.all.forwarding=1']);}
   const ipv4Pools = ipamPools.filter((pool) => pool.family === 4);
   const ipv6Pools = ipamPools.filter((pool) => pool.family === 6);
+  const hasIPv4LoopbackBinding = Object.values(plan.ports).some((bindings) =>
+    bindings.some((binding) => binding.HostIp === '0.0.0.0' || binding.HostIp === '127.0.0.1'));
+  if (hasIPv4LoopbackBinding) {
+    await run('sysctl', ['-w', 'net/ipv4/conf/' + plan.bridgeName + '/route_localnet=1']);
+  }
   if (!plan.internal && ipv4Pools.length > 0) {
     await ensureIptables('iptables', ['-C', 'FORWARD', '-i', plan.bridgeName, '-j', 'ACCEPT'], ['-A', 'FORWARD', '-i', plan.bridgeName, '-j', 'ACCEPT']);
     await ensureIptables('iptables', ['-C', 'FORWARD', '-o', plan.bridgeName, '-m', 'conntrack', '--ctstate', 'RELATED,ESTABLISHED', '-j', 'ACCEPT'], ['-A', 'FORWARD', '-o', plan.bridgeName, '-m', 'conntrack', '--ctstate', 'RELATED,ESTABLISHED', '-j', 'ACCEPT']);
@@ -675,6 +680,12 @@ async function configurePortBindings(plan: ContainerNetworkEndpoint): Promise<vo
       await ensureIptables(command, ['-t', 'nat', '-C', 'PREROUTING', ...localBase], ['-t', 'nat', '-A', 'PREROUTING', ...localBase]);
       await ensureIptables(command, ['-t', 'nat', '-C', 'OUTPUT', ...localBase], ['-t', 'nat', '-A', 'OUTPUT', ...localBase]);
       await ensureIptables(command, ['-C', 'FORWARD', '-p', protocol, '-d', address, '--dport', String(portValue), '-j', 'ACCEPT'], ['-A', 'FORWARD', '-p', protocol, '-d', address, '--dport', String(portValue), '-j', 'ACCEPT']);
+      if (!ipv6 && (binding.HostIp === '0.0.0.0' || binding.HostIp === '127.0.0.1')) {
+        const loopbackMasquerade = ['-s', '127.0.0.1/32', '-o', plan.bridgeName, '-p', protocol,
+          '-d', address, '--dport', String(portValue), '-j', 'MASQUERADE'];
+        await ensureIptables(command, ['-t', 'nat', '-C', 'POSTROUTING', ...loopbackMasquerade],
+          ['-t', 'nat', '-A', 'POSTROUTING', ...loopbackMasquerade]);
+      }
     }
   }
 }
@@ -696,6 +707,10 @@ async function removePortBindings(endpoint: ContainerNetworkEndpoint): Promise<v
       await run(command, ['-t', 'nat', '-D', 'PREROUTING', ...base], true);
       await run(command, ['-t', 'nat', '-D', 'OUTPUT', ...base], true);
       await run(command, ['-D', 'FORWARD', '-p', protocol, '-d', address, '--dport', String(portValue), '-j', 'ACCEPT'], true);
+      if (!ipv6 && (binding.HostIp === '0.0.0.0' || binding.HostIp === '127.0.0.1')) {
+        await run(command, ['-t', 'nat', '-D', 'POSTROUTING', '-s', '127.0.0.1/32', '-o', endpoint.bridgeName,
+          '-p', protocol, '-d', address, '--dport', String(portValue), '-j', 'MASQUERADE'], true);
+      }
     }
   }
 }

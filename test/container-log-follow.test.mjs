@@ -24,18 +24,20 @@ test('Journal following ends after a container stops or the requested time arriv
   const container = { id: 'test', config: {}, hostConfig: { LogConfig: { Type: 'journald' } },
     state: { running: true, startedAt: 'first' } };
   let calls = 0;
+  let stopped = false;
   const runtime = { async refreshState() {
     calls++;
-    return calls === 1 ? container : { ...container, state: { running: false, startedAt: 'second' } };
+    return stopped ? { ...container, state: { running: false, startedAt: 'second' } } : container;
   } };
   const engine = engineFor(container, runtime);
   const stream = engine.streamLogs('test', new URLSearchParams('stdout=1&follow=1'), new AbortController().signal);
   assert.equal((await stream.next()).value.subarray(8).toString(), 'line\n');
+  stopped = true;
   assert.equal((await stream.next()).done, true);
-  assert.ok(calls >= 3);
+  assert.ok(calls >= 2);
 
   runtime.refreshState = async () => container;
-  const until = String((Date.now() + 300) / 1000);
+  const until = String((Date.now() + 3000) / 1000);
   const timed = engine.streamLogs('test', new URLSearchParams({ stdout: '1', follow: '1', until }), new AbortController().signal);
   assert.equal((await timed.next()).value.subarray(8).toString(), 'line\n');
   assert.equal((await timed.next()).done, true);

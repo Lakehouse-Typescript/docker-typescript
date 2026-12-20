@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import test from 'node:test';
 import { applyArchiveOwnership, applyLayerOwnership, applyTarOwnership, copyOwnership, ownedTar,
-  readOwnership, setOwnership, writeOwnership } from '../dist/images/root-ownership.js';
+  hasOwnership, readOwnership, removeOwnershipFile, setOwnership, writeOwnership } from '../dist/images/root-ownership.js';
 import { exportContainer, getContainerPathArchive, putContainerArchive } from '../dist/containers/archive.js';
 import { applySnapshotLayer } from '../dist/daemon/buildkit-snapshot.js';
 import { BuildkitControl } from '../dist/daemon/buildkit-control.js';
@@ -30,6 +30,41 @@ function tarOwners(bytes) {
     'import json,sys,tarfile,io\nwith tarfile.open(fileobj=io.BytesIO(sys.stdin.buffer.read())) as t:\n print(json.dumps({m.name.removeprefix("./"): [m.uid,m.gid] for m in t}))'],
   { input: bytes, encoding: 'utf8' }));
 }
+
+test('Ownership sidecars handle rootful calls, malformed records and cleanup', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'ownership-sidecars-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const source = join(root, 'source');
+  const destination = join(root, 'destination');
+
+  const originalGetuid = process.getuid;
+  try {
+    process.getuid = () => 0;
+    await writeOwnership(source, new Map([['file', { uid: 1, gid: 2 }]]));
+    assert.deepEqual(await readOwnership(source), new Map());
+    assert.equal(await hasOwnership(source), false);
+    await copyOwnership(source, destination);
+
+    process.getuid = () => 1000;
+    assert.deepEqual(await readOwnership(source), new Map());
+    await writeOwnership(source, new Map([['file', { uid: 123, gid: 456 }]]));
+    assert.equal(await hasOwnership(source), true);
+    assert.deepEqual((await readOwnership(source)).get('file'), { uid: 123, gid: 456 });
+    await copyOwnership(source, destination);
+    assert.deepEqual((await readOwnership(destination)).get('file'), { uid: 123, gid: 456 });
+    await removeOwnershipFile(destination);
+    assert.equal(await hasOwnership(destination), false);
+
+    await writeFile(source + '.ownership.json', '{}');
+    await assert.rejects(readOwnership(source), /Invalid root filesystem ownership/);
+    await writeFile(source + '.ownership.json', JSON.stringify([['file', { uid: -1, gid: 1 }]]));
+    await assert.rejects(readOwnership(source), /Invalid root filesystem ownership/);
+    await writeFile(source + '.ownership.json', JSON.stringify([['file', null]]));
+    await assert.rejects(readOwnership(source), /Invalid root filesystem ownership/);
+  } finally {
+    process.getuid = originalGetuid;
+  }
+});
 
 test('Tar ownership rewriting preserves long names and large numeric IDs', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'tar-metadata-'));

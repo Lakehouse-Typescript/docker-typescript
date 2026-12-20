@@ -3,6 +3,7 @@ import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { ImageEngineError } from '../dist/images/errors.js';
 import { NetworkManager } from '../dist/containers/network.js';
 import { ContainerStore } from '../dist/containers/store.js';
 
@@ -39,6 +40,7 @@ test('Network plugins receive lifecycle calls and failed endpoints release their
   const calls = [];
   let capabilities = { Scope: 'local', ConnectivityScope: 'local', GwAllocChecker: true };
   let endpointResponse = {};
+  let revokeError;
   const plugin = {
     canonicalName: (name) => name + ':latest',
     socketPathForCapability: () => '/fixture/plugin.sock',
@@ -46,6 +48,7 @@ test('Network plugins receive lifecycle calls and failed endpoints release their
       calls.push({ driver, capability, method, payload });
       if (method === 'NetworkDriver.GetCapabilities') {return capabilities;}
       if (method === 'NetworkDriver.CreateEndpoint') {return endpointResponse;}
+      if (method === 'NetworkDriver.RevokeExternalConnectivity' && revokeError) {throw revokeError;}
       return {};
     },
   };
@@ -67,6 +70,21 @@ test('Network plugins receive lifecycle calls and failed endpoints release their
   assert.equal(calls[2].payload.IPv4Data[0].Pool, '172.29.30.0/24');
   assert.equal(calls[2].payload.IPv6Data[0].Pool, 'fd42:30::/64');
   assert.equal(await networks.usesDriver('custom:latest'), true);
+  const previousUid = process.getuid;
+  process.getuid = () => 1000;
+  await assert.rejects(networks.allocateEndpoint(Id, 'eth0', {}), { statusCode: 501 });
+  process.getuid = previousUid;
+  await networks.importSwarmNetwork({ Id: 'overlay-rootless', Name: 'overlay-rootless',
+    Scope: 'swarm', Driver: 'overlay', Attachable: true,
+    Options: { 'com.docker.network.driver.overlay.vxlanid_list': '43' },
+    IPAM: { Config: [{ Subnet: '172.29.31.0/24', Gateway: '172.29.31.1' }] } }, 4789, 'local');
+  const rootUid = process.getuid;
+  process.getuid = () => 1000;
+  await assert.rejects(networks.allocate('container', {}, { NetworkMode: 'overlay-rootless' }, {}), { statusCode: 501 });
+  process.getuid = rootUid;
+  networks.pluginClient = undefined;
+  await assert.rejects(networks.allocateEndpoint(Id, 'eth0', {}), { statusCode: 501 });
+  networks.setPluginClient(plugin);
   endpointResponse = { Interface: { Address: '172.29.30.90/24' } };
   await assert.rejects(networks.allocateEndpoint(Id, 'eth0', {}), { statusCode: 502 });
   assert.equal(calls.at(-1).method, 'NetworkDriver.DeleteEndpoint');
@@ -78,9 +96,26 @@ test('Network plugins receive lifecycle calls and failed endpoints release their
   assert.equal(network.driver, 'custom:latest');
   assert.equal(network.pluginSocketPath, '/fixture/plugin.sock');
   assert.deepEqual(calls.at(-1).payload.Options, { mode: 'sample' });
-  store.get = async () => ({ id: 'container', network });
+  const originalList = store.list.bind(store);
+  store.list = async () => [{ id: 'attached', name: 'attached', network }];
+  await assert.rejects(networks.removeNetwork(Id), { statusCode: 409 });
+  store.list = originalList;
+  const originalGet = store.get.bind(store);
+  store.get = async () => ({ id: 'container', network: { ...network, secondaryEndpoints: [
+    { driver: 'bridge', endpointId: 'builtin-endpoint', networkId: 'builtin', ports: {} },
+  ] } });
   await networks.leaveContainerEndpoints('container');
   assert.deepEqual(calls.slice(-2).map(({ method }) => method), ['NetworkDriver.RevokeExternalConnectivity', 'NetworkDriver.Leave']);
+  revokeError = new ImageEngineError(502, 'HTTP 404 endpoint is gone');
+  await networks.leaveContainerEndpoints('container');
+  revokeError = new Error('HTTP 404 from an unexpected error type');
+  await assert.rejects(networks.leaveContainerEndpoints('container'), /HTTP 404/);
+  revokeError = new ImageEngineError(502, 'plugin rejected request');
+  await assert.rejects(networks.leaveContainerEndpoints('container'), /plugin rejected request/);
+  store.get = originalGet;
+
+  const directEndpoint = await networks.allocateEndpoint(Id, 'eth0', {});
+  await networks.releaseEndpoint(directEndpoint);
   await networks.release(network);
   await networks.removeNetwork(Id);
   assert.deepEqual(calls.slice(-2).map(({ method }) => method), ['NetworkDriver.DeleteEndpoint', 'NetworkDriver.DeleteNetwork']);
@@ -114,6 +149,7 @@ test('Swarm network assignments update peers, reservations and service routes', 
     IPAMConfig: { IPv4Address: '172.29.31.9' },
   }), { statusCode: 409 });
   const targets = [
+    null,
     { virtualIP: '172.29.31.10', backends: ['172.29.31.11', '172.29.31.12', 'invalid'] },
     { publishedPort: 18080, targetPort: 80, protocol: 'TCP', backends: ['172.29.31.11'] },
     { publishedPort: 0, protocol: 'bad' },

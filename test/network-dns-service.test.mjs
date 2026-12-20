@@ -1,9 +1,13 @@
 import assert from 'node:assert/strict';
+import childProcess from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import { spawn } from 'node:child_process';
 import { createSocket } from 'node:dgram';
 import { once } from 'node:events';
 import { chmod, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { connect } from 'node:net';
+import { PassThrough } from 'node:stream';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -119,16 +123,41 @@ syncBuiltinESMExports();
     return Buffer.concat([length, packet]);
   };
   const first = framed(query(28));
-  tcp.write(first.subarray(0, 1));
-  tcp.write(Buffer.concat([first.subarray(1), framed(query(1))]));
+  tcp.write(first.subarray(0, 3));
+  await delay(10);
+  tcp.write(Buffer.concat([first.subarray(3), framed(query(1))]));
   await Promise.race([replies, delay(5000, undefined, { ref: false }).then(() => {throw new Error('TCP DNS timed out');})]);
   assert.equal(frames[0].readUInt16BE(6), 1);
   assert.equal(frames[0].subarray(-16).toString('hex'), 'fd420000000000000000000000000002');
   assert.deepEqual([...frames[1].subarray(-4)], [172, 28, 1, 2]);
-  tcp.destroy();
   child.kill('SIGTERM');
   assert.deepEqual(await closed, [0, null], stderr);
   await assert.rejects(stat(ready), { code: 'ENOENT' });
+});
+
+test('DNS service reports startup failures and missing arguments', async (t) => {
+  const missing = spawn(process.execPath, [servicePath], { stdio: ['ignore', 'ignore', 'pipe'] });
+  let missingError = '';
+  missing.stderr.on('data', (chunk) => {missingError += chunk;});
+  assert.deepEqual(await once(missing, 'close'), [2, null]);
+  assert.match(missingError, /requires state and ready paths/);
+
+  const root = await mkdtemp(join(tmpdir(), 'docker-ts-dns-service-error-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const preload = join(root, 'startup-error.mjs');
+  await writeFile(preload, `
+import dgram from 'node:dgram';
+import { syncBuiltinESMExports } from 'node:module';
+dgram.createSocket = () => { throw new Error('simulated DNS socket failure'); };
+syncBuiltinESMExports();
+`);
+  const child = spawn(process.execPath, ['--import', preload, servicePath, join(root, 'state.json'), join(root, 'ready')], {
+    stdio: ['ignore', 'ignore', 'pipe'],
+  });
+  let startupError = '';
+  child.stderr.on('data', (chunk) => {startupError += chunk;});
+  assert.deepEqual(await once(child, 'close'), [1, null]);
+  assert.match(startupError, /simulated DNS socket failure/);
 });
 
 test('DNS service startup reuses its own process and cleans up failed starts', { timeout: 15000 }, async (t) => {
@@ -136,6 +165,8 @@ test('DNS service startup reuses its own process and cleans up failed starts', {
   const previousPath = process.env.PATH;
   const previousScript = process.env.DNS_TEST_SCRIPT;
   const previousFailure = process.env.DNS_TEST_FAILURE;
+  const previousExit = process.env.DNS_TEST_EXIT;
+  const previousNoReady = process.env.DNS_TEST_NO_READY;
   const pidPath = join(root, 'service.pid');
   const statePath = join(root, 'service.json');
   const script = join(root, 'network-dns.js');
@@ -143,7 +174,8 @@ test('DNS service startup reuses its own process and cleans up failed starts', {
   await writeFile(statePath, '{}');
   await writeFile(script, `
 import { writeFileSync } from 'node:fs';
-writeFileSync(process.argv[3], String(process.pid));
+if (process.env.DNS_TEST_EXIT === 'yes') process.exit(0);
+if (process.env.DNS_TEST_NO_READY !== 'yes') writeFileSync(process.argv[3], String(process.pid));
 const timer = setInterval(() => {}, 1000);
 process.once('SIGTERM', () => {clearInterval(timer); process.exit(0);});
 `);
@@ -171,6 +203,9 @@ exec "$DNS_TEST_NODE" "$DNS_TEST_SCRIPT" "$@"
       DNS_TEST_FAILURE: previousFailure, DNS_TEST_NODE: previousNode })) {
       if (value === undefined) {delete process.env[key];} else {process.env[key] = value;}
     }
+    for (const [key, value] of Object.entries({ DNS_TEST_EXIT: previousExit, DNS_TEST_NO_READY: previousNoReady })) {
+      if (value === undefined) {delete process.env[key];} else {process.env[key] = value;}
+    }
     await rm(root, { recursive: true, force: true });
   });
   await startContainerNetworkDns(process.pid, statePath, pidPath);
@@ -179,6 +214,55 @@ exec "$DNS_TEST_NODE" "$DNS_TEST_SCRIPT" "$@"
   assert.equal(await readFile(pidPath, 'utf8'), pid);
   await stopContainerNetworkDns(pidPath);
   await assert.rejects(stat(pidPath), { code: 'ENOENT' });
+
+  await writeFile(pidPath, String(process.pid));
+  await startContainerNetworkDns(process.pid, statePath, pidPath);
+  const replacementPid = Number(await readFile(pidPath, 'utf8'));
+  assert.notEqual(replacementPid, process.pid);
+  await stopContainerNetworkDns(pidPath);
+
   process.env.DNS_TEST_FAILURE = 'yes';
   await assert.rejects(startContainerNetworkDns(process.pid, statePath, pidPath), /simulated command failure/);
+
+  delete process.env.DNS_TEST_FAILURE;
+  process.env.DNS_TEST_EXIT = 'yes';
+  await assert.rejects(startContainerNetworkDns(process.pid, statePath, pidPath), /exited during startup/);
+  await assert.rejects(stat(pidPath), { code: 'ENOENT' });
+
+  delete process.env.DNS_TEST_EXIT;
+  process.env.DNS_TEST_NO_READY = 'yes';
+  await assert.rejects(startContainerNetworkDns(process.pid, statePath, pidPath), /did not become ready/);
+  await delay(50);
+  await assert.rejects(stat(pidPath), { code: 'ENOENT' });
+});
+
+test('DNS startup rejects a helper process without a PID', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'docker-ts-dns-no-pid-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const originalSpawn = childProcess.spawn;
+  let calls = 0;
+  childProcess.spawn = () => {
+    calls += 1;
+    const child = new EventEmitter();
+    child.stderr = new PassThrough();
+    child.unref = () => undefined;
+    if (calls < 3) {
+      queueMicrotask(() => child.emit('close', 0));
+    } else {
+      child.pid = undefined;
+      queueMicrotask(() => child.emit('spawn'));
+    }
+    return child;
+  };
+  syncBuiltinESMExports();
+  try {
+    const pidPath = join(root, 'network-dns.pid');
+    await assert.rejects(startContainerNetworkDns(1234, join(root, 'network-dns.json'), pidPath),
+      /Could not start the container DNS service/);
+    assert.equal(calls, 3);
+    await assert.rejects(stat(pidPath), { code: 'ENOENT' });
+  } finally {
+    childProcess.spawn = originalSpawn;
+    syncBuiltinESMExports();
+  }
 });

@@ -77,6 +77,11 @@ test('Tar timestamp rewriting supports dates beyond the owner field range and be
 
 test('Tar timestamp rewriting reports truncated records and invalid sizes', async () => {
   await assert.rejects(rewrite(Buffer.alloc(17), 1), /Truncated tar archive/);
+  await assert.rejects(rewrite(header('unterminated', '0'), 1), /Truncated tar archive/);
+  const unsafeTimestamp = header('unsafe-time', '0');
+  unsafeTimestamp[136] = 0xa0;
+  checksum(unsafeTimestamp);
+  await assert.rejects(rewrite(Buffer.concat([unsafeTimestamp, Buffer.alloc(1024)]), 1), /Invalid tar timestamp/);
   await assert.rejects(rewrite(header('metadata', 'x', 16 * 1024 * 1024 + 1), 1), /Tar metadata is too large/);
   const fields = encodePax(new Map([['size', '-1']]));
   await assert.rejects(rewrite(Buffer.concat([record('local', 'x', fields), header('file', '0')]), 1), /Invalid tar size/);

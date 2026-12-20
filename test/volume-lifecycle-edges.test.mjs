@@ -113,6 +113,9 @@ test('Local driver mount failures preserve the volume and report the command err
   await assert.rejects(attach({ Binds: ['mounted:/data'] }), /Could not mount volume mounted.*mount unavailable/);
   assert.deepEqual((await readFile(log, 'utf8')).trim().split('\n'), ['-t', 'tmpfs', '-o', 'size=1m', 'tmpfs', volume.mountpoint]);
   assert.equal((await manager.get('mounted')).name, 'mounted');
+  await writeFile(command, '#!/bin/sh\nexit 0\n');
+  const [mounted] = await attach({ Binds: ['mounted:/data'] });
+  assert.equal(mounted.source, volume.mountpoint);
 });
 
 test('Legacy bind paths are created while explicit bind sources must exist', async (t) => {

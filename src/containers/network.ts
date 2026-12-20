@@ -82,6 +82,7 @@ export class NetworkManager {
 
   async initialize(): Promise<void> {
     await mkdir(this.recordsDirectory, { recursive: true, mode: 0o700 });
+    await this.syncBridgeIsolation();
   }
 
   setPluginClient(client: NetworkPluginClient): void {
@@ -376,6 +377,7 @@ export class NetworkManager {
         }
         throw error;
       }
+      await this.syncBridgeIsolation();
       return { Id: id, Warning: '' };
     });
   }
@@ -528,7 +530,10 @@ export class NetworkManager {
       ipamPools: networkIPAMPools(network),
       targets: network.routingTargets ?? [],
     })));
-    if (fingerprint === this.swarmRouteFingerprint) {return;}
+    if (fingerprint === this.swarmRouteFingerprint) {
+      await this.syncBridgeIsolation();
+      return;
+    }
 
     const routable = networks.filter((network) => (network.driver === 'bridge' || network.driver === 'overlay')
       && (network.routingTargets?.length ?? 0) > 0);
@@ -541,6 +546,30 @@ export class NetworkManager {
       await this.syncSwarmNetworkRules(routes, networks);
     }
     this.swarmRouteFingerprint = fingerprint;
+    await this.syncBridgeIsolation();
+  }
+
+  private async syncBridgeIsolation(): Promise<void> {
+    if ((process.getuid?.() ?? 0) !== 0) {return;}
+    const networks = (await this.networkRecords()).filter((network) =>
+      !network.configOnly && (network.driver === 'bridge' || network.driver === 'overlay') && Boolean(network.bridgeName));
+    for (const family of [4, 6] as const) {
+      const bridges = [...new Set(networks
+        .filter((network) => networkIPAMPools(network).some((pool) => pool.family === family))
+        .map((network) => network.bridgeName))];
+      const command = family === 4 ? 'iptables' : 'ip6tables';
+      await ensureSwarmRuleChain(command, 'filter', 'DTS-NET-ISO', 'FORWARD');
+      await runQuietly(command, ['-t', 'filter', '-F', 'DTS-NET-ISO']);
+      await runQuietly(command, ['-t', 'filter', '-A', 'DTS-NET-ISO', '-m', 'conntrack', '--ctstate', 'DNAT', '-j', 'RETURN']);
+      for (const source of bridges) {
+        for (const destination of bridges) {
+          if (source === destination) {continue;}
+          await runQuietly(command, ['-t', 'filter', '-A', 'DTS-NET-ISO', '-i', source, '-o', destination, '-j', 'DROP']);
+        }
+      }
+      await runQuietly(command, ['-t', 'filter', '-D', 'FORWARD', '-j', 'DTS-NET-ISO']);
+      await runQuietly(command, ['-t', 'filter', '-I', 'FORWARD', '1', '-j', 'DTS-NET-ISO']);
+    }
   }
 
   private async syncSwarmNetworkAddresses(

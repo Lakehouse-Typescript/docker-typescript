@@ -1,13 +1,15 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmod, link, lstat, mkdir, mkdtemp, readFile, readlink, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, link, lstat, mkdir, mkdtemp, readFile, readdir, readlink, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { applyImageLayerContents, ensureRootfsDestination, resolveImageRootfsSubpath, unpackImageLayer } from '../dist/containers/rootfs.js';
+import { applyImageLayerContents, ensureRootfsDestination, prepareContainerRootfs, removeImageRootfsCacheIfUnused,
+  resolveImageRootfsSubpath, unpackImageLayer } from '../dist/containers/rootfs.js';
 import { saveFilesystemImage } from '../dist/images/create.js';
 import { layerForExport } from '../dist/images/export-compression.js';
+import { readOwnership } from '../dist/images/root-ownership.js';
 import { ImageStore } from '../dist/images/store.js';
 
 async function fixture(t) {
@@ -87,6 +89,102 @@ test('Mount destinations replace incompatible files and links', async (t) => {
   assert.equal((await lstat(join(root, 'alias'))).isDirectory(), true);
   assert.equal((await lstat(join(root, 'alias', 'child'))).isFile(), true);
   await assert.rejects(ensureRootfsDestination(root, 'relative', true), { statusCode: 400 });
+});
+
+test('Snapshotter root filesystems copy their root and materialize declared volumes', async (t) => {
+  const root = await fixture(t);
+  const source = join(root, 'snapshot');
+  const destination = join(root, 'containers', 'rootfs');
+  await mkdir(source);
+  await writeFile(join(source, 'replace'), 'file');
+  await writeFile(join(source, 'nested'), 'file');
+  const images = {
+    snapshotter: { async withRootfs(_images, _image, copyRootfs) {await copyRootfs(source);} },
+    async withBlobTransaction(operation) {return operation();},
+  };
+  const image = { manifest: { layers: [] }, config: {
+    rootfs: { diff_ids: ['sha256:layer'] },
+    config: { Volumes: { '/replace': {}, '/nested/child': {} } },
+  } };
+
+  await prepareContainerRootfs(images, image, destination);
+
+  assert.equal((await lstat(join(destination, 'replace'))).isDirectory(), true);
+  assert.equal((await lstat(join(destination, 'nested'))).isDirectory(), true);
+  assert.equal((await lstat(join(destination, 'nested', 'child'))).isDirectory(), true);
+});
+
+test('Snapshotters create container-specific root filesystems with rootless ownership metadata', async (t) => {
+  const root = await fixture(t);
+  const destination = join(root, 'containers', 'container-rootfs');
+  const calls = [];
+  const images = {
+    dataRoot: root,
+    snapshotter: { async createContainerRootfs(_images, _image, target, containerId) {
+      calls.push([target, containerId]);
+      await mkdir(target, { recursive: true });
+      await writeFile(join(target, 'snapshot-file'), 'snapshot data');
+    } },
+    async withBlobTransaction(operation) {return operation();},
+  };
+  const image = { manifest: { layers: [] }, config: { config: {} } };
+  t.mock.method(process, 'getuid', () => 1000);
+
+  await prepareContainerRootfs(images, image, destination, { containerId: 'container-id' });
+
+  assert.deepEqual(calls, [[destination, 'container-id']]);
+  assert.equal(await readFile(join(destination, 'snapshot-file'), 'utf8'), 'snapshot data');
+  assert.deepEqual([...await readOwnership(destination)], []);
+});
+
+test('Missing image layers clean up the unpack directory and retained caches stay available', async (t) => {
+  const root = await fixture(t);
+  const dataRoot = join(root, 'data');
+  await mkdir(dataRoot);
+  const layerDigest = 'sha256:' + '1'.repeat(64);
+  const image = { manifestDigest: 'sha256:' + '2'.repeat(64),
+    manifest: { layers: [{ digest: layerDigest, size: 4, mediaType: 'application/vnd.oci.image.layer.v1.tar' }] },
+    config: {} };
+  const images = { dataRoot, async withBlobTransaction(operation) {return operation();}, async hasBlob() {return false;} };
+  await assert.rejects(resolveImageRootfsSubpath(images, image, 'missing'), /Image layer is missing from local storage/);
+  assert.deepEqual(await readdir(dataRoot), []);
+
+  const cacheName = image.manifestDigest.replace(':', '-');
+  const cacheDirectory = join(dataRoot, 'image-rootfs-v2', cacheName);
+  const legacyDirectory = join(dataRoot, 'image-rootfs', cacheName);
+  await mkdir(cacheDirectory, { recursive: true });
+  await mkdir(legacyDirectory, { recursive: true });
+  await removeImageRootfsCacheIfUnused({ dataRoot, async retainedManifestDigests() {return new Set([image.manifestDigest]);} },
+    image.manifestDigest);
+  assert.equal((await lstat(cacheDirectory)).isDirectory(), true);
+  assert.equal((await lstat(legacyDirectory)).isDirectory(), true);
+});
+
+test('Root filesystem destinations reject escaped paths and propagate filesystem errors', async (t) => {
+  const root = await fixture(t);
+  await assert.rejects(ensureRootfsDestination(root, '/../../outside', true), { statusCode: 502 });
+
+  await chmod(root, 0);
+  try {
+    await assert.rejects(ensureRootfsDestination(root, '/nested/file', true), { code: 'EACCES' });
+  } finally {await chmod(root, 0o700);}
+});
+
+test('Layer command failures include the command error output', async (t) => {
+  const root = await fixture(t);
+  const layer = join(root, 'layer');
+  const target = join(root, 'target');
+  const bin = join(root, 'bin');
+  await Promise.all([mkdir(layer), mkdir(target), mkdir(bin)]);
+  execFileSync('mkfifo', [join(layer, 'pipe')]);
+  const fakeMkfifo = join(bin, 'mkfifo');
+  await writeFile(fakeMkfifo, '#!/bin/sh\nprintf "denied by fixture\\n" >&2\nexit 7\n');
+  await chmod(fakeMkfifo, 0o755);
+  const previousPath = process.env.PATH;
+  process.env.PATH = bin + ':' + (previousPath ?? '');
+  try {
+    await assert.rejects(applyImageLayerContents(layer, target), /mkfifo exited with 7: denied by fixture/);
+  } finally {process.env.PATH = previousPath;}
 });
 
 test('Image layers unpack from each supported compression format', async (t) => {

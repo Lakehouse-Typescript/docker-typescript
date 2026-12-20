@@ -30,7 +30,7 @@ test('Embedded DNS records respect network isolation, aliases and swarm records'
   const root = await mkdtemp(join(tmpdir(), 'docker-ts-dns-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const first = container('1111111111111111', 'web', 'app-id', 'app', '172.28.50.2',
-    { aliases: ['frontend'], links: ['db:database'] });
+    { aliases: ['frontend'], links: ['db:database', 'db:invalid alias'] });
   const second = container('2222222222222222', 'db', 'app-id', 'app', '172.28.50.3', { ipv6Address: 'fd42::3' });
   const other = container('3333333333333333', 'private', 'other-id', 'other', '172.28.51.2');
   second.state.running = true;
@@ -39,7 +39,10 @@ test('Embedded DNS records respect network isolation, aliases and swarm records'
   const dns = new NetworkDnsManager(store);
   assert.equal(hasEmbeddedDns(first.network, first.id), false);
   await dns.updateSwarmNetworkDnsRecords([{ networkId: 'app-id', name: 'Service.', ipv4: ['172.28.50.9', 'invalid'], ipv6: ['fd42::9'] },
-    { networkId: 'other-id', name: 'hidden', ipv4: ['172.28.51.9'] }]);
+    { networkId: 'other-id', name: 'hidden', ipv4: ['172.28.51.9'] },
+    { networkId: 'app-id', name: 'malformed', ipv4: ['invalid'], ipv6: 'not-an-array' },
+    { networkId: 12, name: 'missing-network', ipv4: ['172.28.50.10'] },
+    { networkId: 'app-id', name: 'invalid name', ipv4: ['172.28.50.11'] }]);
   const path = networkDnsStatePath(store, first.id);
   let state = JSON.parse(await readFile(path, 'utf8'));
   assert.deepEqual(state.records.frontend.ipv4, ['172.28.50.2']);
@@ -62,7 +65,10 @@ test('DNS answers IPv4, IPv6 and reverse queries and rejects malformed packets',
   const root = await mkdtemp(join(tmpdir(), 'docker-ts-dns-wire-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const statePath = join(root, 'state.json');
-  await writeFile(statePath, JSON.stringify({ records: { web: { ipv4: ['172.28.50.2'], ipv6: ['fd42::2', '::ffff:192.0.2.1'] } }, upstreams: [] }));
+  await writeFile(statePath, JSON.stringify({ records: {
+    web: { ipv4: ['172.28.50.2'], ipv6: ['fd42::2', '::ffff:192.0.2.1'] },
+    invalid: { ipv4: ['not-an-ip'], ipv6: ['also-not-an-ip'] },
+  }, upstreams: [] }));
   const ipv4 = await answerDnsPacket(query('WEB'), statePath);
   assert.equal(ipv4.readUInt16BE(0), 0x1234);
   assert.equal(ipv4.readUInt16BE(6), 1);
@@ -70,9 +76,14 @@ test('DNS answers IPv4, IPv6 and reverse queries and rejects malformed packets',
   const ipv6 = await answerDnsPacket(query('web', 28), statePath);
   assert.equal(ipv6.readUInt16BE(6), 2);
   assert.deepEqual([...ipv6.subarray(-4)], [192, 0, 2, 1]);
+  assert.equal((await answerDnsPacket(query('invalid'), statePath)).readUInt16BE(6), 0);
+  assert.equal((await answerDnsPacket(query('invalid', 28), statePath)).readUInt16BE(6), 0);
   const ptr = await answerDnsPacket(query('2.50.28.172.in-addr.arpa', 12), statePath);
   assert.equal(ptr.readUInt16BE(6), 1);
   assert.equal(ptr.subarray(-5).toString('hex'), '0377656200');
+  const malformedPtr = await answerDnsPacket(query('invalid.in-addr.arpa', 12), statePath);
+  assert.equal(malformedPtr.readUInt16BE(2) & 15, 2);
+  assert.equal((await answerDnsPacket(query('999.1.1.1.in-addr.arpa', 12), statePath)).readUInt16BE(2) & 15, 2);
   const unknown = await answerDnsPacket(query('unknown'), statePath);
   assert.equal(unknown.readUInt16BE(2) & 15, 2);
   const invalidClass = await answerDnsPacket(query('web', 1, 3), statePath);
@@ -80,6 +91,15 @@ test('DNS answers IPv4, IPv6 and reverse queries and rejects malformed packets',
   const malformed = await answerDnsPacket(Buffer.from([0x12, 0x34]), statePath);
   assert.equal(malformed.length, 12);
   assert.equal(malformed.readUInt16BE(2) & 15, 1);
+  const truncatedName = Buffer.alloc(17);
+  truncatedName.writeUInt16BE(1, 4);
+  truncatedName[12] = 4;
+  truncatedName.write('test', 13, 'ascii');
+  assert.equal((await answerDnsPacket(truncatedName, statePath)).readUInt16BE(2) & 15, 1);
+  const invalidLabel = Buffer.alloc(17);
+  invalidLabel.writeUInt16BE(1, 4);
+  invalidLabel[12] = 0x40;
+  assert.equal((await answerDnsPacket(invalidLabel, statePath)).readUInt16BE(2) & 15, 1);
   const loop = Buffer.alloc(18);
   loop.writeUInt16BE(1, 4);
   loop[12] = 0xc0;
@@ -96,12 +116,19 @@ test('DNS forwarding retries failed upstreams and preserves negative answers', a
   const calls = [];
   let closed = 0;
   let finalStatus = 3;
+  let failSend = false;
   dgram.createSocket = (family) => {
     const socket = new EventEmitter();
     socket.close = () => {closed += 1;};
-    socket.send = (packet, port, address) => {
+    socket.send = (packet, port, address, callback) => {
       calls.push([family, port, address]);
       queueMicrotask(() => {
+        if (failSend) {
+          const error = new Error('send failed');
+          callback(error);
+          socket.emit('error', error);
+          return;
+        }
         if (address === '127.0.0.2') {socket.emit('error', new Error('unavailable')); return;}
         const response = Buffer.from(packet);
         response.writeUInt16BE(0x8080 | (address === '::1' ? finalStatus : 0), 2);
@@ -127,6 +154,13 @@ test('DNS forwarding retries failed upstreams and preserves negative answers', a
     await writeFile(statePath, JSON.stringify({ records: {}, upstreams: ['invalid'] }));
     const failed = await answerDnsPacket(query('unavailable.example'), statePath);
     assert.equal(failed.readUInt16BE(2) & 15, 2);
+
+    calls.length = 0;
+    failSend = true;
+    await writeFile(statePath, '{');
+    const invalidState = await answerDnsPacket(query('invalid-state.example'), statePath);
+    assert.equal(invalidState.readUInt16BE(2) & 15, 2);
+    assert.deepEqual(calls, [['udp4', 53, '1.1.1.1']]);
   } finally {
     dgram.createSocket = original;
     syncBuiltinESMExports();
@@ -169,4 +203,20 @@ test('DNS refresh handles per-network records, duplicate names and secondary lin
   assert.equal(state.records.web, undefined);
   assert.ok(state.records.worker);
   await dns.stop(first.id);
+});
+
+test('DNS refresh falls back to usable host resolvers when configured servers are invalid', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'docker-ts-dns-upstreams-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const empty = container('1111111111111111', 'empty-dns', 'bridge-id', 'bridge', '172.28.1.2');
+  empty.hostConfig = { Dns: 'not-an-array' };
+  const invalid = container('2222222222222222', 'invalid-dns', 'bridge-id', 'bridge', '172.28.1.3');
+  invalid.hostConfig = { Dns: ['invalid', '127.0.0.11', '::1'] };
+  const dns = new NetworkDnsManager({ dataRoot: root, async list() {return [empty, invalid];} });
+  await dns.refreshAll();
+  for (const item of [empty, invalid]) {
+    const state = JSON.parse(await readFile(networkDnsStatePath({ dataRoot: root }, item.id), 'utf8'));
+    assert.ok(state.upstreams.length > 0);
+    assert.ok(state.upstreams.every((address) => /^(?:\d{1,3}\.){3}\d{1,3}$|:/.test(address)));
+  }
 });

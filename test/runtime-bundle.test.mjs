@@ -33,12 +33,16 @@ test('Linux host configuration normalizes CPU quotas and validates resource sett
   assert.equal(config.IpcMode, 'private');
   assert.equal(config.Umask, 7);
   assert.equal(cpuQuotaForNanoCpus(1000000000, 100000), 100000);
+  assert.equal(cpuQuotaForNanoCpus(250000000, 400000), 100000);
   for (const value of [{ ShmSize: -1 }, { MaskedPaths: ['relative'] }, { ReadonlyPaths: ['/a/../b'] },
     { OomScoreAdj: 1001 }, { Umask: -1 }, { CgroupParent: '../bad' }, { NanoCpus: -1 },
-    { CpuQuota: -2 }, { MemorySwappiness: 101 }, { IpcMode: 1 }]) {
+    { CpuQuota: -2 }, { CpuPeriod: -1 }, { MemorySwappiness: 101 }, { IpcMode: 1 },
+    { NanoCpus: 1000000000, CpuPeriod: 999 }]) {
     assert.throws(() => normalizeLinuxHostConfig(value), { statusCode: 400 });
   }
   assert.throws(() => cpuQuotaForNanoCpus(1, 100000), { statusCode: 400 });
+  assert.throws(() => cpuQuotaForNanoCpus(1000000000, 0), { statusCode: 400 });
+  assert.throws(() => cpuQuotaForNanoCpus(Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER), { statusCode: 400 });
 });
 
 test('OCI bundles include user groups, resources, mounts and network plans', async (t) => {
@@ -77,13 +81,45 @@ test('OCI bundle validation reports invalid namespaces, groups and resource opti
     { Ulimits: [{ Name: 'nofile', Soft: 5, Hard: 4 }] }, { Ulimits: [{ Name: 'unknown', Soft: 1, Hard: 2 }] },
     { Devices: [{ PathOnHost: 'relative' }] }, { Devices: [{ PathOnHost: '/missing-device' }] },
     { DeviceCgroupRules: ['invalid'] }, { BlkioWeightDevice: [{ Path: '/missing', Weight: 1 }] },
-    { BlkioDeviceReadBps: [{ Path: '/missing', Rate: -1 }] }]) {
+    { BlkioDeviceReadBps: [{ Path: '/missing', Rate: -1 }] },
+    { MaskedPaths: 'not-an-array' }, { ReadonlyPaths: ['/safe', 1] },
+    { Annotations: [] }, { Sysctls: { 'net.ipv4.ip_forward': '1\0' } },
+    { Sysctls: { 'unsupported.setting': '1' } },
+    { GroupAdd: [''] }, { GroupAdd: ['4294967296'] },
+    { Ulimits: {} }, { Ulimits: [null] }, { Ulimits: [{ Name: 'NOFILE', Soft: 1.5, Hard: 2 }] },
+    { Ulimits: [{ Name: 'NOFILE', Soft: -1, Hard: 2 }] },
+    { BlkioWeightDevice: {} }, { BlkioWeightDevice: [null] }, { BlkioWeightDevice: [{ Path: '/dev/null' }] },
+    { BlkioWeightDevice: [{ Path: '/dev/null', Weight: 1 }] },
+    { BlkioWeightDevice: [{ Path: '/dev/null', Weight: 1001 }] },
+    { BlkioDeviceReadBps: {} }, { BlkioDeviceWriteBps: [{}] },
+    { BlkioDeviceReadIOps: [{ Path: '/dev/null', Rate: -1 }] },
+    { BlkioDeviceWriteIOps: [{ Path: 'relative', Rate: 10 }] },
+  ]) {
     await assert.rejects(bundle(host), { statusCode: 400 }, JSON.stringify(host));
   }
+  await assert.rejects(bundle({}, { config: { User: 'missing-user' } }), { statusCode: 400 });
+  await assert.rejects(bundle({}, { config: { User: 'app:missing-group' } }), { statusCode: 400 });
+  const infinite = await bundle({ Ulimits: [{ Name: 'nproc', Soft: -1, Hard: -1 }] });
+  const processLimit = infinite.process.rlimits.find((limit) => limit.type === 'RLIMIT_NPROC');
+  assert.equal(processLimit.soft, Number('18446744073709551615'));
+  assert.equal(processLimit.hard, Number('18446744073709551615'));
   const spec = await bundle({ PidMode: 'container:other', IpcMode: 'container:other', UTSMode: 'host', CgroupnsMode: 'private' });
   assert.ok(spec.linux.namespaces.some((ns) => ns.type === 'pid' && ns.path === '/proc/1234/ns/pid'));
   assert.equal(spec.hostname, undefined);
   assert.ok(spec.mounts.some((mount) => mount.destination === '/dev/shm' && mount.source === '/proc/1234/root/dev/shm'));
+});
+
+test('OCI bundles create unprivileged mappings and reject root-only host namespaces', async (t) => {
+  const { bundle } = await fixture(t);
+  t.mock.method(process, 'getuid', () => 1000);
+  t.mock.method(process, 'getgid', () => 1000);
+  const spec = await bundle({ Sysctls: { 'net.ipv4.ip_forward': '0' } });
+  assert.deepEqual(spec.linux.uidMappings, [{ containerID: 0, hostID: 1000, size: 1 }]);
+  assert.deepEqual(spec.linux.gidMappings, [{ containerID: 0, hostID: 1000, size: 1 }]);
+  assert.deepEqual(spec.linux.sysctl, { 'net.ipv4.ip_forward': '0' });
+  for (const hostConfig of [{ CgroupnsMode: 'host' }, { PidMode: 'host' }, { IpcMode: 'host' }]) {
+    await assert.rejects(bundle(hostConfig), { statusCode: 501 }, JSON.stringify(hostConfig));
+  }
 });
 
 test('OCI bundles honor shared namespaces and validate namespace-specific sysctls', async (t) => {
@@ -112,6 +148,16 @@ test('OCI bundles honor shared namespaces and validate namespace-specific sysctl
     await assert.rejects(bundle({ Sysctls: { 'net.ipv4.ip_forward': '1' } },
       { network: { mode: 'host', namespacePath: '', networkId: 'host' } }), /private network/);
     await assert.rejects(bundle({ IpcMode: 'host', Sysctls: { 'kernel.sem': '1' } }), /private IPC/);
+  }
+});
+
+test('TTY bundles validate and preserve the requested initial console size', async (t) => {
+  const { bundle } = await fixture(t);
+  const ttyConfig = { Tty: true };
+  const spec = await bundle({ ConsoleSize: [40, 120] }, { config: ttyConfig });
+  assert.deepEqual(spec.process.consoleSize, { height: 40, width: 120 });
+  for (const value of [[], [1], [1, '2'], [-1, 2], [2, 65536]]) {
+    await assert.rejects(bundle({ ConsoleSize: value }, { config: ttyConfig }), { statusCode: 400 });
   }
 });
 
