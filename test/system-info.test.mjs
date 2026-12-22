@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import test from 'node:test';
 import { collectEngineSystemInfo } from '../dist/daemon/system-info.js';
+import { normalizeMemoryResources } from '../dist/containers/memory-resources.js';
 
 function missing() {return Object.assign(new Error('missing'), { code: 'ENOENT' });}
 
@@ -26,6 +27,7 @@ test('System info reports unified cgroup capabilities and API version fields', a
     '/proc/self/mountinfo': '1 0 0:1 /parent /sys/fs/cgroup rw - cgroup2 cgroup rw\n',
     '/proc/self/cgroup': '0::/parent/child\n',
     '/sys/fs/cgroup/cgroup.controllers': 'cpu cpuset memory pids',
+    '/sys/fs/cgroup/child/cgroup.controllers': 'cpu cpuset memory pids',
     '/sys/fs/cgroup/child/memory.swap.max': 'max',
     '/proc/sys/net/ipv4/ip_forward': '1\n',
     '/proc/sys/net/bridge/bridge-nf-call-iptables': '1\n',
@@ -50,6 +52,79 @@ test('System info reports unified cgroup capabilities and API version fields', a
   });
   await withCgroups(t, files, true, false, async () => {
     assert.equal((await collectEngineSystemInfo('1.57', 0)).CgroupDriver, 'none');
+  });
+});
+
+test('Rootless capabilities follow the process cgroup and memory warnings match Docker', async (t) => {
+  const files = {
+    '/proc/self/mountinfo': '1 0 0:1 / /sys/fs/cgroup rw - cgroup2 cgroup rw\n',
+    '/proc/self/cgroup': '0::/restricted\n',
+    '/sys/fs/cgroup/cgroup.controllers': 'cpu cpuset memory pids',
+    '/sys/fs/cgroup/restricted/cgroup.controllers': 'cpu pids',
+  };
+  await withCgroups(t, files, true, true, async () => {
+    const info = await collectEngineSystemInfo('1.57', 0);
+    assert.equal(info.MemoryLimit, false);
+    assert.equal(info.SwapLimit, false);
+    assert.equal(info.CPUSet, false);
+    assert.equal(info.CpuCfsQuota, true);
+    assert.equal(info.PidsLimit, true);
+    const resources = { Memory: 67_108_864, MemorySwap: 134_217_728, MemoryReservation: 33_554_432 };
+    assert.deepEqual(await normalizeMemoryResources(resources), [
+      'Your kernel does not support memory limit capabilities or the cgroup is not mounted. Limitation discarded.',
+      'Your kernel does not support memory soft limit capabilities or the cgroup is not mounted. Limitation discarded.',
+    ]);
+    assert.deepEqual(resources, { Memory: 0, MemorySwap: -1, MemoryReservation: 0 });
+  });
+  await withCgroups(t, files, false, true, async () => {
+    assert.equal((await collectEngineSystemInfo('1.57', 0)).MemoryLimit, true);
+  });
+});
+
+test('Memory limits retain support and discard unavailable swap limits', async (t) => {
+  const files = {
+    '/proc/self/mountinfo': '1 0 0:1 / /sys/fs/cgroup rw - cgroup2 cgroup rw\n',
+    '/proc/self/cgroup': '0::/child\n',
+    '/sys/fs/cgroup/child/cgroup.controllers': 'memory pids',
+  };
+  await withCgroups(t, files, true, false, async () => {
+    const resources = { Memory: 67_108_864, MemoryReservation: 33_554_432 };
+    assert.deepEqual(await normalizeMemoryResources(resources), [
+      'Your kernel does not support swap limit capabilities or the cgroup is not mounted. Memory limited without swap.',
+    ]);
+    assert.deepEqual(resources, { Memory: 67_108_864, MemoryReservation: 33_554_432, MemorySwap: -1 });
+    const unlimitedSwap = { Memory: 67_108_864, MemorySwap: -1 };
+    assert.deepEqual(await normalizeMemoryResources(unlimitedSwap), []);
+    const noLimits = {};
+    assert.deepEqual(await normalizeMemoryResources(noLimits), []);
+  });
+});
+
+test('Memory resources follow Docker minimums and validate related limits', async (t) => {
+  const min = 6 * 1024 * 1024;
+  for (const resources of [{ Memory: min - 1 }, { Memory: '8388608' }, { Memory: 1.5 },
+    { MemoryReservation: -1 }, { MemorySwap: -2 }]) {
+    await assert.rejects(normalizeMemoryResources(resources), { statusCode: 400 });
+  }
+  const files = {
+    '/proc/self/mountinfo': '1 0 0:1 / /sys/fs/cgroup rw - cgroup2 cgroup rw\n',
+    '/proc/self/cgroup': '0::/child\n',
+    '/sys/fs/cgroup/child/cgroup.controllers': 'memory pids',
+    '/sys/fs/cgroup/child/memory.swap.max': 'max',
+  };
+  await withCgroups(t, files, true, false, async () => {
+    assert.deepEqual(await normalizeMemoryResources({ Memory: min, MemoryReservation: min, MemorySwap: min }), []);
+    const defaults = { Memory: min };
+    assert.deepEqual(await normalizeMemoryResources(defaults), []);
+    assert.equal(defaults.MemorySwap, min * 2);
+    const update = { Memory: min };
+    assert.deepEqual(await normalizeMemoryResources(update, true), []);
+    assert.equal(update.MemorySwap, undefined);
+    await assert.rejects(normalizeMemoryResources({ Memory: min, MemorySwap: min - 1 }), /memoryswap limit/);
+    await assert.rejects(normalizeMemoryResources({ MemorySwap: min }), /always set the Memory limit/);
+    assert.deepEqual(await normalizeMemoryResources({ MemorySwap: min }, true), []);
+    await assert.rejects(normalizeMemoryResources({ MemoryReservation: min - 1 }), /reservation allowed is 6MB/);
+    await assert.rejects(normalizeMemoryResources({ Memory: min, MemoryReservation: min + 1 }), /less than memory reservation/);
   });
 });
 
@@ -100,5 +175,27 @@ test('System info skips malformed cgroup entries and paths outside mount roots',
     const info = await collectEngineSystemInfo('1.57', 0);
     assert.equal(info.CgroupVersion, '2');
     assert.equal(info.MemoryLimit, false);
+  });
+});
+
+test('A hybrid hierarchy reports cgroup v1 when v2 is mounted under unified', async (t) => {
+  const files = {
+    '/proc/self/mountinfo': [
+      '1 0 0:1 / /sys/fs/cgroup/memory rw - cgroup cgroup rw,memory',
+      '2 0 0:2 / /sys/fs/cgroup/cpu rw - cgroup cgroup rw,cpu,cpuacct',
+      '3 0 0:3 / /sys/fs/cgroup/unified rw - cgroup2 cgroup rw',
+    ].join('\n'),
+    '/proc/self/cgroup': '0::/\n1:memory:/\n2:cpu,cpuacct:/',
+    '/sys/fs/cgroup/memory/memory.limit_in_bytes': '1',
+    '/sys/fs/cgroup/memory/memory.oom_control': '1',
+    '/sys/fs/cgroup/cpu/cpu.cfs_period_us': '1',
+    '/sys/fs/cgroup/cpu/cpu.cfs_quota_us': '1',
+    '/sys/fs/cgroup/unified/cgroup.controllers': '',
+  };
+  await withCgroups(t, files, false, false, async () => {
+    const info = await collectEngineSystemInfo('1.57', 0);
+    assert.equal(info.CgroupVersion, '1');
+    assert.equal(info.MemoryLimit, true);
+    assert.equal(info.CpuCfsQuota, true);
   });
 });

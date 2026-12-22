@@ -393,13 +393,14 @@ test('listing tolerates a container removed after the directory scan', async () 
     await store.initialize();
     await store.create(record('removed'));
     await store.create(record('retained'));
-    const readRecord = store.readRecord.bind(store);
-    store.readRecord = async (path) => {
+    const reopened = new ContainerStore(root);
+    const readRecord = reopened.readRecord.bind(reopened);
+    reopened.readRecord = async (path) => {
       if (path.endsWith('/removed.json')) {await rm(path);}
       return readRecord(path);
     };
-    assert.deepEqual((await store.list()).map((container) => container.id), ['retained']);
-    await assert.rejects(store.get('removed'), { statusCode: 404 });
+    assert.deepEqual((await reopened.list()).map((container) => container.id), ['retained']);
+    await assert.rejects(reopened.get('removed'), { statusCode: 404 });
   } finally {
     await rm(root, { recursive: true, force: true });
   }

@@ -126,7 +126,7 @@ test('Log compression tolerates removed segment files and reports invalid segmen
   const missingWriter = await ContainerLogWriter.open(missingPaths.stdoutPath, missingPaths.stderrPath, config);
   const missingFirst = (await listLogSegments(missingPaths))[0];
   await write(missingWriter.stdout, 'first\n');
-  await rm(missingFirst.stdoutPath);
+  await rm(driverLogPath(missingFirst, 'json-file'));
   await write(missingWriter.stdout, 'second\n');
   await missingWriter.close();
   assert.equal((await listLogSegments(missingPaths)).length, 2);
@@ -139,8 +139,8 @@ test('Log compression tolerates removed segment files and reports invalid segmen
   console.error = (...args) => errors.push(args);
   t.after(() => {console.error = originalError;});
   await write(invalidWriter.stdout, 'first\n');
-  await rm(invalidFirst.stdoutPath);
-  await mkdir(invalidFirst.stdoutPath);
+  await rm(driverLogPath(invalidFirst, 'json-file'));
+  await mkdir(driverLogPath(invalidFirst, 'json-file'));
   await write(invalidWriter.stdout, 'second\n');
   await invalidWriter.close();
   assert.ok(errors.some((args) => args[0] === 'Log compression failed:'));

@@ -66,7 +66,7 @@ test('Exec validates configuration and resolves image users and environment', as
   const { Id } = await manager.create(container, { Cmd: ['echo', 'hello'], Env: ['A=exec'], AttachStdout: true });
   const spec = JSON.parse(await readFile(join(root, 'exec', 'process', Id + '.json'), 'utf8'));
   assert.deepEqual(spec.user, { uid: 123, gid: 789, additionalGids: [] });
-  assert.deepEqual(spec.env, ['A=exec']);
+  assert.deepEqual(spec.env, ['PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin', 'A=exec']);
   assert.equal(spec.cwd, '/app');
   assert.deepEqual((await manager.inspect(Id)).ProcessConfig.arguments, ['hello']);
   await assert.rejects(manager.inspect('missing'), { statusCode: 404 });
@@ -102,6 +102,25 @@ test('Exec rejects malformed start configurations and changed container states',
   container.state.paused = false;
   container.state.running = false;
   await assert.rejects(manager.startHttp(Id, { Detach: true }, {}, {}), { statusCode: 409, message: /not running/ });
+});
+
+test('Exec respects image, container and exec PATH settings', async (t) => {
+  const { root, container, manager } = await fixture(t);
+  const imageConfig = { config: { Env: ['PATH=/image/bin'] } };
+  for (const [containerEnv, execEnv, expected] of [
+    [[], [], 'PATH=/image/bin'],
+    [['PATH=/container/bin'], [], 'PATH=/container/bin'],
+    [['PATH=/container/bin'], ['PATH=/exec/bin'], 'PATH=/exec/bin'],
+    [['PATH='], [], 'PATH='],
+    [['PATH'], [], undefined],
+  ]) {
+    const { Id } = await manager.create(
+      { ...container, imageConfig, config: { ...container.config, Env: containerEnv } },
+      { Cmd: ['true'], Env: execEnv },
+    );
+    const spec = JSON.parse(await readFile(join(root, 'exec', 'process', Id + '.json'), 'utf8'));
+    assert.equal(spec.env.find((entry) => entry.startsWith('PATH=')), expected);
+  }
 });
 
 test('Exec streams multiplexed output and records exit status', async (t) => {
@@ -576,4 +595,51 @@ test('Detached terminal exec releases its bridge when the runtime fails', {
   await assert.rejects(access(paths.directory), { code: 'ENOENT' });
   await assert.rejects(manager.startHttp(Id, { Detach: true, Tty: true }, {}, {}), /runtime failed/);
   await assert.rejects(access(paths.directory), { code: 'ENOENT' });
+});
+
+test('Removing a container reclaims exec files and prevents late writes', async (t) => {
+  const { root, container, manager } = await fixture(t);
+  const { Id } = await manager.create(container, { Cmd: ['true'] });
+  const saved = await manager.get(Id);
+  const other = await manager.create({ ...container, id: 'other' }, { Cmd: ['true'] });
+  const pending = manager.create(container, { Cmd: ['true'] });
+  const rejected = assert.rejects(pending, { statusCode: 409 });
+  const finish = manager.beginContainerRemoval(container.id);
+  try {
+    await rejected;
+    await manager.removeForContainer(container.id);
+    await assert.rejects(manager.inspect(Id), { statusCode: 404 });
+    await assert.rejects(manager.save(saved), { statusCode: 404 });
+    for (const path of [join(root, 'exec', 'records', Id + '.json'), join(root, 'exec', 'process', Id + '.json'),
+      join(root, 'exec', 'pids', Id + '.pid'), join(root, 'exec', 'pids', Id + '.pid.status')]) {
+      await assert.rejects(access(path), { code: 'ENOENT' });
+    }
+    assert.equal((await manager.inspect(other.Id)).CanRemove, true);
+  } finally {finish();}
+  const restored = new ExecManager({ dataRoot: root }, {}, async () => container);
+  await restored.initialize(new Set(['other']));
+  await restored.removeForContainer('other');
+  await assert.rejects(restored.inspect(other.Id), { statusCode: 404 });
+});
+
+test('Detached exec completion does not recreate removed status files', async (t) => {
+  const { root, container, manager } = await fixture(t);
+  const { Id } = await manager.create(container, { Cmd: ['ok'] });
+  await manager.startHttp(Id, { Detach: true }, {}, { end() {} });
+  const { Pid } = await manager.inspect(Id);
+  const pidPath = join(root, 'exec', 'pids', Id + '.pid');
+  const finish = manager.beginContainerRemoval(container.id);
+  try {
+    await assert.rejects(manager.startHttp(Id, { Detach: true }, {}, { end() {} }), { statusCode: 409 });
+    await manager.removeForContainer(container.id);
+    await writeFile(pidPath + '.release', 'done');
+    await until(() => {
+      try {process.kill(Pid, 0); return false;} catch (error) {if (error.code === 'ESRCH') {return true;} throw error;}
+    });
+    await delay(100);
+    await assert.rejects(access(pidPath + '.status'), { code: 'ENOENT' });
+  } finally {
+    await writeFile(pidPath + '.release', 'done').catch(() => undefined);
+    finish();
+  }
 });

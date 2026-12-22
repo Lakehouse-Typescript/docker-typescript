@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { isKillSignal, normalizeLinuxHostConfig, normalizeSignal, RuncRuntime } from '../dist/containers/runtime.js';
 import { consoleBridgePaths, stopConsoleBridge } from '../dist/containers/console-bridge.js';
+import { readLogBatch } from '../dist/containers/log-storage.js';
 import { initialContainerState } from '../dist/containers/types.js';
 
 function container(root, id, state = {}) {
@@ -571,8 +572,9 @@ test('Runtime leaves legacy link variables out when the container is off the bri
 });
 
 test('Runtime removal stops running containers and reports restart reconciliation failures', async (t) => {
-  const { root, runtime } = await fixture(t);
+  const { root, runtime, records } = await fixture(t);
   const running = container(root, 'remove-running', { running: true, status: 'running' });
+  records.set(running.id, running);
   const stops = [];
   runtime.stop = async (...args) => {stops.push(args); return running;};
   runtime.deleteRuntimeState = async () => {};
@@ -775,5 +777,5 @@ test('Runtime starts and collects output from a terminal child', { timeout: 1500
   await child.handled;
   assert.equal(started.state.running, true);
   assert.equal((await store.get(item.id)).state.status, 'exited');
-  assert.match(await readFile(item.stdoutPath, 'utf8'), /tty output/);
+  assert.match(Buffer.concat((await readLogBatch(item, [1])).map(({ content }) => content)).toString(), /tty output/);
 });

@@ -294,3 +294,25 @@ test('Container filesystem exports surface tar creation failures', async (t) => 
     else {process.env.PATH = previousPath;}
   }
 });
+
+test('Disconnecting an archive reader terminates its tar process', async (t) => {
+  const { root, container } = await fixture(t);
+  const tar = join(root, 'tar');
+  const pidFile = join(root, 'tar.pid');
+  await writeFile(tar, '#!' + process.execPath + '\n'
+    + 'require("node:fs").writeFileSync(' + JSON.stringify(pidFile) + ', String(process.pid));\n'
+    + 'process.stdout.on("error", () => process.exit(1));\n'
+    + 'setInterval(() => { if (process.stdout.writableLength < 65536) process.stdout.write(Buffer.alloc(16384)); }, 2);\n');
+  await chmod(tar, 0o700);
+  const oldPath = process.env.PATH;
+  process.env.PATH = root + ':' + (oldPath ?? '');
+  try {
+    const archive = await exportContainer(container);
+    const finished = assert.rejects(archive.finished);
+    await once(archive.source, 'data');
+    const pid = Number(await readFile(pidFile, 'utf8'));
+    archive.source.destroy();
+    await finished;
+    assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
+  } finally {process.env.PATH = oldPath;}
+});

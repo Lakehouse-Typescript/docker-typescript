@@ -96,6 +96,40 @@ test('RUN restores files supplied by the original image after container executio
   assert.equal(await readFile(join(output, 'etc', 'hosts'), 'utf8'), 'original host mapping\n');
 });
 
+test('Build resource limits apply to every RUN container', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'docker-ts-build-ulimits-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const context = join(root, 'context');
+  const runnerRootfs = join(root, 'runner');
+  await mkdir(context);
+  await mkdir(runnerRootfs);
+  await writeFile(join(context, 'Dockerfile'), 'FROM scratch\n');
+  const archive = join(root, 'context.tar');
+  execFileSync('tar', ['-cf', archive, '-C', context, '.']);
+  const images = new ImageStore(join(root, 'data'));
+  await images.initialize();
+  const limits = [{ Name: 'nofile', Soft: 1024, Hard: 2048 }];
+  const configurations = [];
+  const containers = {
+    containers: { async get() {return { rootfsPath: runnerRootfs };} },
+    async create(config) {configurations.push(config); return { Id: 'runner-' + configurations.length };},
+    async start() {},
+    async wait() {return { StatusCode: 0 };},
+    async logs() {return Buffer.alloc(0);},
+    async kill() {},
+    async remove() {},
+  };
+  const image = await buildImage(images, containers, defaultEngineConfig(), createReadStream(archive), {
+    dockerfile: 'Dockerfile', dockerfileContent: 'FROM scratch\nRUN true\nRUN echo done\n',
+    tags: [], quiet: true, buildArgs: {}, labels: {}, pull: false, noCache: true,
+    runHostConfig: { Ulimits: limits }, onProgress() {},
+  });
+  assert.ok(image.id);
+  assert.equal(configurations.length, 2);
+  for (const config of configurations) assert.deepEqual(config.HostConfig.Ulimits, limits);
+  assert.equal(image.config?.Ulimits, undefined);
+});
+
 test('RUN completes when an optional SSH cleanup reports an error', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'docker-ts-build-ssh-cleanup-'));
   t.after(() => rm(root, { recursive: true, force: true }));

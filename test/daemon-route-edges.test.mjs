@@ -311,11 +311,14 @@ test('Image manifest summaries include image, attestation and unavailable blob d
   const summary = { Id: image.id, ParentId: '', RepoTags: ['example:latest'], RepoDigests: [], Created: 1,
     Size: 0, SharedSize: 0, Labels: {}, Containers: 0 };
   const images = {
-    dataRoot: '/unused', async summary() {return [summary];}, async list() {return [image];},
+    dataRoot: '/unused', async listMetadata({ includeManifests }) {
+      return { summaries: [summary], indexDigests: new Map(image.indexDigest ? [[image.id, image.indexDigest]] : []),
+        records: includeManifests ? [image] : [] };
+    },
     async readBlob(value) {return blobs.get(value) ?? Buffer.alloc(0);},
     async hasBlob(value) {return value !== missingDigest;},
   };
-  const api = await serverFor(t, { images, containers: { async list() {return [];} } });
+  const api = await serverFor(t, { images, containers: { containers: { async imageUsageCounts() {return new Map();} } } });
   const response = await api('GET', '/images/json?all=1&manifests=true&identity=true&digests=true');
   assert.equal(response.status, 200, response.text);
   const [result] = response.json();
@@ -1614,4 +1617,20 @@ test('System data usage counts volume files and handles links, sockets and missi
   assert.equal(usage.TotalSize, 7);
   assert.deepEqual(usage.Items.map((item) => item.UsageData.Size), [7, 0, 0, -1, -1]);
   assert.equal((await api('GET', '/system/df?type=invalid')).status, 400);
+});
+
+test('System data usage reads only the requested resource types', async (t) => {
+  const calls = [];
+  const api = await serverFor(t, {
+    images: { async summary() {calls.push('images'); return [];} },
+    containers: {
+      containers: { async list() {calls.push('containers'); return [];} },
+      async list() {throw new Error('Container summaries were not requested');},
+      async listVolumes() {throw new Error('Volumes were not requested');},
+    },
+  });
+  const response = await api('GET', '/system/df?type=image');
+  assert.equal(response.status, 200, response.text);
+  assert.deepEqual(calls.sort(), ['containers', 'images']);
+  assert.deepEqual(Object.keys(response.json()), ['ImageUsage']);
 });

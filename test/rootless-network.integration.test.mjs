@@ -52,6 +52,22 @@ async function withEngine(action, ipv6 = false) {
   }
 }
 
+test('classic builds apply ulimits to each RUN', { skip: !enabled }, async () => {
+  assert.notEqual(process.getuid?.(), 0, 'Run this test as an unprivileged user');
+  await withEngine(async (docker, root, legacyBuild) => {
+    const context = join(root, 'build-context');
+    await mkdir(context);
+    const command = ['/busybox', 'sh', '-c', '[ "$(ulimit -Sn)" = 1024 ] && [ "$(ulimit -Hn)" = 2048 ]'];
+    await writeFile(join(context, 'Dockerfile'), 'FROM network-test\nRUN ' + JSON.stringify(command)
+      + '\nRUN ' + JSON.stringify(command) + '\n');
+    const output = await legacyBuild('build', '--no-cache', '--network', 'none', '--ulimit', 'nofile=1024:2048',
+      '-t', 'limit-test', context);
+    assert.match(output, /Successfully built/);
+    const config = JSON.parse(await docker('image', 'inspect', '-f', '{{json .Config}}', 'limit-test'));
+    assert.equal(config.Ulimits, undefined);
+  });
+});
+
 test('rootless bridge DNS, publishing, live attachments and restart', { skip: !enabled }, async () => {
   assert.notEqual(process.getuid?.(), 0, 'Run this test as an unprivileged user');
   await withEngine(async (docker) => {

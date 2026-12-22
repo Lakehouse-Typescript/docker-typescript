@@ -13,10 +13,12 @@ On this page
 - Linux
 - Node.js 22.15 or newer
 - Docker CLI for the client commands in this guide
-- Python 3 for Linux pseudo-terminal bridging, detached exec tracking, and filesystem attributes
+- Python 3 for Linux pseudo-terminal bridging, detached exec tracking, filesystem attributes, and isolated networking
+- `nsenter` for entering rootful container network namespaces
 - `runc`
 - GNU `tar`
 - GNU coreutils, including `cp`
+- `flock` from util-linux for exclusive data-directory access
 - Git for remote Git contexts and BuildKit Git sources
 - OpenSSH for Git sources that use SSH forwarding
 - `slirp4netns` and `unshare` for rootless bridge networking
@@ -45,11 +47,19 @@ Use a Docker Engine API client with the daemon:
 DOCKER_HOST=unix:///tmp/docker-typescript.sock docker version
 ```
 
+The daemon uses a private `.dts-*.key` file beside the socket to coordinate
+startup and reclaim sockets after a crash.
+
 The default data directory is `~/.local/share/docker-typescript`. Use
 `--data-root` to choose another location and `--runc-binary` to select an OCI
 runtime executable. Add `--ipv6` to enable IPv6 on the default bridge network.
+For `docker run --init`, install `docker-init` or `tini`, or select an executable
+with `--init-path`.
 Set the default logging driver with `--log-driver` and repeat `--log-opt
 key=value` to supply its options.
+
+The daemon reports a startup warning when the `ip` command is unavailable.
+Install `iproute2` and add `ip` to `PATH` to enable bridge networking.
 
 On shutdown, the daemon stops running containers. Containers with `always` or
 `unless-stopped` restart policies resume when the daemon starts again. The
@@ -58,6 +68,21 @@ specifications are read from `/etc/cdi` and `/var/run/cdi`. Rootless runs also
 read the user CDI locations. Repeat `--cdi-spec-dir` to add directories.
 
 See [Build images](builds.md) for Compose, Buildx, and cache workflows.
+
+The daemon tracks kernel OOM kills through Linux cgroup counters. Systemd 259
+and later retain scope counts through exit. On earlier systemd releases, the
+daemon uses a dedicated child slice to retain the hierarchical kernel count
+when cgroup v2 accounting is available. The slice is removed when the
+container exits. When slice creation is unavailable, the daemon continues
+tracking the live cgroup counter.
+
+Rootless system information reflects the controllers available to the daemon's
+cgroup. Container creation and resource updates report Docker-compatible
+warnings when a requested memory limit or reservation is unavailable.
+Memory limits and reservations start at 6 MiB. A swap limit can be supplied
+with a memory limit when creating a container or independently during an update.
+For a new container, the default combined memory and swap limit is twice the
+memory limit when swap controls are available.
 
 ## Native containerd snapshots
 

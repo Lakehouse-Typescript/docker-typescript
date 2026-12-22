@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
+import { readLogBatch } from '../dist/containers/log-storage.js';
 import { isKillSignal, normalizeSignal, RuncRuntime } from '../dist/containers/runtime.js';
 import { ContainerStore } from '../dist/containers/store.js';
 import { initialContainerState } from '../dist/containers/types.js';
@@ -86,7 +87,7 @@ switch (operation) {
   assert.equal(current.state.status, 'exited');
   assert.equal(current.state.running, false);
   assert.equal(current.state.exitCode, 143);
-  assert.match(await readFile(container.stdoutPath, 'utf8'), /ready/);
+  assert.match(Buffer.concat((await readLogBatch(container, [1])).map(({ content }) => content)).toString(), /ready/);
   current = await runtime.start(current);
   current = await runtime.stop(current, 'SIGTERM', 2);
   assert.equal(current.state.manuallyStopped, true);

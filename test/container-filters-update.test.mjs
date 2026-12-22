@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -110,19 +112,19 @@ test('Container updates apply resources atomically and validate restart policies
     const resources = JSON.parse(await readFile(args[3], 'utf8'));
     updates.push(resources);
   };
-  assert.deepEqual(await engine.update('alpha', { NanoCpus: 1500000000, CpuPeriod: 100000, Memory: 1048576,
+  assert.deepEqual(await engine.update('alpha', { NanoCpus: 1500000000, CpuPeriod: 100000, Memory: 8388608,
     CpusetCpus: '0-1', PidsLimit: 10, OomKillDisable: false,
     RestartPolicy: { Name: 'on-failure', MaximumRetryCount: 3 } }), { Warnings: [] });
   assert.equal(updates[0].cpu.quota, 150000);
   const updated = await store.get('alpha');
   assert.equal(updated.hostConfig.CpuQuota, 150000);
   assert.equal(updated.hostConfig.RestartPolicy.MaximumRetryCount, 3);
-  assert.equal(JSON.parse(await readFile(join(root, 'alpha', 'config.json'), 'utf8')).linux.resources.memory.limit, 1048576);
+  assert.equal(JSON.parse(await readFile(join(root, 'alpha', 'config.json'), 'utf8')).linux.resources.memory.limit, 8388608);
   assert.ok(events.since(0).some((event) => event.Action === 'update'));
   await engine.update('beta', { NanoCpus: 0, RestartPolicy: { Name: 'always' } });
   assert.equal(updates.length, 1);
   assert.equal((await store.get('beta')).hostConfig.CpuQuota, 0);
-  for (const body of [null, { Memory: -1 }, { Memory: 1.5 }, { MemorySwappiness: 101 },
+  for (const body of [null, { Memory: -1 }, { Memory: 1.5 }, { Memory: 1048576 }, { MemorySwappiness: 101 },
     { MemorySwappiness: -2 }, { MemorySwap: -2 }, { CpuQuota: -2 }, { CpuRealtimeRuntime: -2 },
     { PidsLimit: -2 }, { BlkioWeight: 2 }, { BlkioWeight: 1001 }, { BlkioLeafWeight: 2 },
     { CpusetCpus: 1 }, { CpusetMems: 1 }, { BlkioWeightDevice: 'bad' },
@@ -132,8 +134,8 @@ test('Container updates apply resources atomically and validate restart policies
     await assert.rejects(engine.update('alpha', body), { statusCode: 400 }, JSON.stringify(body));
   }
   engine.runtime.runRunc = async () => {throw new Error('runtime failed');};
-  await assert.rejects(engine.update('alpha', { Memory: 2097152 }), /runtime failed/);
-  assert.equal((await store.get('alpha')).hostConfig.Memory, 1048576);
+  await assert.rejects(engine.update('alpha', { Memory: 16777216 }), /runtime failed/);
+  assert.equal((await store.get('alpha')).hostConfig.Memory, 8388608);
   assert.deepEqual((await readdir(join(root, 'alpha'))).sort(), ['config.json']);
 });
 
@@ -177,4 +179,38 @@ test('Container updates accept supported resource sentinels and nullable device 
   assert.equal(applied.length, calls);
   await engine.update('gamma', {});
   assert.equal(applied.length, calls);
+});
+
+test('Unsupported memory updates preserve existing limits and apply other resources', async (t) => {
+  const { store, engine } = await fixture(t);
+  await store.update('alpha', (current) => ({ ...current, hostConfig: {
+    ...current.hostConfig, Memory: 16_777_216, MemorySwap: 33_554_432, MemoryReservation: 8_388_608,
+  } }));
+  const applied = [];
+  engine.runtime.updateResources = async (_container, hostConfig, fields) => applied.push({ hostConfig, fields });
+  const originalRead = fs.readFile;
+  const read = t.mock.method(fs, 'readFile', async (path, ...args) => {
+    if (path === '/proc/self/mountinfo') {return '1 0 0:1 / /sys/fs/cgroup rw - cgroup2 cgroup rw\n';}
+    if (path === '/proc/self/cgroup') {return '0::/restricted\n';}
+    if (path === '/sys/fs/cgroup/restricted/cgroup.controllers') {return 'cpu pids';}
+    return originalRead(path, ...args);
+  });
+  const uid = t.mock.method(process, 'getuid', () => 1000);
+  syncBuiltinESMExports();
+  try {
+    const result = await engine.update('alpha', {
+      Memory: 67_108_864, MemorySwap: 134_217_728, MemoryReservation: 33_554_432, CpuShares: 100,
+    });
+    assert.equal(result.Warnings.length, 2);
+    assert.deepEqual(applied[0].fields, ['CpuShares']);
+    const updated = (await store.get('alpha')).hostConfig;
+    assert.equal(updated.Memory, 16_777_216);
+    assert.equal(updated.MemorySwap, 33_554_432);
+    assert.equal(updated.MemoryReservation, 8_388_608);
+    assert.equal(updated.CpuShares, 100);
+    assert.equal((await engine.update('alpha', { Memory: 67_108_864 })).Warnings.length, 1);
+    assert.equal(applied.length, 1);
+  } finally {
+    read.mock.restore(); uid.mock.restore(); syncBuiltinESMExports();
+  }
 });

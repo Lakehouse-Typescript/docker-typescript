@@ -48,7 +48,10 @@ test('Container runtime callbacks emit lifecycle events and remove eligible cont
   engine.remove = async (...args) => {removed.push(args); return { Id: current.id };};
   engine.runtime.portProxies.stop = async () => {};
   engine.runtime.whenStartSettles = async () => {};
-  engine.healthchecks.stop = async () => {};
+  let entered, release;
+  const cleanupStarted = new Promise((resolve) => {entered = resolve;});
+  const cleanupAllowed = new Promise((resolve) => {release = resolve;});
+  engine.healthchecks.stop = async () => {entered(); await cleanupAllowed;};
   engine.healthchecks.start = async () => {};
   engine.volumes.unmountPluginVolumes = async () => {};
   engine.networks.leaveContainerEndpoints = async () => {};
@@ -56,7 +59,11 @@ test('Container runtime callbacks emit lifecycle events and remove eligible cont
   engine.networkDns.stop = async () => {};
   engine.networkDns.refreshAll = async () => {};
 
-  await engine.runtime.onExit(current.id, 0, null, startedAt);
+  const exiting = engine.runtime.onExit(current.id, 0, null, startedAt);
+  await cleanupStarted;
+  assert.deepEqual(engine.events.since(0).map(({ Action }) => Action), ['die']);
+  release();
+  await exiting;
   await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(removed, [[current.id, true, true]]);
   assert.deepEqual(engine.events.since(0).map(({ Action }) => Action), ['die']);

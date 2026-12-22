@@ -8,7 +8,8 @@ The daemon supports API versions 1.40 through 1.57.
 
 ## Quick start
 
-You need Linux, Node.js 22.15 or newer, the Docker CLI, and `runc`. See the
+You need Linux, Node.js 22.15 or newer, the Docker CLI, and `runc`. Bridge
+networking also requires `iproute2`. See the
 [daemon guide](docs/daemon.md#requirements) for the full list of host tools.
 
 Install the package and start the daemon on a local Unix socket:
@@ -30,6 +31,7 @@ Dockerfile.
 ## Guides
 
 - [Guide index](docs/index.md)
+- [Docker Engine TypeScript client](docs/client.md)
 - [Run the daemon](docs/daemon.md)
 - [Build images](docs/builds.md), including Compose and Buildx
 - [Capabilities](docs/capabilities.md)

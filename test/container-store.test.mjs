@@ -53,8 +53,9 @@ test('Container store creates, resolves, updates, renames and removes records', 
   await assert.rejects(store.get('shared'), { statusCode: 409 });
 });
 
-test('Container store upgrades legacy records and reports malformed metadata', async (t) => {
+test('Container store upgrades legacy records and quarantines malformed metadata', async (t) => {
   const { store } = await fixture(t);
+  t.mock.method(console, 'error', () => {});
   const legacy = record('legacy', 'legacy-id');
   delete legacy.links;
   await writeFile(join(store.containersDirectory, 'legacy.json'), JSON.stringify(legacy));
@@ -64,15 +65,17 @@ test('Container store upgrades legacy records and reports malformed metadata', a
 
   const malformed = join(store.containersDirectory, 'malformed.json');
   await writeFile(malformed, '{');
-  await assert.rejects(store.list(), { statusCode: 500 });
-  assert.equal(await readFile(malformed, 'utf8'), '{');
-  await rm(malformed);
+  assert.deepEqual((await store.list()).map(({ name }) => name), ['legacy']);
+  const quarantine = join(store.dataRoot, 'containers', 'quarantine');
+  let files = await readdir(quarantine);
+  assert.equal(await readFile(join(quarantine, files.find((name) => name.startsWith('malformed.json.'))), 'utf8'), '{');
   const invalid = join(store.containersDirectory, 'invalid.json');
   await writeFile(invalid, JSON.stringify({ ...record('invalid', 'invalid-id'), links: [{}] }));
-  await assert.rejects(store.list(), { statusCode: 500 });
-  await rm(invalid);
+  assert.equal((await store.list()).length, 1);
+  files = await readdir(quarantine);
+  assert.equal(JSON.parse(await readFile(join(quarantine, files.find((name) => name.startsWith('invalid.json.'))), 'utf8')).links.length, 1);
   await writeFile(invalid, '[]');
-  await assert.rejects(store.list(), { statusCode: 500 });
+  assert.equal((await store.list()).length, 1);
 });
 
 test('Container store skips records removed during a directory listing', async (t) => {

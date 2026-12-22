@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { access, mkdir, mkdtemp, readdir, readFile, rm, unlink, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { access, mkdir, mkdtemp, readdir, readFile, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import { once } from 'node:events';
 import { request } from 'node:http';
 import { createConnection } from 'node:net';
@@ -130,6 +131,7 @@ test('Long Unix listener paths use a short temporary binding', { timeout: 15000 
   const root = await mkdtemp(join(tmpdir(), 'docker-ts-server-long-'));
   const directory = join(root, 'a'.repeat(106 - Buffer.byteLength(root) - 1));
   const socket = join(directory, 's');
+  const key = '.dts-' + createHash('sha256').update('s').digest('hex') + '.key';
   let engine;
   t.after(async () => {await engine?.close(); await rm(root, { recursive: true, force: true });});
   await mkdir(directory);
@@ -137,10 +139,11 @@ test('Long Unix listener paths use a short temporary binding', { timeout: 15000 
   assert.equal(Buffer.byteLength(socket), 108);
   engine = await startEngine(config);
   assert.deepEqual(await ping(socket), [200, 'OK']);
-  assert.deepEqual(await readdir(directory), ['s']);
+  assert.deepEqual((await readdir(directory)).sort(), [key, 's']);
+  assert.equal((await stat(join(directory, key))).mode & 0o077, 0);
   await engine.close();
   engine = undefined;
-  assert.deepEqual(await readdir(directory), []);
+  assert.deepEqual(await readdir(directory), [key]);
   await assert.rejects(startEngine({ ...config, host: 'unix://' + socket + 'x' }), { code: 'EINVAL' });
 });
 

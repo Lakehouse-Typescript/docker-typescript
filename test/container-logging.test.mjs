@@ -85,7 +85,7 @@ test('Rotation retains ordered streams, compresses archives and resumes after re
   await writer.close();
   let segments = await listLogSegments(paths);
   assert.equal(segments.length, 2);
-  await access(segments[0].stdoutPath + '.gz');
+  await access(driverLogPath(segments[0], 'json-file') + '.gz');
   assert.deepEqual(entries(await readLogBatch(paths, [1, 2])), [[2, 'two\n'], [1, 'tri\n']]);
   writer = await ContainerLogWriter.open(paths.stdoutPath, paths.stderrPath, config);
   await write(writer.stderr, 'for\n');

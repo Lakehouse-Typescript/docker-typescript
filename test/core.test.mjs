@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
@@ -50,6 +50,11 @@ test('CLI options preserve defaults and accept both argument forms', () => {
   assert.equal(alternate.config.host, 'unix:///tmp/other.sock');
   assert.equal(alternate.config.containerd.ctrBinary, 'ctr');
   assert.equal(alternate.config.tls.keyPath, resolve('key'));
+});
+
+test('daemon version follows the npm package version', async () => {
+  const packageMetadata = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
+  assert.equal(defaultEngineConfig().serverVersion, packageMetadata.version);
 });
 
 test('CLI option parsing skips missing slots in a sparse argument list', () => {
@@ -140,7 +145,7 @@ test('CLI displays help and version and rejects invalid options', { timeout: 300
     run(process.execPath, [cli, '--version']),
   ]);
   assert.match(help.stdout, /Usage: dockerd-ts/);
-  assert.match(version.stdout, /docker-typescript 0\.1\.0/);
+  assert.equal(version.stdout, 'docker-typescript ' + defaultEngineConfig().serverVersion + '\n');
   await assert.rejects(run(process.execPath, [cli, '--unknown']), (error) => {
     assert.match(error.stderr, /Unknown option: --unknown/);
     return error.code === 1;

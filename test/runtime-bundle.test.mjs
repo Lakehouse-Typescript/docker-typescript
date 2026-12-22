@@ -45,6 +45,23 @@ test('Linux host configuration normalizes CPU quotas and validates resource sett
   assert.throws(() => cpuQuotaForNanoCpus(Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER), { statusCode: 400 });
 });
 
+test('OCI bundles mount the cgroup filesystem with the requested access', async (t) => {
+  const { root, bundle } = await fixture(t);
+  const mounts = (spec) => spec.mounts.filter((mount) => mount.destination === '/sys/fs/cgroup');
+  const [ordinary] = mounts(await bundle());
+  assert.equal(ordinary.type, 'cgroup');
+  assert.ok(ordinary.options.includes('ro'));
+  const [privileged] = mounts(await bundle({ Privileged: true }));
+  assert.equal(privileged.type, 'cgroup');
+  assert.ok(!privileged.options.includes('ro'));
+  const custom = mounts(await bundle({}, { mounts: [
+    { type: 'bind', source: root, destination: '/sys/fs/cgroup', readWrite: false },
+  ] }));
+  assert.equal(custom.length, 1);
+  assert.equal(custom[0].source, root);
+  assert.equal(custom[0].type, 'bind');
+});
+
 test('OCI bundles include user groups, resources, mounts and network plans', async (t) => {
   const { root, container, runtime, bundle } = await fixture(t);
   const spec = await bundle({ Memory: 1048576, MemoryReservation: 524288, MemorySwap: 2097152, MemorySwappiness: 10,
@@ -59,7 +76,7 @@ test('OCI bundles include user groups, resources, mounts and network plans', asy
   assert.equal(spec.ociVersion, '1.3.0');
   assert.equal(spec.root.readonly, true);
   assert.deepEqual(spec.process.user, { uid: 123, gid: 456, additionalGids: [789, 999, 1000], umask: 18 });
-  assert.deepEqual(spec.process.env, ['A=container', 'B=image']);
+  assert.deepEqual(spec.process.env, ['PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin', 'A=container', 'B=image']);
   assert.deepEqual(spec.linux.resources.memory, { limit: 1048576, reservation: 524288, swap: 2097152, swappiness: 10 });
   assert.deepEqual(spec.linux.resources.cpu, { shares: 512, period: 100000, quota: 50000, cpus: '0-1' });
   assert.deepEqual(spec.linux.resources.pids, { limit: 50 });
@@ -72,6 +89,26 @@ test('OCI bundles include user groups, resources, mounts and network plans', asy
   assert.equal(plan.containerId, container.id);
   await runtime.updateNetworkPlan(container, { ...container.network, networkName: 'updated' });
   assert.equal(JSON.parse(await readFile(join(container.bundlePath, 'network-plan.json'), 'utf8')).networkName, 'updated');
+});
+
+test('OCI bundles respect image and container PATH settings', async (t) => {
+  const { container, bundle } = await fixture(t);
+  const imageConfig = { config: { Env: ['PATH=/image/bin'] } };
+  for (const [env, expected] of [
+    [[], 'PATH=/image/bin'],
+    [['PATH=/custom/bin'], 'PATH=/custom/bin'],
+    [['PATH='], 'PATH='],
+    [['PATH'], undefined],
+  ]) {
+    const spec = await bundle({}, { imageConfig, config: { ...container.config, Env: env } });
+    assert.equal(spec.process.env.find((entry) => entry.startsWith('PATH=')), expected);
+  }
+});
+
+test('OCI bundles omit unlimited swap when the memory limit was discarded', async (t) => {
+  const { bundle } = await fixture(t);
+  const spec = await bundle({ Memory: 0, MemorySwap: -1 });
+  assert.equal(spec.linux.resources.memory, undefined);
 });
 
 test('OCI bundle validation reports invalid namespaces, groups and resource options', async (t) => {

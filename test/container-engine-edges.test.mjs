@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ContainerEngine } from '../dist/containers/engine.js';
@@ -130,6 +130,9 @@ test('container removal continues after snapshot cleanup fails', async (t) => {
   await store.initialize();
   const item = containerRecord('remove-me');
   await store.create(item);
+  const runtimeFiles = join(root, 'containers', 'runtime-files', item.id);
+  await mkdir(runtimeFiles, { recursive: true });
+  await writeFile(join(runtimeFiles, 'network-dns.pid'), '123');
   const failures = [];
   const engine = new ContainerEngine({
     setContainerImages() {},
@@ -138,15 +141,16 @@ test('container removal continues after snapshot cleanup fails', async (t) => {
   engine.runtime.remove = async () => {};
   engine.healthchecks.remove = async () => {};
   engine.volumes.unmountPluginVolumes = async () => {};
-  engine.networks.cleanupHostResources = async () => {};
+  engine.networks.cleanupHostResources = async () => {await access(join(runtimeFiles, 'network-dns.pid'));};
   engine.networks.release = async () => {};
-  engine.networkDns.stop = async () => {};
+  engine.networkDns.stop = async () => {await access(join(runtimeFiles, 'network-dns.pid'));};
   engine.networkDns.refreshAll = async () => {};
   engine.removeLinksTo = async () => {};
   const logged = [];
   t.mock.method(console, 'error', (...args) => {logged.push(args);});
 
   assert.deepEqual(await engine.remove(item.id, true, true), { Id: item.id });
+  await assert.rejects(access(runtimeFiles), { code: 'ENOENT' });
   assert.deepEqual(failures, [item.id]);
   assert.match(logged[0][0], /Containerd snapshot cleanup failed/);
   await assert.rejects(store.get(item.id), { statusCode: 404 });

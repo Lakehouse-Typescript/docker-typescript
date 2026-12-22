@@ -51,6 +51,12 @@ test('Build API validates image output and resource options before reading conte
     [{ cpuquota: '-2' }, 400],
     [{ shmsize: '9007199254740992' }, 400],
     [{ cpushares: 'bad' }, 400],
+    [{ ulimits: '{' }, 400],
+    [{ ulimits: '{}' }, 400],
+    [{ ulimits: '[null]' }, 400],
+    [{ ulimits: '[{"Name":"unknown","Soft":1,"Hard":2}]' }, 400],
+    [{ ulimits: '[{"Name":"nofile","Soft":3,"Hard":2}]' }, 400],
+    [{ ulimits: '[{"Name":"nofile","Soft":-2,"Hard":2}]' }, 400],
   ]) {
     const response = await call(socketPath, query);
     assert.equal(response.status, status, JSON.stringify(query) + ' ' + response.body);
@@ -64,7 +70,8 @@ test('Build API validates image output and resource options before reading conte
   const archive = execFileSync('tar', ['-cf', '-', '-C', context, '.']);
   const built = await call(socketPath, { version: '2', outputs: output({ type: 'image', name: 'example:local',
     unpack: 'true', push: 'false', 'name-canonical': 'true', 'registry.insecure': 'false' }),
-    buildargs: '{"unused":null}', labels: '{"release":"stable"}', cachefrom: 'null', memory: '0', shmsize: '0', q: '1' }, archive);
+    buildargs: '{"unused":null}', labels: '{"release":"stable"}', cachefrom: 'null', memory: '0', shmsize: '0', q: '1',
+    ulimits: '[{"Name":"nofile","Soft":1024,"Hard":2048}]' }, archive);
   assert.equal(built.status, 200, built.body);
   assert.match(built.body, /Successfully built/);
 
