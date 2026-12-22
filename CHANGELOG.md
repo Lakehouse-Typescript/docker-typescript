@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.0 — 2026-12-22
+
+- Expands the Docker client and runtime APIs for container, image, network, BuildKit, and Swarm workflows.
+- Adds runtime capability reporting, log access, resource controls, and recovery behavior.
+- Updates client and daemon guides.
+
 ## 0.1.2
 
 - Validate memory and reservation minimums and related swap limits using Docker's resource rules, including the default combined limit.
