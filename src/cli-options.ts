@@ -12,6 +12,7 @@ export function parseArguments(arguments_: readonly string[]): ParsedArguments {
   const insecureRegistries = [...config.insecureRegistries];
   const cdiSpecDirs = [...config.cdiSpecDirs];
   let runcBinary = config.runcBinary;
+  let initPath: string | undefined;
   let logDriver = 'json-file';
   const logOptions: Record<string, string> = {};
   let containerdAddress: string | undefined;
@@ -91,6 +92,11 @@ export function parseArguments(arguments_: readonly string[]): ParsedArguments {
       runcBinary = argument.slice('--runc-binary='.length);
       continue;
     }
+    if (argument === '--init-path' || argument.startsWith('--init-path=')) {
+      initPath = argument === '--init-path' ? requireValue(arguments_, index++, argument) : argument.slice('--init-path='.length);
+      if (!initPath) {throw new TypeError('--init-path requires an executable');}
+      continue;
+    }
     if (argument === '--containerd-address' || argument === '--ctr-binary') {
       const value = requireValue(arguments_, index, argument);
       if (argument === '--containerd-address') {containerdAddress = value;}
@@ -154,6 +160,7 @@ export function parseArguments(arguments_: readonly string[]): ParsedArguments {
     insecureRegistries,
     cdiSpecDirs: [...new Set(cdiSpecDirs)],
     runcBinary,
+    ...(initPath ? { initPath } : {}),
     logConfig: { Type: logDriver, Config: logOptions },
     ...(containerdAddress ? { containerd: { address: containerdAddress, ...(ctrBinary ? { ctrBinary } : {}) } } : {}),
     ...(tls ? { tls } : {}),

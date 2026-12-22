@@ -36,7 +36,7 @@ export async function previousCpuStats(container: StoredContainer): Promise<Cont
   return { read: new Date().toISOString(), cpu_stats: { ...cpu, system_cpu_usage: system.usage, online_cpus: system.cpus } };
 }
 
-async function containerCgroupPaths(pid: number): Promise<CgroupPaths> {
+export async function containerCgroupPaths(pid: number): Promise<CgroupPaths> {
   const [membership, mounts] = await Promise.all([readText('/proc/' + pid + '/cgroup'), readText('/proc/self/mountinfo')]);
   return resolveCgroupPaths(membership, mounts);
 }

@@ -13,6 +13,7 @@ import { matchesOciPlatform } from './platform.js';
 import { imageReferenceDigest, imageReferenceTag, normalizeDigest, parseImageReference } from './reference.js';
 import { type ImageSummary, type OciDescriptor, type StoredImage, type StoredImageIndex } from './types.js';
 import { type ContainerdSnapshotter } from '../containers/containerd-snapshotter.js';
+import { MetadataDirectory, PrefixIndex } from '../storage/metadata-directory.js';
 
 export type BlobWriteResult = Readonly<{
   cached: boolean;
@@ -82,6 +83,22 @@ export class ImageStore {
   private readonly recordsDirectory: string;
   private readonly indexesDirectory: string;
   private readonly blobsDirectory: string;
+  private readonly records: MetadataDirectory<StoredImage>;
+  private readonly indexes: MetadataDirectory<StoredImageIndex>;
+  private imageView: Readonly<{
+    source: ReadonlyMap<string, StoredImage>;
+    sorted: readonly StoredImage[];
+    byId: ReadonlyMap<string, StoredImage>;
+    ids: PrefixIndex<StoredImage>;
+    tags: ReadonlyMap<string, readonly StoredImage[]>;
+    digests: ReadonlyMap<string, readonly StoredImage[]>;
+  }> | undefined;
+  private indexView: Readonly<{
+    source: ReadonlyMap<string, StoredImageIndex>;
+    all: readonly StoredImageIndex[];
+    tags: ReadonlyMap<string, StoredImageIndex>;
+    digests: ReadonlyMap<string, StoredImageIndex>;
+  }> | undefined;
   private writeQueue: Promise<void> = Promise.resolve();
   private readonly blobTransactionContext = new AsyncLocalStorage<{ active: number }>();
   private blobTransactionCount = 0;
@@ -96,6 +113,8 @@ export class ImageStore {
     this.recordsDirectory = join(this.imagesDirectory, 'records');
     this.indexesDirectory = join(this.imagesDirectory, 'indexes');
     this.blobsDirectory = join(this.imagesDirectory, 'blobs');
+    this.records = new MetadataDirectory(this.recordsDirectory, (path) => this.readRecord(path));
+    this.indexes = new MetadataDirectory(this.indexesDirectory, (path) => this.readIndexFile(path));
   }
 
   setContainerImages(images: () => Promise<readonly StoredImage[]>): void {
@@ -108,7 +127,7 @@ export class ImageStore {
     try {await lstat(this.indexesDirectory); return;}
     catch (error) {if (!isMissingFile(error)) {throw error;}}
     const legacy = new Map<string, StoredImageIndex>();
-    for (const image of await this.list()) {
+    for (const image of await this.storedImages()) {
       if (!image.indexDigest) {continue;}
       const previous = legacy.get(image.indexDigest);
       legacy.set(image.indexDigest, { digest: image.indexDigest, members: [...(previous?.members ?? []), image.id],
@@ -133,7 +152,11 @@ export class ImageStore {
   async indexVariants(digest: string): Promise<readonly StoredImage[]> {
     const index = await this.readIndex(digest);
     if (!index) {return [];}
-    const images = new Map((await this.list()).map((image) => [image.id, image]));
+    return structuredClone(await this.variantsForIndex(index));
+  }
+
+  private async variantsForIndex(index: StoredImageIndex): Promise<readonly StoredImage[]> {
+    const images = (await this.getImageView()).byId;
     return index.members.flatMap((id) => {
       const current = images.get(id);
       const image = index.images?.find((snapshot) => snapshot.id === id) ?? current;
@@ -148,7 +171,7 @@ export class ImageStore {
       digests.add(image.manifestDigest);
       for (const variant of Object.values(image.tagImages ?? {})) {digests.add(variant.manifestDigest);}
     };
-    for (const image of [...await this.list(), ...await this.containerImages?.() ?? []]) {add(image);}
+    for (const image of [...await this.storedImages(), ...await this.containerImages?.() ?? []]) {add(image);}
     for (const index of await this.listIndexes()) {
       for (const image of index.images ?? []) {add(image);}
     }
@@ -156,14 +179,19 @@ export class ImageStore {
   }
 
   private async listIndexes(): Promise<readonly StoredImageIndex[]> {
-    const entries = await readdir(this.indexesDirectory, { withFileTypes: true });
-    const indexes: StoredImageIndex[] = [];
-    for (const entry of entries) {
-      if (entry.isFile() && entry.name.endsWith('.json')) {
-        indexes.push(await this.readIndexFile(join(this.indexesDirectory, entry.name)));
-      }
+    return (await this.getIndexView()).all;
+  }
+
+  private async getIndexView(): Promise<NonNullable<ImageStore['indexView']>> {
+    const source = await this.indexes.records();
+    if (this.indexView?.source === source) {return this.indexView;}
+    const all = [...source.values()];
+    const tags = new Map<string, StoredImageIndex>(), digests = new Map<string, StoredImageIndex>();
+    for (const index of all) {
+      for (const tag of index.tags) {if (!tags.has(tag)) {tags.set(tag, index);}}
+      for (const digest of index.repoDigests) {if (!digests.has(digest)) {digests.set(digest, index);}}
     }
-    return indexes;
+    return this.indexView = { source, all, tags, digests };
   }
 
   private indexPath(digest: string): string {
@@ -179,9 +207,9 @@ export class ImageStore {
     await this.withWriteLock(async () => {
       const index = await this.readIndex(digest);
       if (!index || index.tags.length || index.repoDigests.length) {return;}
-      await rm(this.indexPath(digest), { force: true });
+      await this.deleteIndex(digest);
       const indexes = await this.listIndexes();
-      for (const image of await this.list()) {
+      for (const image of await this.storedImages()) {
         if (image.indexDigest === digest) {await this.writeRecord(withAvailableIndex(image, indexes));}
       }
     });
@@ -189,22 +217,34 @@ export class ImageStore {
 
   private async readIndexFile(path: string): Promise<StoredImageIndex> {
     const value: unknown = JSON.parse(await readFile(path, 'utf8'));
-    if (!value || typeof value !== 'object' || !('digest' in value) || typeof value.digest !== 'string'
-      || !('members' in value) || !Array.isArray(value.members) || !value.members.every((id) => typeof id === 'string')
-      || !('tags' in value) || !Array.isArray(value.tags) || !value.tags.every((tag) => typeof tag === 'string')
-      || !('repoDigests' in value) || !Array.isArray(value.repoDigests) || !('blobs' in value) || !Array.isArray(value.blobs)) {
-      throw new ImageEngineError(500, 'Invalid image index metadata: ' + path);
-    }
-    return value as StoredImageIndex;
+    return parseImageIndex(value, path);
   }
 
   private async writeIndex(index: StoredImageIndex): Promise<void> {
     const target = this.indexPath(index.digest);
     const temp = target + '.tmp-' + randomUUID();
+    const snapshot = await this.indexes.beginChange();
     try {
-      await writeFile(temp, JSON.stringify(index), { flag: 'wx', mode: 0o600 });
-      await rename(temp, target);
-    } finally {await rm(temp, { force: true });}
+      let content: string;
+      try {
+        content = JSON.stringify(index);
+        await writeFile(temp, content, { flag: 'wx', mode: 0o600 });
+        await rename(temp, target);
+      } finally {await rm(temp, { force: true });}
+      if (snapshot) {
+        try {await this.indexes.finishChange(snapshot, basename(target), parseImageIndex(JSON.parse(content) as unknown, target));}
+        catch {this.indexes.invalidate();}
+      }
+    } finally {if (snapshot) {this.indexes.endChange(snapshot);}}
+  }
+
+  private async deleteIndex(digest: string): Promise<void> {
+    const path = this.indexPath(digest);
+    const snapshot = await this.indexes.beginChange();
+    try {
+      await rm(path, { force: true });
+      if (snapshot) {await this.indexes.finishChange(snapshot, basename(path));}
+    } finally {if (snapshot) {this.indexes.endChange(snapshot);}}
   }
 
   private async updateIndexTag(tag: string, digest?: string): Promise<void> {
@@ -351,27 +391,59 @@ export class ImageStore {
   }
 
   async list(): Promise<readonly StoredImage[]> {
-    const entries = await readdir(this.recordsDirectory, { withFileTypes: true });
-    const records: StoredImage[] = [];
-    for (const entry of entries) {
-      if (!entry.isFile() || !entry.name.endsWith('.json')) {
-        continue;
+    return structuredClone(await this.storedImages());
+  }
+
+  async listMetadata(options: Readonly<{ sharedSize?: boolean; includeManifests?: boolean }> = {}): Promise<Readonly<{
+    summaries: readonly ImageSummary[];
+    indexDigests: ReadonlyMap<string, string>;
+    records: readonly StoredImage[];
+  }>> {
+    const images = await this.storedImages();
+    const indexDigests = new Map<string, string>();
+    for (const image of images) {if (image.indexDigest) {indexDigests.set(image.id, image.indexDigest);}}
+    return {
+      summaries: summarizeImages(images, options),
+      indexDigests,
+      records: options.includeManifests ? structuredClone(images) : [],
+    };
+  }
+
+  private async storedImages(): Promise<readonly StoredImage[]> {
+    return (await this.getImageView()).sorted;
+  }
+
+  private async getImageView(): Promise<NonNullable<ImageStore['imageView']>> {
+    const source = await this.records.records();
+    if (this.imageView?.source === source) {return this.imageView;}
+    const sorted = [...source.values()].sort((left, right) => left.id.localeCompare(right.id));
+    const byId = new Map<string, StoredImage>();
+    const tags = new Map<string, StoredImage[]>(), digests = new Map<string, StoredImage[]>();
+    for (const image of sorted) {
+      byId.set(image.id, image);
+      for (const tag of image.repoTags) {
+        const matches = tags.get(tag) ?? [];
+        matches.push(image);
+        tags.set(tag, matches);
       }
-      const record = await this.readRecord(join(this.recordsDirectory, entry.name));
-      records.push(record);
+      for (const digest of image.repoDigests) {
+        const matches = digests.get(digest) ?? [];
+        matches.push(image);
+        digests.set(digest, matches);
+      }
     }
-    records.sort((left, right) => left.id.localeCompare(right.id));
-    return records;
+    return this.imageView = { source, sorted, byId, tags, digests,
+      ids: new PrefixIndex(sorted, (image) => image.id.toLowerCase().replace(/^sha256:/, '')) };
   }
 
   async find(name: string, requestedPlatform?: string): Promise<StoredImage> {
-    const images = await this.list();
+    const view = await this.getImageView();
     const normalized = name.trim();
     if (/^(?:sha256:)?[a-f0-9]{12,64}$/i.test(normalized)) {
       const idPrefix = normalized.toLowerCase().replace(/^sha256:/, '');
-      const matches = images.filter((image) => image.id.toLowerCase().replace(/^sha256:/, '').startsWith(idPrefix));
+      const matches = view.ids.matches(idPrefix);
       if (matches.length === 1) {
-        return selectPlatform(matches, requestedPlatform, normalized);
+        return structuredClone(selectPlatform(matches, requestedPlatform, normalized));
       }
       if (matches.length > 1) {
         throw new ImageEngineError(409, 'Image ID prefix is ambiguous: ' + normalized);
@@ -381,23 +453,21 @@ export class ImageStore {
     const reference = parseImageReference(normalized);
     const tag = imageReferenceTag(reference);
     const digest = reference.digest ? imageReferenceDigest(reference, reference.digest) : undefined;
-    const index = (await this.listIndexes()).find((item) => reference.digest
-      ? item.repoDigests.includes(digest!)
-      : item.tags.includes(tag));
+    const indexes = await this.getIndexView();
+    const index = reference.digest ? indexes.digests.get(digest!) : indexes.tags.get(tag);
     if (index) {
-      const variants = await this.indexVariants(index.digest);
+      const variants = await this.variantsForIndex(index);
       const selected = requestedPlatform ? selectPlatform(variants, requestedPlatform, normalized) : defaultPlatformImage(variants);
       if (!selected) {throw new ImageNotFoundError(normalized);}
-      return selected;
+      return structuredClone(selected);
     }
-    const matches = images.filter((image) => (!reference.digest && image.repoTags.includes(tag))
-      || (digest !== undefined && image.repoDigests.includes(digest)));
+    const matches = reference.digest ? view.digests.get(digest!) ?? [] : view.tags.get(tag) ?? [];
     if (matches.length > 0) {
       const selected = requestedPlatform ? selectPlatform(matches, requestedPlatform, normalized) : defaultPlatformImage(matches)!;
       const snapshot = reference.digest
         ? Object.values(selected.tagImages ?? {}).find((item) => item.manifestDigest === reference.digest)
         : selected.tagImages?.[tag];
-      return { ...(snapshot ?? selected), repoTags: selected.repoTags, repoDigests: selected.repoDigests, indexDigest: null };
+      return structuredClone({ ...(snapshot ?? selected), repoTags: selected.repoTags, repoDigests: selected.repoDigests, indexDigest: null });
     }
     throw new ImageNotFoundError(normalized);
   }
@@ -414,19 +484,19 @@ export class ImageStore {
         const selected = requestedPlatform ? selectPlatform(variants, requestedPlatform, name) : defaultPlatformImage(variants);
         if (selected) {return selected;}
       }
-      const images = await this.list();
+      const images = await this.storedImages();
       const snapshots = images.flatMap((image) => [image, ...Object.values(image.tagImages ?? {})]);
       for (const storedIndex of await this.listIndexes()) {snapshots.push(...storedIndex.images ?? []);}
       const matches = snapshots.filter((image) => image.manifestDigest === checksum)
         .map((image) => ({ ...image, indexDigest: null, indexBlobs: [] }));
       if (!matches.length) {throw error;}
-      return requestedPlatform ? selectPlatform(matches, requestedPlatform, name) : defaultPlatformImage(matches)!;
+      return structuredClone(requestedPlatform ? selectPlatform(matches, requestedPlatform, name) : defaultPlatformImage(matches)!);
     }
   }
 
   async commit(image: StoredImage): Promise<StoredImage> {
     return this.withWriteLock(async () => {
-      const images = await this.list();
+      const images = await this.storedImages();
       const existing = images.find((item) => item.id === image.id);
       const tags = new Set([...(existing?.repoTags ?? []), ...image.repoTags]);
       const digests = new Set([...(existing?.repoDigests ?? []), ...image.repoDigests]);
@@ -465,7 +535,7 @@ export class ImageStore {
           images: [...(index?.images ?? []).filter((snapshot) => snapshot.id !== image.id), indexImageSnapshot(image)] });
       }
       for (const tag of incomingTags) {await this.updateIndexTag(tag, image.indexDigest ?? undefined);}
-      return updated;
+      return structuredClone(updated);
     });
   }
 
@@ -474,7 +544,7 @@ export class ImageStore {
       const image = await this.find(source);
       const target = parseImageReference(targetRepository, targetTag);
       const tag = imageReferenceTag(target);
-      const images = await this.list();
+      const images = await this.storedImages();
       const indexDigest = image.indexDigest && (allPlatforms || !/^(?:sha256:)?[a-f0-9]{12,64}$/i.test(source.trim()))
         ? image.indexDigest : undefined;
       const variants = indexDigest ? await this.indexVariants(indexDigest) : [image];
@@ -506,7 +576,7 @@ export class ImageStore {
         if (index) {
           const matching = repoDigests.filter((digest) => digest.endsWith('@' + index.digest));
           await this.writeIndex({ ...index, repoDigests: [...new Set([...index.repoDigests, ...matching])].sort() });
-          for (const member of await this.list()) {
+          for (const member of await this.storedImages()) {
             if (member.id !== image.id && index.members.includes(member.id)) {
               await this.writeRecord({ ...member, repoDigests: [...new Set([...member.repoDigests, ...matching])].sort() });
             }
@@ -523,7 +593,7 @@ export class ImageStore {
     const digests = index?.repoDigests ?? image.repoDigests;
     const removed = referencesToRemove(name, tags, digests);
     const variants = index ? await this.indexVariants(index.digest) : [image];
-    const records = await this.list();
+    const records = await this.storedImages();
     const indexes = (await this.listIndexes()).filter((item) => item.digest !== index?.digest
       || [...item.tags, ...item.repoDigests].some((reference) => !removed.has(reference)));
     return variants.filter((variant) => {
@@ -547,7 +617,7 @@ export class ImageStore {
     return this.withWriteLock(async () => {
       const image = await this.find(name);
       const byId = /^(?:sha256:)?[a-f0-9]{12,64}$/i.test(name.trim());
-      const images = await this.list();
+      const images = await this.storedImages();
       const hasChildren = (id: string): boolean => images.some((item) => item.parentId === id && item.id !== id);
       if (byId && hasChildren(image.id)) {
         throw new ImageEngineError(409, 'Image has dependent child images: ' + image.id);
@@ -568,7 +638,7 @@ export class ImageStore {
           const updated = { ...index, tags: index.tags.filter((tag) => !removed.has(tag)),
             repoDigests: index.repoDigests.filter((digest) => !removed.has(digest)) };
           if (updated.tags.length || updated.repoDigests.length) {await this.writeIndex(updated);}
-          else {await rm(this.indexPath(index.digest), { force: true });}
+          else {await this.deleteIndex(index.digest);}
         }
         const indexes = await this.listIndexes();
         const records = new Map(images.map((record) => [record.id, record]));
@@ -582,7 +652,7 @@ export class ImageStore {
             await this.writeRecord(withAvailableIndex({ ...withImageTags(record, repoTags), repoDigests }, indexes));
           }
           else {
-            await rm(this.recordPath(variant.id), { force: true });
+            await this.deleteRecord(variant.id);
             result.push({ Deleted: variant.id });
           }
         }
@@ -592,8 +662,8 @@ export class ImageStore {
       const affectedIndexes = (await this.listIndexes()).filter((index) => index.members.includes(image.id));
       for (const index of affectedIndexes) {
         if (!index.members.includes(image.id)) {continue;}
-        await rm(this.indexPath(index.digest), { force: true });
-        for (const member of await this.list()) {
+        await this.deleteIndex(index.digest);
+        for (const member of await this.storedImages()) {
           if (member.id === image.id || !index.members.includes(member.id)) {continue;}
           await this.writeRecord({ ...withImageTags(member, member.repoTags.filter((tag) => !index.tags.includes(tag))),
             repoDigests: member.repoDigests.filter((digest) => !index.repoDigests.includes(digest)),
@@ -601,40 +671,18 @@ export class ImageStore {
         }
       }
       const remainingIndexes = await this.listIndexes();
-      for (const member of await this.list()) {
+      for (const member of await this.storedImages()) {
         if (affectedIndexes.some((index) => index.members.includes(member.id))) {
           await this.writeRecord(withAvailableIndex(member, remainingIndexes));
         }
       }
-      await rm(this.recordPath(image.id), { force: true });
+      await this.deleteRecord(image.id);
       return [...[...image.repoTags, ...image.repoDigests].map((tag) => ({ Untagged: tag })), { Deleted: image.id }];
     });
   }
 
   async summary(options: Readonly<{ sharedSize?: boolean }> = {}): Promise<readonly ImageSummary[]> {
-    const images = await this.list();
-    const layerReferences = new Map<string, number>();
-    if (options.sharedSize) {
-      for (const image of images) {
-        for (const digest of new Set(image.manifest.layers.map((layer) => normalizeDigest(layer.digest)))) {
-          layerReferences.set(digest, (layerReferences.get(digest) ?? 0) + 1);
-        }
-      }
-    }
-    return images.map((image) => ({
-      Id: image.id,
-      ParentId: image.parentId ?? '',
-      RepoTags: image.repoTags,
-      RepoDigests: image.repoDigests,
-      Created: createdSeconds(image.config.created),
-      Size: image.size,
-      SharedSize: options.sharedSize
-        ? image.manifest.layers.filter((layer) => (layerReferences.get(normalizeDigest(layer.digest)) ?? 0) > 1)
-          .reduce((size, layer) => size + layer.size, 0)
-        : -1,
-      Labels: stringRecord(image.config.config?.['Labels']),
-      Containers: 0,
-    }));
+    return summarizeImages(await this.storedImages(), options);
   }
 
   async garbageCollectBlobs(externalReferences: readonly string[] | (() => readonly string[]) = []): Promise<number> {
@@ -671,7 +719,7 @@ export class ImageStore {
         for (const descriptor of [...(image.attestationManifests ?? []), ...(image.attestationBlobs ?? [])]) {referenced.add(normalizeDigest(descriptor.digest));}
       }
     }
-    for (const image of [...await this.list(), ...await this.containerImages?.() ?? []]) {
+    for (const image of [...await this.storedImages(), ...await this.containerImages?.() ?? []]) {
       referenced.add(normalizeDigest(image.configDigest));
       referenced.add(normalizeDigest(image.manifestDigest));
       referenced.add(normalizeDigest(image.manifest.config.digest));
@@ -759,13 +807,29 @@ export class ImageStore {
   private async writeRecord(record: StoredImage): Promise<void> {
     const target = this.recordPath(record.id);
     const temp = target + '.tmp-' + process.pid + '-' + randomUUID();
-    await mkdir(dirname(target), { recursive: true, mode: 0o700 });
+    const snapshot = await this.records.beginChange();
     try {
-      await writeFile(temp, JSON.stringify(record), { flag: 'wx', mode: 0o600 });
-      await rename(temp, target);
-    } finally {
-      await rm(temp, { force: true });
-    }
+      await mkdir(dirname(target), { recursive: true, mode: 0o700 });
+      let content: string;
+      try {
+        content = JSON.stringify(record);
+        await writeFile(temp, content, { flag: 'wx', mode: 0o600 });
+        await rename(temp, target);
+      } finally {await rm(temp, { force: true });}
+      if (snapshot) {
+        try {await this.records.finishChange(snapshot, basename(target), parseImageRecord(JSON.parse(content) as unknown, target));}
+        catch {this.records.invalidate();}
+      }
+    } finally {if (snapshot) {this.records.endChange(snapshot);}}
+  }
+
+  private async deleteRecord(id: string): Promise<void> {
+    const path = this.recordPath(id);
+    const snapshot = await this.records.beginChange();
+    try {
+      await rm(path, { force: true });
+      if (snapshot) {await this.records.finishChange(snapshot, basename(path));}
+    } finally {if (snapshot) {this.records.endChange(snapshot);}}
   }
 
   private async readRecord(path: string): Promise<StoredImage> {
@@ -775,10 +839,7 @@ export class ImageStore {
     } catch (error) {
       throw new ImageEngineError(500, 'Could not read image metadata ' + path + ': ' + errorMessage(error), { cause: error });
     }
-    if (!isStoredImage(parsed)) {
-      throw new ImageEngineError(500, 'Image metadata has an invalid shape: ' + path);
-    }
-    return parsed;
+    return parseImageRecord(parsed, path);
   }
 
   private async hasVerifiedBlob(path: string, digest: string, expectedSize: number): Promise<boolean> {
@@ -829,6 +890,31 @@ export class ImageStore {
       release();
     }
   }
+}
+
+function summarizeImages(images: readonly StoredImage[], options: Readonly<{ sharedSize?: boolean }> = {}): readonly ImageSummary[] {
+  const layerReferences = new Map<string, number>();
+  if (options.sharedSize) {
+    for (const image of images) {
+      for (const digest of new Set(image.manifest.layers.map((layer) => normalizeDigest(layer.digest)))) {
+        layerReferences.set(digest, (layerReferences.get(digest) ?? 0) + 1);
+      }
+    }
+  }
+  return images.map((image) => ({
+    Id: image.id,
+    ParentId: image.parentId ?? '',
+    RepoTags: [...image.repoTags],
+    RepoDigests: [...image.repoDigests],
+    Created: createdSeconds(image.config.created),
+    Size: image.size,
+    SharedSize: options.sharedSize
+      ? image.manifest.layers.filter((layer) => (layerReferences.get(normalizeDigest(layer.digest)) ?? 0) > 1)
+        .reduce((size, layer) => size + layer.size, 0)
+      : -1,
+    Labels: stringRecord(image.config.config?.['Labels']),
+    Containers: 0,
+  }));
 }
 
 async function* readWebStream(stream: ReadableStream<Uint8Array>): AsyncGenerator<Buffer> {
@@ -896,6 +982,21 @@ function stringRecord(value: unknown): Readonly<Record<string, string>> {
     }
   }
   return result;
+}
+
+function parseImageRecord(value: unknown, path: string): StoredImage {
+  if (!isStoredImage(value)) {throw new ImageEngineError(500, 'Image metadata has an invalid shape: ' + path);}
+  return value;
+}
+
+function parseImageIndex(value: unknown, path: string): StoredImageIndex {
+  if (!value || typeof value !== 'object' || !('digest' in value) || typeof value.digest !== 'string'
+    || !('members' in value) || !Array.isArray(value.members) || !value.members.every((id) => typeof id === 'string')
+    || !('tags' in value) || !Array.isArray(value.tags) || !value.tags.every((tag) => typeof tag === 'string')
+    || !('repoDigests' in value) || !Array.isArray(value.repoDigests) || !('blobs' in value) || !Array.isArray(value.blobs)) {
+    throw new ImageEngineError(500, 'Invalid image index metadata: ' + path);
+  }
+  return value as StoredImageIndex;
 }
 
 function isStoredImage(value: unknown): value is StoredImage {

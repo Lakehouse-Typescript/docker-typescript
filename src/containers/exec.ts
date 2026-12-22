@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { spawn, type ChildProcess } from 'node:child_process';
-import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { type IncomingMessage, type ServerResponse } from 'node:http';
 import { join } from 'node:path';
 import { type Socket } from 'node:net';
@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { ImageEngineError } from '../images/errors.js';
 import { ContainerStore, isJsonObject } from './store.js';
 import { settleBeforeTimeout } from './timeout.js';
+import { DEFAULT_CONTAINER_PATH, mergeEnvironment } from './environment.js';
 import { type JsonObject, type StoredContainer } from './types.js';
 import {
   consoleBridgePaths,
@@ -47,6 +48,7 @@ type ExecChild = Readonly<{
   consoleBridge: ChildProcess | undefined;
   consolePaths: ConsoleBridgePaths | undefined;
 }>;
+type Creation = { pending: number; cancelled: boolean };
 
 export class ExecManager {
   private readonly recordsDirectory: string;
@@ -57,6 +59,10 @@ export class ExecManager {
   private readonly children = new Map<string, ExecChild>();
   private readonly starting = new Set<string>();
   private readonly detachedStarts = new Set<string>();
+  private readonly detachedOperations = new Map<string, Readonly<{ containerId: string; done: Promise<void> }>>();
+  private readonly byContainer = new Map<string, Set<string>>();
+  private readonly creations = new Map<string, Creation>();
+  private readonly removingContainers = new Set<string>();
   private writeQueue: Promise<void> = Promise.resolve();
 
   constructor(
@@ -72,15 +78,62 @@ export class ExecManager {
     this.runtimeRoot = options.runtimeRoot ?? join(containers.dataRoot, 'runc');
   }
 
-  async initialize(): Promise<void> {
+  async initialize(retainedContainers?: ReadonlySet<string>): Promise<void> {
     await Promise.all([
       mkdir(this.recordsDirectory, { recursive: true, mode: 0o700 }),
       mkdir(this.processDirectory, { recursive: true, mode: 0o700 }),
       mkdir(this.pidDirectory, { recursive: true, mode: 0o700 }),
     ]);
+    const files = (await readdir(this.recordsDirectory)).filter((name) => /^[a-f0-9]{64}\.json$/.test(name));
+    for (let offset = 0; offset < files.length; offset += 32) {
+      await Promise.all(files.slice(offset, offset + 32).map(async (name) => {
+        const record = await this.get(name.slice(0, -5)).catch(() => undefined);
+        if (record) {this.indexRecord(record);}
+      }));
+    }
+    if (retainedContainers) {
+      for (const id of this.byContainer.keys()) {
+        if (!retainedContainers.has(id)) {await this.removeForContainer(id);}
+      }
+    }
   }
 
   async create(container: StoredContainer, body: unknown): Promise<Readonly<{ Id: string; Warnings: readonly string[] }>> {
+    if (this.removingContainers.has(container.id)) {throw new ImageEngineError(409, 'Container is being removed');}
+    const creation = this.creations.get(container.id) ?? { pending: 0, cancelled: false };
+    this.creations.set(container.id, creation);
+    creation.pending++;
+    try {return await this.createRecord(container, body, creation);}
+    finally {
+      if (--creation.pending === 0 && this.creations.get(container.id) === creation) {this.creations.delete(container.id);}
+    }
+  }
+
+  beginContainerRemoval(id: string): () => void {
+    if (this.removingContainers.has(id)) {throw new ImageEngineError(409, 'Container is already being removed');}
+    this.removingContainers.add(id);
+    const creation = this.creations.get(id);
+    if (creation) {creation.cancelled = true; this.creations.delete(id);}
+    return () => {this.removingContainers.delete(id);};
+  }
+
+  async removeForContainer(id: string): Promise<void> {
+    await Promise.all([...this.detachedOperations.values()].filter((operation) => operation.containerId === id)
+      .map((operation) => operation.done.catch(() => undefined)));
+    await this.withWriteLock(async () => {
+      const records = this.byContainer.get(id);
+      if (!records) {return;}
+      for (const execId of records) {
+        const pid = join(this.pidDirectory, execId + '.pid');
+        await Promise.all([rm(join(this.processDirectory, execId + '.json'), { force: true }),
+          rm(pid, { force: true }), rm(pid + '.status', { force: true })]);
+        await rm(this.recordPath(execId), { force: true });
+      }
+      this.byContainer.delete(id);
+    });
+  }
+
+  private async createRecord(container: StoredContainer, body: unknown, creation: Creation): Promise<Readonly<{ Id: string; Warnings: readonly string[] }>> {
     if (container.state.paused) {throw new ImageEngineError(409, 'Container is paused');}
     if (!container.state.running) {throw new ImageEngineError(409, 'Container is not running');}
     if (!isJsonObject(body)) {throw new ImageEngineError(400, 'Exec configuration must be a JSON object');}
@@ -102,8 +155,9 @@ export class ExecManager {
     const pidPath = join(this.pidDirectory, id + '.pid');
     const imageConfig = asObject(container.imageConfig.config);
     const user = stringValue(config, 'User') || stringValue(container.config, 'User') || stringValue(imageConfig, 'User') || '';
-    const containerEnv = mergeEnvironment(stringArray(imageConfig, 'Env'), stringArray(container.config, 'Env'));
-    const execEnv = mergeEnvironment(containerEnv, environment);
+    const execEnv = mergeEnvironment(['PATH=' + DEFAULT_CONTAINER_PATH], [
+      ...stringArray(imageConfig, 'Env'), ...stringArray(container.config, 'Env'), ...environment,
+    ]);
     const runtimeSpecValue: unknown = JSON.parse(await readFile(join(container.bundlePath, 'config.json'), 'utf8')) as unknown;
     const baseProcess = isJsonObject(runtimeSpecValue) && isJsonObject(runtimeSpecValue.process) ? runtimeSpecValue.process : {};
     const workingDirectory = stringValue(config, 'WorkingDir') || stringValue(container.config, 'WorkingDir') || stringValue(imageConfig, 'WorkingDir') || '/';
@@ -134,7 +188,7 @@ export class ExecManager {
     };
     await writeFile(processPath, JSON.stringify(processConfig), { flag: 'wx', mode: 0o600 });
     try {
-      await this.save(record);
+      await this.save(record, creation);
     } catch (error) {
       await rm(processPath, { force: true });
       throw error;
@@ -237,6 +291,7 @@ export class ExecManager {
     initialInput: Buffer,
     hijacked: boolean,
   ): Promise<void> {
+    if (this.removingContainers.has(record.containerId)) {throw new ImageEngineError(409, 'Container is being removed');}
     const container = await this.refreshContainer(record.containerId);
     if (container.state.paused) {throw new ImageEngineError(409, 'Container is paused');}
     if (!container.state.running) {throw new ImageEngineError(409, 'Container is not running');}
@@ -277,7 +332,6 @@ export class ExecManager {
       consolePaths,
     };
     this.children.set(claimed.id, childRun);
-    child.once('error', (error) => {void this.resetAfterStartFailure(claimed, error);});
     const exitPromise = waitForExit(child);
     const spawnPromise = waitForSpawn(child);
     try {
@@ -287,6 +341,7 @@ export class ExecManager {
       await this.resetAfterStartFailure(claimed, error);
       throw new ImageEngineError(500, 'Could not execute OCI runtime: ' + errorMessage(error), { cause: error });
     }
+    child.once('error', (error) => {void this.resetAfterStartFailure(claimed, error);});
 
     if (hijacked) {
       const tty = booleanValue(claimed.config, 'Tty', false);
@@ -370,10 +425,13 @@ export class ExecManager {
   }
 
   private async startDetached(record: ExecRecord): Promise<void> {
+    if (this.removingContainers.has(record.containerId)) {throw new ImageEngineError(409, 'Container is being removed');}
     if (this.detachedStarts.has(record.id)) {throw new ImageEngineError(409, 'Exec instance is already starting');}
     this.detachedStarts.add(record.id);
-    try {await this.startDetachedProcess(record);}
-    finally {this.detachedStarts.delete(record.id);}
+    const done = this.startDetachedProcess(record);
+    this.detachedOperations.set(record.id, { containerId: record.containerId, done });
+    try {await done;}
+    finally {this.detachedStarts.delete(record.id); this.detachedOperations.delete(record.id);}
   }
 
   private async startDetachedProcess(record: ExecRecord): Promise<void> {
@@ -488,13 +546,28 @@ export class ExecManager {
     }
   }
 
-  private async save(record: ExecRecord): Promise<ExecRecord> {
+  private indexRecord(record: ExecRecord): void {
+    const records = this.byContainer.get(record.containerId) ?? new Set<string>();
+    records.add(record.id);
+    this.byContainer.set(record.containerId, records);
+  }
+
+  private async save(record: ExecRecord, creation?: Creation): Promise<ExecRecord> {
     await this.withWriteLock(async () => {
+      if (creation?.cancelled || (this.removingContainers.has(record.containerId) && (creation || record.status === 'running'))) {
+        throw new ImageEngineError(409, 'Container is being removed');
+      }
       const path = this.recordPath(record.id);
+      if (!creation) {
+        await stat(path).catch((error: NodeJS.ErrnoException) => {
+          if (error.code === 'ENOENT') {throw new ImageEngineError(404, 'No such exec instance: ' + record.id);} throw error;
+        });
+      }
       const temporaryPath = path + '.tmp-' + process.pid + '-' + randomUUID();
       try {
         await writeFile(temporaryPath, JSON.stringify(record), { flag: 'wx', mode: 0o600 });
         await rename(temporaryPath, path);
+        this.indexRecord(record);
       } finally {
         await rm(temporaryPath, { force: true });
       }
@@ -556,17 +629,6 @@ async function resolveUser(value: string, rootfs: string): Promise<Readonly<{ ui
   return { uid, gid, additionalGids: [] };
 }
 
-function mergeEnvironment(base: readonly string[], override: readonly string[]): readonly string[] {
-  const values = new Map<string, string>();
-  for (const entry of [...base, ...override]) {
-    const separator = entry.indexOf('=');
-    const key = separator < 0 ? entry : entry.slice(0, separator);
-    if (!key) {continue;}
-    if (separator < 0) {values.delete(key);}
-    else {values.set(key, entry.slice(separator + 1));}
-  }
-  return [...values].map(([key, value]) => key + '=' + value);
-}
 
 function stringArray(value: JsonObject, key: string): readonly string[] {
   const result = value[key];

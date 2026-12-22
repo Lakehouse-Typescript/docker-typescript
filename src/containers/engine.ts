@@ -19,6 +19,8 @@ import { VolumeManager, type PluginVolumeClient, type VolumeRecord } from './vol
 import { ContainerStore, isJsonObject } from './store.js';
 import { defaultGatewayAttachment, defaultNetworkAttachment, networkAttachments, type ContainerLink, type ContainerMount, type ContainerNetwork, type ContainerNetworkEndpoint, type JsonObject, type StoredContainer, initialContainerState } from './types.js';
 import { cpuQuotaForNanoCpus, isKillSignal, normalizeLinuxHostConfig, normalizeSignal, RuncRuntime } from './runtime.js';
+import { normalizeMemoryResources } from './memory-resources.js';
+import { validateContainerConfiguration } from './config-validation.js';
 import { connectContainerEndpoint, disconnectContainerEndpoint } from './network-hook.js';
 import { ExecManager } from './exec.js';
 import { type IncomingMessage, type ServerResponse } from 'node:http';
@@ -49,7 +51,7 @@ type ContainerCreateOptions = Readonly<{
   allowNonAttachableSwarmNetworks?: boolean;
   swarmTaskNetworkReservations?: Readonly<Record<string, SwarmTaskNetworkReservation>>;
 }>;
-type RootOptions = Readonly<{ runcBinary?: string; runtimeRoot?: string; ipv6?: boolean; cdiSpecDirs?: readonly string[]; events?: EngineEventBus; logConfig?: unknown }>;
+type RootOptions = Readonly<{ runcBinary?: string; runtimeRoot?: string; initPath?: string; ipv6?: boolean; cdiSpecDirs?: readonly string[]; events?: EngineEventBus; logConfig?: unknown }>;
 type LinkedHostEntry = Readonly<{ aliases: readonly string[]; ipv4: string; ipv6: string }>;
 type ContainerLogOptions = Readonly<{
   streams: readonly ContainerLogStream[];
@@ -90,6 +92,7 @@ export class ContainerEngine {
   private readonly execs: ExecManager;
   private readonly healthchecks: HealthcheckManager;
   private readonly managedStops = new Map<string, number>();
+  private readonly restarts = new Map<string, Promise<void>>();
   private logPlugins: LogPluginClient | undefined;
   private readonly defaultLogConfig: ReturnType<typeof parseLogConfig>;
   readonly events: EngineEventBus;
@@ -104,7 +107,7 @@ export class ContainerEngine {
     this.events = options.events ?? new EngineEventBus();
     this.defaultLogConfig = parseLogConfig(options.logConfig, true);
     this.networks = new NetworkManager(containers, options.ipv6 ?? false);
-    this.networkDns = new NetworkDnsManager(containers);
+    this.networkDns = new NetworkDnsManager(containers, { runningOnly: true });
     this.volumes = new VolumeManager(containers);
     this.healthchecks = new HealthcheckManager(containers, {
       ...(options.runcBinary ? { binary: options.runcBinary } : {}),
@@ -114,7 +117,16 @@ export class ContainerEngine {
       ...(options.runcBinary ? { binary: options.runcBinary } : {}),
       ...(options.runtimeRoot ? { runtimeRoot: options.runtimeRoot } : {}),
       ...(options.cdiSpecDirs ? { cdiSpecDirs: options.cdiSpecDirs } : {}),
+      ...(options.initPath ? { initPath: options.initPath } : {}),
     }, async (id) => {
+      const container = await this.containers.get(id).catch(() => undefined);
+      if (container) {
+        this.events.emit('container', 'die', id, {
+          ...eventAttributes(container),
+          exitCode: String(container.state.exitCode),
+          ...(container.state.restarting ? { restarting: 'true' } : {}),
+        });
+      }
       await this.healthchecks.stop(id);
       await this.volumes.unmountPluginVolumes(id).catch((error: unknown) => {
         console.error('Plugin volume unmount failed:', id, error instanceof Error ? error.message : String(error));
@@ -125,14 +137,6 @@ export class ContainerEngine {
       await this.networkDns.stop(id);
       await this.networks.cleanupHostResources(id);
       await this.networkDns.refreshAll();
-      const container = await this.containers.get(id).catch(() => undefined);
-      if (container) {
-        this.events.emit('container', 'die', id, {
-          ...eventAttributes(container),
-          exitCode: String(container.state.exitCode),
-          ...(container.state.restarting ? { restarting: 'true' } : {}),
-        });
-      }
       const restartPolicyName = stringValue(asObject(container?.hostConfig.RestartPolicy), 'Name') ?? '';
       if (container && !this.managedStops.has(id) && booleanValue(container.hostConfig, 'AutoRemove', false)
         && (restartPolicyName === '' || restartPolicyName === 'no')) {
@@ -150,6 +154,8 @@ export class ContainerEngine {
       await this.healthchecks.start(id);
     }, (container, signal) => {
       this.events.emit('container', 'kill', container.id, { ...eventAttributes(container), signal: String(signal) });
+    }, (container) => {
+      this.events.emit('container', 'oom', container.id, eventAttributes(container));
     });
     this.execs = new ExecManager(containers, {
       ...(options.runcBinary ? { binary: options.runcBinary } : {}),
@@ -173,7 +179,7 @@ export class ContainerEngine {
         console.error('Plugin volume restore failed:', container.name, error instanceof Error ? error.message : String(error));
       }
     }
-    await this.execs.initialize();
+    await this.execs.initialize(await this.containers.retainedIds());
     await this.healthchecks.initialize();
     await this.networkDns.refreshAll().catch(() => undefined);
     for (const container of await this.containers.list()) {
@@ -221,22 +227,26 @@ export class ContainerEngine {
   }
 
   async shutdown(): Promise<void> {
-    const running = (await this.containers.list()).filter((container) => container.state.running);
-    await Promise.all(running.map(async (container) => {
-      try {
-        const policy = stringValue(asObject(container.hostConfig.RestartPolicy), 'Name');
-        await this.stop(container.id);
-        if (policy === 'always' || policy === 'unless-stopped') {
-          await this.containers.update(container.id, (current) => ({
-            ...current, state: { ...current.state, restartAfterDaemonShutdown: true, manuallyStopped: false },
-          }));
+    try {
+      const running = (await this.containers.list()).filter((container) => container.state.running);
+      await Promise.all(running.map(async (container) => {
+        try {
+          const policy = stringValue(asObject(container.hostConfig.RestartPolicy), 'Name');
+          await this.stop(container.id);
+          if (policy === 'always' || policy === 'unless-stopped') {
+            await this.containers.update(container.id, (current) => ({
+              ...current, state: { ...current.state, restartAfterDaemonShutdown: true, manuallyStopped: false },
+            }));
+          }
+        } catch (error) {
+          console.error('Container shutdown failed:', container.id, error instanceof Error ? error.message : String(error));
         }
-      } catch (error) {
-        console.error('Container shutdown failed:', container.id, error instanceof Error ? error.message : String(error));
+      }));
+      if (!(await this.containers.list()).some((container) => container.state.running)) {
+        await this.runtime.shutdownRootlessNamespace();
       }
-    }));
-    if (!(await this.containers.list()).some((container) => container.state.running)) {
-      await this.runtime.shutdownRootlessNamespace();
+    } finally {
+      await this.runtime.close();
     }
   }
 
@@ -281,7 +291,9 @@ export class ContainerEngine {
   async create(body: unknown, requestedName?: string, requestedPlatform?: string, options: ContainerCreateOptions = {}): Promise<ContainerCreateResult> {
     if (!isJsonObject(body)) {throw new ImageEngineError(400, 'Container configuration must be a JSON object');}
     const config = { ...body };
+    validateContainerConfiguration(config);
     const hostConfig = normalizeLinuxHostConfig(asObject(config.HostConfig));
+    const resourceWarnings = await normalizeMemoryResources(hostConfig);
     const logConfig = mergeLogConfig(hostConfig.LogConfig, {
       Type: this.defaultLogConfig.driverName, Config: this.defaultLogConfig.options,
     }, true);
@@ -378,7 +390,7 @@ export class ContainerEngine {
       this.events.emit('container', 'create', container.id, eventAttributes(container));
       return {
         Id: container.id,
-        Warnings: links.length > 0 ? ['Links on the default bridge network are deprecated and will be removed in a future release. Use a custom network instead.'] : [],
+        Warnings: [...resourceWarnings, ...(links.length > 0 ? ['Links on the default bridge network are deprecated and will be removed in a future release. Use a custom network instead.'] : [])],
       };
     } catch (error) {
       await this.volumes.unmountPluginVolumes(id).catch(() => undefined);
@@ -720,6 +732,15 @@ export class ContainerEngine {
 
   async restart(reference: string, signal?: string, timeout?: number): Promise<void> {
     const container = await this.containers.get(reference);
+    const existing = this.restarts.get(container.id);
+    if (existing) {return existing;}
+    const operation = this.restartContainer(container, signal, timeout);
+    this.restarts.set(container.id, operation);
+    try {await operation;}
+    finally {if (this.restarts.get(container.id) === operation) {this.restarts.delete(container.id);}}
+  }
+
+  private async restartContainer(container: StoredContainer, signal?: string, timeout?: number): Promise<void> {
     if (container.state.running || container.state.restarting || this.runtime.isStarting(container.id)) {
       const stopSignal = signal || containerStopSignal(container);
       normalizeSignal(stopSignal);
@@ -728,7 +749,7 @@ export class ContainerEngine {
       await this.volumes.unmountPluginVolumes(container.id);
       this.events.emit('container', 'stop', container.id, eventAttributes(container));
     }
-    const stoppedRecord = await this.containers.get(reference);
+    const stoppedRecord = await this.containers.get(container.id);
     const hasPluginVolumes = stoppedRecord.mounts.some((mount) => mount.type === 'volume' && mount.driver !== 'local');
     const stopped = hasPluginVolumes
       ? { ...stoppedRecord, mounts: await this.volumes.mountPluginVolumes(stoppedRecord.id, stoppedRecord.mounts) }
@@ -738,7 +759,14 @@ export class ContainerEngine {
     await this.networkDns.refreshAll(stopped.id);
     let started: StoredContainer;
     try {started = await this.runtime.start(stopped);}
-    catch (error) {await this.networkDns.refreshAll().catch(() => undefined); throw error;}
+    catch (error) {
+      await this.networkDns.refreshAll().catch(() => undefined);
+      if (error instanceof ImageEngineError && error.statusCode === 304) {
+        await this.runtime.whenStartSettles(container.id);
+        if ((await this.containers.get(container.id)).state.running) {return;}
+      }
+      throw error;
+    }
     const activeContainer = await this.syncPluginNetworkPlan(started);
     await this.networkDns.refreshAll().catch(() => undefined);
     this.events.emit('container', 'restart', activeContainer.id, eventAttributes(activeContainer));
@@ -749,30 +777,35 @@ export class ContainerEngine {
     if (container.state.running && !force) {
       throw new ImageEngineError(409, 'Cannot remove a running container. Stop the container before removing or force remove');
     }
-    await this.healthchecks.remove(container.id);
-    await this.withManagedStop(container.id, () => this.runtime.remove(container));
-    await this.images.snapshotter?.removeContainerRootfs(container.id).catch((error: unknown) => {
-      console.error('Containerd snapshot cleanup failed:', container.id, error instanceof Error ? error.message : String(error));
-    });
-    const finalState = await this.containers.get(container.id);
-    await this.volumes.unmountPluginVolumes(container.id);
-    await this.networks.cleanupHostResources(container.id);
-    await cleanupSwarmFileDirectory(container.swarmFileDirectory, this.containers.dataRoot);
-    await this.containers.remove(container.id);
-    await this.removeLinksTo(container.id);
-    await this.networkDns.stop(container.id).catch(() => undefined);
-    await this.networkDns.refreshAll().catch(() => undefined);
-    await this.networks.release(container.network);
-    if (removeVolumes) {
-      const anonymousVolumes = new Set(container.mounts
-        .filter((mount) => mount.type === 'volume' && mount.anonymous)
-        .map((mount) => mount.name));
-      for (const volumeName of anonymousVolumes) {
-        if (!await this.volumes.inUse(volumeName)) {await this.volumes.remove(volumeName);}
+    const finishRemoval = this.execs.beginContainerRemoval(container.id);
+    try {
+      await this.healthchecks.remove(container.id);
+      await this.withManagedStop(container.id, () => this.runtime.remove(container));
+      await this.execs.removeForContainer(container.id);
+      await this.images.snapshotter?.removeContainerRootfs(container.id).catch((error: unknown) => {
+        console.error('Containerd snapshot cleanup failed:', container.id, error instanceof Error ? error.message : String(error));
+      });
+      const finalState = await this.containers.get(container.id);
+      await this.volumes.unmountPluginVolumes(container.id);
+      await this.networks.cleanupHostResources(container.id);
+      await this.networkDns.stop(container.id);
+      await cleanupSwarmFileDirectory(container.swarmFileDirectory, this.containers.dataRoot);
+      await this.containers.remove(container.id);
+      await this.removeLinksTo(container.id);
+      await this.networkDns.refreshAll().catch(() => undefined);
+      await this.networks.release(container.network);
+      await rm(join(this.containers.dataRoot, 'containers', 'runtime-files', container.id), { recursive: true, force: true });
+      if (removeVolumes) {
+        const anonymousVolumes = new Set(container.mounts
+          .filter((mount) => mount.type === 'volume' && mount.anonymous)
+          .map((mount) => mount.name));
+        for (const volumeName of anonymousVolumes) {
+          if (!await this.volumes.inUse(volumeName)) {await this.volumes.remove(volumeName);}
+        }
       }
-    }
-    this.events.emit('container', 'destroy', container.id, { ...eventAttributes(container), exitCode: String(finalState.state.exitCode) });
-    return { Id: container.id };
+      this.events.emit('container', 'destroy', container.id, { ...eventAttributes(container), exitCode: String(finalState.state.exitCode) });
+      return { Id: container.id };
+    } finally {finishRemoval();}
   }
 
   async isImageInUse(imageId: string): Promise<boolean> {
@@ -1194,6 +1227,29 @@ export class ContainerEngine {
       hostConfig[key] = body[key] ?? [];
       updatedResourceFields.push(key);
     }
+    const memoryUpdate: Record<string, unknown> = {};
+    for (const key of ['Memory', 'MemoryReservation', 'MemorySwap']) {
+      if (body[key] !== undefined && body[key] !== null) {memoryUpdate[key] = body[key];}
+    }
+    const resourceWarnings = await normalizeMemoryResources(memoryUpdate, true);
+    if (memoryUpdate.Memory === 0 && typeof body.Memory === 'number' && body.Memory > 0) {
+      // A discarded limit leaves the existing container limit unchanged.
+      for (const key of ['Memory', 'MemorySwap']) {
+        const index = updatedResourceFields.indexOf(key);
+        if (index >= 0) {updatedResourceFields.splice(index, 1);}
+        if (Object.hasOwn(container.hostConfig, key)) {hostConfig[key] = container.hostConfig[key];}
+        else {delete hostConfig[key];}
+      }
+    } else if (memoryUpdate.MemorySwap !== undefined && memoryUpdate.MemorySwap !== body.MemorySwap) {
+      hostConfig.MemorySwap = memoryUpdate.MemorySwap;
+      updatedResourceFields.push('MemorySwap');
+    }
+    if (memoryUpdate.MemoryReservation === 0 && typeof body.MemoryReservation === 'number' && body.MemoryReservation > 0) {
+      const index = updatedResourceFields.indexOf('MemoryReservation');
+      if (index >= 0) {updatedResourceFields.splice(index, 1);}
+      if (Object.hasOwn(container.hostConfig, 'MemoryReservation')) {hostConfig.MemoryReservation = container.hostConfig.MemoryReservation;}
+      else {delete hostConfig.MemoryReservation;}
+    }
     const nanoCpusProvided = body.NanoCpus !== undefined && body.NanoCpus !== null;
     const cpuPeriodProvided = body.CpuPeriod !== undefined && body.CpuPeriod !== null;
     const cpuQuotaProvided = body.CpuQuota !== undefined && body.CpuQuota !== null;
@@ -1217,7 +1273,7 @@ export class ContainerEngine {
     const restartPolicyProvided = body.RestartPolicy !== undefined && body.RestartPolicy !== null;
     if (restartPolicyProvided) {hostConfig.RestartPolicy = validateRestartPolicy(body.RestartPolicy);}
 
-    if (updatedResourceFields.length === 0 && !restartPolicyProvided) {return { Warnings: [] };}
+    if (updatedResourceFields.length === 0 && !restartPolicyProvided) {return { Warnings: resourceWarnings };}
 
     if (updatedResourceFields.length > 0) {
       await this.runtime.updateResources(container, hostConfig, updatedResourceFields);
@@ -1229,7 +1285,7 @@ export class ContainerEngine {
       hostConfig: { ...current.hostConfig, ...Object.fromEntries([...changedFields].map((key) => [key, hostConfig[key]])) },
     }));
     this.events.emit('container', 'update', container.id, eventAttributes(container));
-    return { Warnings: [] };
+    return { Warnings: resourceWarnings };
   }
 
   async wait(
@@ -1273,6 +1329,7 @@ export class ContainerEngine {
       onReady?.();
       if (result !== undefined) {return { StatusCode: result, Error: null };}
       if (condition === 'not-running' && !initial.state.running) {
+        await this.runtime.whenExitSettles?.(initial.id);
         return { StatusCode: initial.state.exitCode, Error: null };
       }
       const statusCode = await waitForEvent;
@@ -1429,8 +1486,11 @@ export class ContainerEngine {
     await this.runtime.resize(container, height, width);
   }
 
-  prepareAttach(reference: string, query: URLSearchParams): Promise<ContainerAttachSession> {
-    return prepareContainerAttach(this.containers, this.runtime, reference, query);
+  async prepareAttach(reference: string, query: URLSearchParams): Promise<ContainerAttachSession> {
+    const session = await prepareContainerAttach(this.containers, this.runtime, reference, query);
+    const container = await this.containers.get(reference);
+    this.events.emit('container', 'attach', container.id, eventAttributes(container));
+    return session;
   }
 
   containerStdin(reference: string): Writable | undefined {
@@ -2278,7 +2338,10 @@ async function containerProcessList(
   const visibleInitPid = samePidNamespace ? String(hostPid) : '1';
   const initCgroup = samePidNamespace ? await processCgroup(procRoot, visibleInitPid) : undefined;
   const [entries, bootTime, uptime, memoryInfo] = await Promise.all([
-    readdir(procRoot),
+    readdir(procRoot).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT' || error.code === 'ESRCH') {throw new ImageEngineError(409, 'Container is not running');}
+      throw error;
+    }),
     readBootTime(procRoot),
     readUptime(procRoot),
     readTotalMemory(procRoot),

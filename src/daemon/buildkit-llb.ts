@@ -30,6 +30,8 @@ import type { ImageStore } from '../images/store.js';
 import type { OciPlatform, StoredImage } from '../images/types.js';
 import { applyCopyMode } from '../images/copy-mode.js';
 import { buildEmulatorTarget, nativeBuildArchitecture, prepareBuildEmulator } from '../containers/build-platform.js';
+import { LlbError } from '../error-definitions.js';
+
 
 type Input = { digest?: string; index?: number };
 type User = { byID?: number; byName?: { name?: string; input?: number } };
@@ -58,9 +60,7 @@ type Context = { images: ImageStore; containers: ContainerEngine; config: Engine
   nativeCache?: { import?: (node: NativeCacheNode) => Promise<readonly NativeCacheBlob[] | undefined>;
     exportMode?: 'min' | 'max'; onExport?: (nodes: readonly NativeCacheNode[]) => void } };
 
-export class LlbError extends Error {
-  constructor(readonly status: number, message: string) {super(message);}
-}
+export { LlbError } from '../error-definitions.js';
 
 function invalid(message: string): never {throw new LlbError(3, message);}
 function unsupported(message: string): never {throw new LlbError(12, message);}

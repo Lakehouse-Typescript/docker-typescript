@@ -24,6 +24,7 @@ import { inspectDistribution } from '../images/distribution.js';
 import { authenticateRegistry } from '../images/login.js';
 import { importImage } from '../images/import.js';
 import { ContainerEngine, swarmFileDirectoryPrefix } from '../containers/engine.js';
+import { buildRlimits } from '../containers/runtime.js';
 import { discoverCdiDevices } from '../containers/cdi.js';
 import { containerFilesystemChanges, containerPathStat, exportContainer, getContainerPathArchive, putContainerArchive } from '../containers/archive.js';
 import { containerStats, previousCpuStats, type ContainerCpuSample } from '../containers/stats.js';
@@ -1198,27 +1199,29 @@ async function handleRequest(
     const showManifests = parseBooleanParameter(requestUrl.searchParams.get('manifests'));
     const includeIdentity = parseBooleanParameter(requestUrl.searchParams.get('identity'));
     if (includeIdentity && !showManifests) {throw new RequestApiError(400, 'identity requires manifests=true');}
-    const [summaries, containerSummaries, records] = await Promise.all([
-      images.summary({ sharedSize }),
-      containers.list(new URLSearchParams('all=1')),
-      images.list(),
+    const [metadata, containerCounts] = await Promise.all([
+      images.listMetadata({ sharedSize, includeManifests: showManifests }),
+      containers.containers.imageUsageCounts(),
     ]);
-    const containerCounts = new Map<string, number>();
-    for (const container of containerSummaries) {
-      if (typeof container.ImageID === 'string') {
-        containerCounts.set(container.ImageID, (containerCounts.get(container.ImageID) ?? 0) + 1);
-      }
-    }
-    const recordsById = new Map(records.map((record) => [record.id, record]));
+    const recordsById = new Map(metadata.records.map((record) => [record.id, record]));
+    const descriptors = new Map<string, Promise<Record<string, unknown>>>();
     const output: Array<Record<string, unknown>> = [];
-    for (const summary of filterImageSummaries(summaries, requestUrl.searchParams)) {
+    for (const summary of filterImageSummaries(metadata.summaries, requestUrl.searchParams)) {
       const record = recordsById.get(summary.Id);
       const entry: Record<string, unknown> = {
         ...summary,
         RepoDigests: showDigests ? summary.RepoDigests : [],
         Containers: containerCounts.get(summary.Id) ?? 0,
       };
-      if (record?.indexDigest) {entry.Descriptor = await imageIndexDescriptor(images, record);}
+      const indexDigest = metadata.indexDigests.get(summary.Id);
+      if (indexDigest) {
+        let descriptor = descriptors.get(indexDigest);
+        if (!descriptor) {
+          descriptor = imageIndexDescriptor(images, indexDigest);
+          descriptors.set(indexDigest, descriptor);
+        }
+        entry.Descriptor = await descriptor;
+      }
       if (showManifests && record) {entry.Manifests = await imageManifestSummaries(images, record);}
       output.push(entry);
     }
@@ -1344,7 +1347,7 @@ async function handleRequest(
       result.RepoTags = index?.tags ?? [];
       result.RepoDigests = index?.repoDigests ?? [];
     }
-    if (image.indexDigest) {result.Descriptor = await imageIndexDescriptor(images, image);}
+    if (image.indexDigest) {result.Descriptor = await imageIndexDescriptor(images, image.indexDigest);}
     if (manifests) {result.Manifests = await imageManifestSummaries(images, image);}
     sendJson(response, 200, result);
     return;
@@ -2699,10 +2702,10 @@ async function systemDataUsage(images: ImageStore, containers: ContainerEngine, 
   const selected = (type: string): boolean => requestedTypes.length === 0 || requestedTypes.includes(type);
   const verbose = parseBooleanParameter(query.get('verbose'));
   const [imageSummaries, storedContainers, containerSummaries, volumeResult] = await Promise.all([
-    images.summary(),
-    containers.containers.list(),
-    containers.list(new URLSearchParams('all=1')),
-    containers.listVolumes(),
+    selected('image') ? images.summary() : Promise.resolve([]),
+    selected('image') || selected('container') || selected('volume') ? containers.containers.list() : Promise.resolve([]),
+    selected('container') ? containers.list(new URLSearchParams('all=1')) : Promise.resolve([]),
+    selected('volume') ? containers.listVolumes() : Promise.resolve({ Volumes: [] }),
   ]);
   const imageContainerCounts = new Map<string, number>();
   const volumeContainerCounts = new Map<string, number>();
@@ -2988,15 +2991,15 @@ function filterImageSummaries(
   return result;
 }
 
-async function imageIndexDescriptor(images: ImageStore, image: StoredImage): Promise<Record<string, unknown>> {
-  const bytes = await images.readBlob(image.indexDigest!, MAX_IMAGE_INDEX_BYTES);
+async function imageIndexDescriptor(images: ImageStore, digest: string): Promise<Record<string, unknown>> {
+  const bytes = await images.readBlob(digest, MAX_IMAGE_INDEX_BYTES);
   let value: unknown;
   try {value = JSON.parse(bytes.toString('utf8')) as unknown;}
   catch {throw new ImageEngineError(500, 'Stored image index is not valid JSON');}
   const mediaType = isJsonObject(value) && typeof value.mediaType === 'string'
     ? value.mediaType
     : 'application/vnd.oci.image.index.v1+json';
-  return { mediaType, digest: image.indexDigest, size: bytes.byteLength };
+  return { mediaType, digest, size: bytes.byteLength };
 }
 
 function selectImageInspectVariant(variants: readonly StoredImage[], platformValue: string | null): StoredImage {
@@ -3477,6 +3480,17 @@ function parseBuildRunHostConfig(searchParams: URLSearchParams): Record<string, 
   if (cpuSet !== null) {result.CpusetCpus = cpuSet;}
   const extraHosts = searchParams.getAll('extrahosts').flatMap((value) => value.split(',').map((host) => host.trim()).filter(Boolean));
   if (extraHosts.length > 0) {result.ExtraHosts = extraHosts;}
+  const ulimits = searchParams.get('ulimits');
+  if (ulimits !== null && ulimits !== '') {
+    let parsed: unknown;
+    try {parsed = JSON.parse(ulimits) as unknown;}
+    catch {throw new RequestApiError(400, 'ulimits must be a JSON array');}
+    if (parsed !== null && !Array.isArray(parsed)) {throw new RequestApiError(400, 'ulimits must be a JSON array');}
+    if (Array.isArray(parsed) && parsed.length > 0) {
+      buildRlimits({ Ulimits: parsed });
+      result.Ulimits = parsed;
+    }
+  }
   return result;
 }
 

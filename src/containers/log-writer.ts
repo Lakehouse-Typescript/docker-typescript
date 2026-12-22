@@ -6,8 +6,8 @@ import { Writable } from 'node:stream';
 import { finished, pipeline } from 'node:stream/promises';
 import { createGzip } from 'node:zlib';
 import { type LogConfig, containerLogConfig, parseLogConfig } from './log-config.js';
-import { driverLogPath, encodeDriverLog, type PartialLog } from './log-format.js';
-import { readLogIndex } from './log-index.js';
+import { driverLogPath, encodeDriverLog, encodeJsonLogBatch, encodeLocalLogBatch, type PartialLog } from './log-format.js';
+import { readLogFormat, readLogIndex } from './log-index.js';
 import { SyslogTransport } from './syslog.js';
 import { GelfTransport } from './gelf.js';
 import { FluentTransport } from './fluentd.js';
@@ -37,7 +37,7 @@ export function subscribeLiveLogs(path: string, listener: LiveListener): () => v
 }
 
 type LogHandles = { stdout: FileHandle; stderr: FileHandle; events: FileHandle; driver: FileHandle;
-  stdoutOffset: number; stderrOffset: number; driverOffset: number };
+  format: 'driver' | 'legacy'; stdoutOffset: number; stderrOffset: number; driverOffset: number };
 
 async function openHandles(paths: LogPaths, config: LogConfig, attributes: Readonly<Record<string, string>>): Promise<LogHandles> {
   const opened: FileHandle[] = [];
@@ -47,13 +47,18 @@ async function openHandles(paths: LogPaths, config: LogConfig, attributes: Reado
     const events = await open(containerLogEventsPath(paths.stdoutPath), 'a', 0o600); opened.push(events);
     const driver = await open(driverLogPath(paths, config.storageType!), 'a', 0o640); opened.push(driver);
     const [out, err, index, log] = await Promise.all([stdout.stat(), stderr.stat(), events.stat(), driver.stat()]);
+    const existingFormat = await readLogFormat(containerLogEventsPath(paths.stdoutPath));
+    if (existingFormat && existingFormat !== config.storageType) {throw new Error('Container log driver changed');}
+    const format = existingFormat || (!index.size && !out.size && !err.size && !log.size) ? 'driver' : 'legacy';
     if (!index.size) {
-      await events.writeFile(JSON.stringify({ version: 1, base: { stdout: out.size, stderr: err.size } }) + '\n');
+      await events.writeFile(JSON.stringify(format === 'driver'
+        ? { version: 2, driver: config.storageType }
+        : { version: 1, base: { stdout: out.size, stderr: err.size } }) + '\n');
     }
-    if (!log.size && out.size + err.size > 0) {
+    if (format === 'legacy' && !log.size && out.size + err.size > 0) {
       await restoreDriverLog(paths, config, attributes, stdout, stderr, driver, out.size, err.size);
     }
-    return { stdout, stderr, events, driver, stdoutOffset: out.size, stderrOffset: err.size, driverOffset: (await driver.stat()).size };
+    return { stdout, stderr, events, driver, format, stdoutOffset: out.size, stderrOffset: err.size, driverOffset: (await driver.stat()).size };
   } catch (error) {
     await Promise.all(opened.map((handle) => handle.close().catch(() => undefined)));
     throw error;
@@ -148,7 +153,7 @@ export class ContainerLogWriter {
       await mkdir(logSegmentsDirectory(stdoutPath), { recursive: true, mode: 0o700 });
       const segments = await listLogSegments(paths);
       segment = segments.at(-1) ?? logSegment(stdoutPath, 1);
-      const compressed = await Promise.all([segment.stdoutPath, segment.stderrPath].map((path) =>
+      const compressed = await Promise.all([segment.stdoutPath, segment.stderrPath, driverLogPath(segment, config.storageType)].map((path) =>
         access(path + '.gz').then(() => true, () => false)));
       if (compressed.some(Boolean)) {segment = logSegment(stdoutPath, segment.id + 1);}
       await mkdir(dirname(segment.stdoutPath), { recursive: true, mode: 0o700 });
@@ -203,6 +208,40 @@ export class ContainerLogWriter {
         await this.publishLive(stream, data);
         return;
       }
+      const current = this.handles;
+      if (this.config.type === 'json-file' && current?.format === 'driver' && !this.segment && !this.transport
+        && !this.partials.has(stream)) {
+        const batch = encodeJsonLogBatch(stream, data, time, this.attributes);
+        if (batch) {
+          await current.driver.writeFile(batch);
+          current.driverOffset += batch.length;
+          return;
+        }
+      }
+      if (this.config.type === 'local' && current?.format === 'driver' && !this.transport && !this.partials.has(stream)) {
+        const batch = encodeLocalLogBatch(stream, data, time, this.attributes);
+        if (batch && (!this.segment || current.driverOffset + batch.length <= this.config.maxSize)) {
+          await current.driver.writeFile(batch);
+          current.driverOffset += batch.length;
+          return;
+        }
+      }
+      let handles = this.handles;
+      let raw: Buffer[] = [], encoded: Buffer[] = [], index: Buffer[] = [];
+      let rawBytes = 0, encodedBytes = 0;
+      const flush = async (): Promise<void> => {
+        if (!handles || !encodedBytes) {return;}
+        if (handles.format === 'legacy') {
+          await (stream === 1 ? handles.stdout : handles.stderr).writeFile(Buffer.concat(raw, rawBytes));
+        }
+        await handles.driver.writeFile(Buffer.concat(encoded, encodedBytes));
+        if (handles.format === 'legacy') {
+          await handles.events.writeFile(Buffer.concat(index));
+          if (stream === 1) {handles.stdoutOffset += rawBytes;} else {handles.stderrOffset += rawBytes;}
+        }
+        handles.driverOffset += encodedBytes;
+        raw = []; encoded = []; index = []; rawBytes = 0; encodedBytes = 0;
+      };
       for (const entry of splitLogEntries(data)) {
         const partial = this.logPartial(stream, entry);
         if (this.transport) {
@@ -216,19 +255,21 @@ export class ContainerLogWriter {
           }
         }
         if (!this.config.storageType) {await this.publishLive(stream, entry); continue;}
-        let handles = this.handles!;
-        if (this.segment && handles.driverOffset > 0 && handles.driverOffset >= this.config.maxSize) {
+        handles = this.handles!;
+        if (this.segment && handles.driverOffset + encodedBytes > 0 && handles.driverOffset + encodedBytes >= this.config.maxSize) {
+          await flush();
           await this.rotate();
           handles = this.handles!;
         }
-        const offset = stream === 1 ? handles.stdoutOffset : handles.stderrOffset;
-        const encoded = encodeDriverLog(this.config, stream, entry, time, this.attributes, partial);
-        await (stream === 1 ? handles.stdout : handles.stderr).writeFile(entry);
-        await handles.driver.writeFile(encoded);
-        await handles.events.writeFile(JSON.stringify({ stream, time, offset, length: entry.length }) + '\n');
-        handles.driverOffset += encoded.length;
-        if (stream === 1) {handles.stdoutOffset += entry.length;} else {handles.stderrOffset += entry.length;}
+        const record = encodeDriverLog(this.config, stream, entry, time, this.attributes, partial);
+        encoded.push(record); encodedBytes += record.length;
+        if (handles.format === 'legacy') {
+          const offset = (stream === 1 ? handles.stdoutOffset : handles.stderrOffset) + rawBytes;
+          raw.push(entry); rawBytes += entry.length;
+          index.push(Buffer.from(JSON.stringify({ stream, time, offset, length: entry.length }) + '\n'));
+        }
       }
+      await flush();
     }).finally(() => {this.pendingBytes -= data.length;});
     // Keep the queue usable after a failed write while preserving the failure for its caller.
     this.queue = next.catch(() => undefined);
@@ -248,6 +289,7 @@ export class ContainerLogWriter {
 
   private async rotate(): Promise<void> {
     const previous = this.segment!;
+    const format = this.handles!.format;
     await closeHandles(this.handles!);
     this.handles = undefined;
     const next = logSegment(this.paths.stdoutPath, previous.id + 1);
@@ -255,7 +297,9 @@ export class ContainerLogWriter {
     this.handles = await openHandles(next, this.config, this.attributes);
     this.segment = next;
     if (this.config.compress) {
-      await Promise.all([previous.stdoutPath, previous.stderrPath, driverLogPath(previous, this.config.storageType!)]
+      const paths = format === 'driver' ? [driverLogPath(previous, this.config.storageType!)]
+        : [previous.stdoutPath, previous.stderrPath, driverLogPath(previous, this.config.storageType!)];
+      await Promise.all(paths
         .map(compressLogStream)).catch((error: unknown) => {
         console.error('Log compression failed:', error instanceof Error ? error.message : String(error));
       });

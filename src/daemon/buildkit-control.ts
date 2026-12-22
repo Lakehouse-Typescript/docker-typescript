@@ -145,7 +145,7 @@ export class BuildkitControl {
     private readonly sessions: BuildSessionManager,
   ) {
     this.server.on('stream', (stream, headers) => {
-      this.dispatch(stream, String(headers[':path'] ?? ''), String(headers['buildkit-controlapi-buildid'] ?? ''));
+      this.dispatch(stream as ServerHttp2Stream, String(headers[':path'] ?? ''), String(headers['buildkit-controlapi-buildid'] ?? ''));
     });
     this.server.on('session', (session) => {
       this.connections.add(session);

@@ -1,4 +1,6 @@
 import { getHashes } from 'node:crypto';
+import { InvalidImageReferenceError } from '../error-definitions.js';
+
 
 const tagPattern = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/;
 const digestPattern = /^([A-Za-z][A-Za-z0-9_+.-]*):([A-Fa-f0-9]+)$/;
@@ -13,12 +15,7 @@ export type ParsedImageReference = Readonly<{
   digest: string | undefined;
 }>;
 
-export class InvalidImageReferenceError extends Error {
-  constructor(reference: string, detail: string) {
-    super('Invalid image reference ' + JSON.stringify(reference) + ': ' + detail);
-    this.name = 'InvalidImageReferenceError';
-  }
-}
+export { InvalidImageReferenceError } from '../error-definitions.js';
 
 export function parseImageReference(value: string, tagOverride?: string): ParsedImageReference {
   const reference = value.trim();

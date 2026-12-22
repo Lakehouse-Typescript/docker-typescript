@@ -2,7 +2,8 @@ import { open, readFile, readdir, stat } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 import { gunzip } from 'node:zlib';
-import { readLogIndex, type ContainerLogIndex } from './log-index.js';
+import { readLogFormat, readLogIndex, type ContainerLogIndex } from './log-index.js';
+import { readDriverLog } from './log-driver-reader.js';
 import { type ContainerLogStream } from './log-writer.js';
 
 const unzip = promisify(gunzip);
@@ -17,6 +18,11 @@ export function containerLogEventsPath(stdoutPath: string): string {
 export async function logCursors(paths: LogPaths): Promise<Map<number, number>> {
   const cursors = new Map<number, number>();
   for (const segment of await listLogSegments(paths)) {
+    const format = await readLogFormat(containerLogEventsPath(segment.stdoutPath));
+    if (format) {
+      cursors.set(segment.id, (await readDriverLog(segment, format, 0, [])).cursor);
+      continue;
+    }
     const cursor = (await readLogIndex(containerLogEventsPath(segment.stdoutPath))).cursor;
     cursors.set(segment.id, cursor);
     if (segment.id === 0 && cursor === 0) {await rememberLegacyOffsets(segment, cursors);}
@@ -30,6 +36,13 @@ export async function readLogBatch(
   const chunks: LogChunk[] = [];
   const segments = await listLogSegments(paths);
   for (const segment of segments) {
+    const format = await readLogFormat(containerLogEventsPath(segment.stdoutPath));
+    if (format) {
+      const result = await readDriverLog(segment, format, cursors?.get(segment.id) ?? 0, streams);
+      for (const chunk of result.chunks) {chunks.push({ ...chunk, sequence: chunks.length });}
+      cursors?.set(segment.id, result.cursor);
+      continue;
+    }
     const index = await readLogIndex(containerLogEventsPath(segment.stdoutPath), cursors?.get(segment.id) ?? 0);
     if (segment.id === 0 && index.cursor === 0 && cursors && !includeLegacy) {
       for (const chunk of await readLegacyChanges(segment, streams, cursors)) {

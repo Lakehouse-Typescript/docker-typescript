@@ -7,6 +7,23 @@ export type ContainerLogIndex = Readonly<{
   cursor: number;
 }>;
 
+export async function readLogFormat(path: string): Promise<'json-file' | 'local' | undefined> {
+  const handle = await open(path, 'r').catch((error: NodeJS.ErrnoException) => {
+    if (error.code === 'ENOENT') {return undefined;} throw error;
+  });
+  if (!handle) {return undefined;}
+  try {
+    const bytes = Buffer.alloc(128);
+    const { bytesRead } = await handle.read(bytes, 0, bytes.length, 0);
+    const end = bytes.indexOf(0x0a, 0);
+    if (end < 0 || end >= bytesRead) {return undefined;}
+    try {
+      const value = JSON.parse(bytes.subarray(0, end).toString()) as { version?: unknown; driver?: unknown };
+      return value?.version === 2 && (value.driver === 'json-file' || value.driver === 'local') ? value.driver : undefined;
+    } catch {return undefined;}
+  } finally {await handle.close();}
+}
+
 export async function readLogIndex(path: string, start = 0): Promise<ContainerLogIndex> {
   let handle;
   try {handle = await open(path, 'r');}

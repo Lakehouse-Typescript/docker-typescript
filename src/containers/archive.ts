@@ -273,11 +273,22 @@ async function startTar(root: string, directory: string, paths: readonly string[
   const child = spawn('tar', args, { stdio: ['ignore', 'pipe', 'pipe'] });
   const source = child.stdout!.pipe(new PassThrough());
   const errors: Buffer[] = [];
-  child.stderr?.on('data', (chunk: Buffer) => errors.push(Buffer.from(chunk)));
+  let errorBytes = 0;
+  child.stderr?.on('data', (chunk: Buffer) => {
+    if (errorBytes < 8192) {errors.push(Buffer.from(chunk.subarray(0, 8192 - errorBytes))); errorBytes += chunk.length;}
+  });
+  child.stdout?.on('error', (error) => source.destroy(error));
+  const output = ownedTar(source, owners, rebase ? '' : prefix);
+  output.once('close', () => {
+    if (output.readableEnded) {return;}
+    source.destroy();
+    child.stdout?.destroy();
+    if (child.exitCode === null && child.signalCode === null) {child.kill('SIGTERM');}
+  });
   const finished = waitForChild(child).then((code) => {
     if (code !== 0) {throw new ImageEngineError(500, Buffer.concat(errors).toString('utf8').trim() || 'Could not archive container filesystem');}
   });
-  return { source: ownedTar(source, owners, rebase ? '' : prefix), finished };
+  return { source: output, finished };
 }
 
 async function runTar(args: readonly string[], failureMessage: string): Promise<void> {

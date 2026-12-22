@@ -19,7 +19,7 @@ export class NetworkDnsManager {
   private writeQueue: Promise<void> = Promise.resolve();
   private swarmRecords = new Map<string, readonly SwarmDnsRecord[]>();
 
-  constructor(private readonly containers: ContainerStore) {}
+  constructor(private readonly containers: ContainerStore, private readonly options: Readonly<{ runningOnly?: boolean }> = {}) {}
 
   async updateSwarmNetworkDnsRecords(records: readonly Record<string, unknown>[]): Promise<void> {
     const next = new Map<string, SwarmDnsRecord[]>();
@@ -58,13 +58,23 @@ export class NetworkDnsManager {
     this.writeQueue = new Promise<void>((resolve) => {release = resolve;});
     await previous;
     try {
-      const stored = await this.containers.list();
+      const activeOnly = this.options.runningOnly === true;
+      const included = [startingContainerId, replacement?.id].filter((id): id is string => id !== undefined);
+      const stored = activeOnly
+        ? await (this.containers.listActive?.(included) ?? this.containers.list())
+        : await this.containers.list();
       const containers = stored.map((container) => container.id === replacement?.id ? replacement : container);
-      for (const target of containers) {
+      const active = activeOnly ? containers.filter((container) => container.state.running || container.id === startingContainerId) : containers;
+      if (activeOnly && replacement && stored.some((container) => container.id === replacement.id
+        && hasEmbeddedDns(container.network, container.id)) && !hasEmbeddedDns(replacement.network, replacement.id)) {
+        await this.stop(replacement.id);
+      }
+      const targets = activeOnly ? active.filter((container) => hasEmbeddedDns(container.network, container.id)) : active;
+      for (const target of targets) {
         const targetEndpoints = networkAttachments(target.network, target.id);
         const dnsEndpoints = targetEndpoints.filter((endpoint) => endpoint.networkName !== 'bridge');
         const records = Object.create(null) as Record<string, { ipv4: string[]; ipv6: string[] }>;
-        const peers = containers.filter((container) => container.state.running
+        const peers = active.filter((container) => container.state.running
           || container.id === startingContainerId || container.id === target.id);
         for (const peer of peers) {
           const peerEndpoints = networkAttachments(peer.network, peer.id);

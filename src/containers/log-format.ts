@@ -1,3 +1,4 @@
+import { isUtf8 } from 'node:buffer';
 import { hostname } from 'node:os';
 import { dirname, join } from 'node:path';
 import { createEngine } from '@promptctl/go-template-js';
@@ -51,13 +52,71 @@ export function logAttributes(options: Readonly<Record<string, string>>, contain
 
 export type PartialLog = Readonly<{ id: string; ordinal: number; last: boolean }>;
 
+function completeLogLines(data: Buffer): number | undefined {
+  if (data.length > 1024 * 1024 || data.at(-1) !== 0x0a) {return undefined;}
+  let count = 0;
+  for (let start = 0; start < data.length;) {
+    const end = data.indexOf(0x0a, start) + 1;
+    if (end <= start || end - start > 16 * 1024) {return undefined;}
+    count++;
+    start = end;
+  }
+  return count;
+}
+
+export function encodeJsonLogBatch(stream: ContainerLogStream, data: Buffer, time: number,
+  attributes: Readonly<Record<string, string>>): Buffer | undefined {
+  if (completeLogLines(data) === undefined || !isUtf8(data)) {return undefined;}
+  const lines = data.toString('utf8').split('\n');
+  const suffix = ',"stream":"' + (stream === 1 ? 'stdout' : 'stderr') + '","time":"' + new Date(time).toISOString() + '"'
+    + (Object.keys(attributes).length ? ',"attrs":' + JSON.stringify(attributes) : '') + '}\n';
+  let output = '';
+  for (let index = 0; index < lines.length - 1; index++) {
+    output += '{"log":' + JSON.stringify(lines[index]! + '\n') + suffix;
+  }
+  return Buffer.from(output);
+}
+
+export function encodeLocalLogBatch(stream: ContainerLogStream, data: Buffer, time: number,
+  attributes: Readonly<Record<string, string>>): Buffer | undefined {
+  const count = completeLogLines(data);
+  if (count === undefined) {return undefined;}
+  const prefix = Buffer.concat([bytesField(1, Buffer.from(stream === 1 ? 'stdout' : 'stderr')),
+    varintField(2, BigInt(time) * 1_000_000n)]);
+  const suffix = Buffer.concat(Object.entries(attributes).sort(([a], [b]) => a.localeCompare(b))
+    .map(([key, value]) => bytesField(6, Buffer.concat([bytesField(1, Buffer.from(key)), bytesField(2, Buffer.from(value))]))));
+  const output = Buffer.allocUnsafe(data.length + count * (prefix.length + suffix.length + 14));
+  let offset = 0;
+  for (let start = 0; start < data.length;) {
+    const end = data.indexOf(0x0a, start);
+    const length = end - start;
+    const frameStart = offset;
+    offset += 4;
+    offset += prefix.copy(output, offset);
+    output[offset++] = 0x1a;
+    let remaining = length;
+    while (remaining >= 128) {output[offset++] = (remaining & 127) | 128; remaining >>>= 7;}
+    output[offset++] = remaining;
+    offset += data.copy(output, offset, start, end);
+    offset += suffix.copy(output, offset);
+    const size = offset - frameStart - 4;
+    output.writeUInt32BE(size, frameStart);
+    output.writeUInt32BE(size, offset);
+    offset += 4;
+    start = end + 1;
+  }
+  return output.subarray(0, offset);
+}
+
 export function encodeDriverLog(
   config: LogConfig, stream: ContainerLogStream, data: Buffer, time: number,
   attributes: Readonly<Record<string, string>>, partial?: PartialLog,
 ): Buffer {
   const source = stream === 1 ? 'stdout' : 'stderr';
   if (config.type === 'json-file') {
-    return Buffer.from(JSON.stringify({ log: data.toString('utf8'), stream: source, time: new Date(time).toISOString(),
+    const log = data.toString('utf8');
+    return Buffer.from(JSON.stringify({ log, ...(!Buffer.from(log).equals(data) ? { logBytes: data.toString('base64') } : {}),
+      stream: source, time: new Date(time).toISOString(),
       ...(Object.keys(attributes).length ? { attrs: attributes } : {}) }) + '\n');
   }
   const payload = encodeLogPayload(stream, data, time, attributes, partial);

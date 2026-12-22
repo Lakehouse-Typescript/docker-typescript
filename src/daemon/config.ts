@@ -1,6 +1,7 @@
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { type ContainerdConfig } from '../containers/containerd-snapshotter.js';
+import { DOCKER_TYPESCRIPT_VERSION } from '../version.js';
 
 export type ListenTarget =
   | Readonly<{ kind: 'unix'; path: string }>
@@ -18,6 +19,7 @@ export type EngineConfig = Readonly<{
   ipv6: boolean;
   insecureRegistries: readonly string[];
   runcBinary: string;
+  initPath?: string;
   cdiSpecDirs: readonly string[];
   serverVersion: string;
   buildTime: string;
@@ -43,7 +45,7 @@ export function defaultEngineConfig(): EngineConfig {
     insecureRegistries: [],
     runcBinary: 'runc',
     cdiSpecDirs: [...new Set(cdiSpecDirs)],
-    serverVersion: '0.1.0',
+    serverVersion: DOCKER_TYPESCRIPT_VERSION,
     buildTime: 'development',
     gitCommit: 'unknown',
   };

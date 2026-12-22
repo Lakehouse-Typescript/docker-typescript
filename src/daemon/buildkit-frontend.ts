@@ -73,7 +73,8 @@ export async function runFrontendContainer(containers: ContainerEngine, image: S
   const id = created.Id;
   const input = new PassThrough();
   const output = new PassThrough();
-  const transport = Duplex.from({ readable: output, writable: input });
+  const streams = { readable: output, writable: input };
+  const transport = Duplex.from(streams as unknown as Parameters<typeof Duplex.from>[0]);
   transport.on('error', () => undefined);
   let server: ServerHttp2Session | undefined;
   let unsubscribe = (): void => undefined;

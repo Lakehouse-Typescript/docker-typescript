@@ -18,8 +18,32 @@ type NetworkPlan = ContainerNetwork & Readonly<{
   dnsPidPath?: string;
 }>;
 
+const enableLoopbackProgram = `
+import fcntl, socket, struct
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+    request = struct.pack('16sH22x', b'lo', 0)
+    current = fcntl.ioctl(sock, 0x8913, request)
+    flags = struct.unpack_from('H', current, 16)[0]
+    if not flags & 1:
+        fcntl.ioctl(sock, 0x8914, struct.pack('16sH22x', b'lo', flags | 1))
+`;
+
+async function enableLoopback(pid?: number): Promise<void> {
+  const python = process.env.PYTHON ?? 'python3';
+  const args = ['-c', enableLoopbackProgram];
+  if (pid === undefined) {
+    await run(python, args);
+  } else {
+    await run('nsenter', ['--target', String(pid), '--net', python, ...args]);
+  }
+}
+
 export async function configureContainerNetwork(state: HookState, plan: NetworkPlan): Promise<void> {
   if (plan.rootlessNamespace) {
+    if (plan.mode === 'none') {
+      await enableLoopback();
+      return;
+    }
     await run('ip', ['link', 'set', 'lo', 'up']);
     if (plan.mode !== 'bridge') {return;}
     const endpoints = networkAttachments(plan, plan.containerId);
@@ -38,7 +62,7 @@ export async function configureContainerNetwork(state: HookState, plan: NetworkP
   }
   if (plan.mode === 'none') {
     await stopContainerNetworkDns(dnsPidPath(plan));
-    await run('nsenter', ['--target', String(state.pid), '--net', 'ip', 'link', 'set', 'lo', 'up']);
+    await enableLoopback(state.pid);
     return;
   }
   if (plan.mode !== 'bridge') {return;}

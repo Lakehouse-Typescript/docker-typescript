@@ -1,12 +1,5 @@
-export class ImageEngineError extends Error {
-  readonly statusCode: number;
-
-  constructor(statusCode: number, message: string, options?: ErrorOptions) {
-    super(message, options);
-    this.name = 'ImageEngineError';
-    this.statusCode = statusCode;
-  }
-}
+import { ImageEngineError } from '../error-definitions.js';
+export { ImageEngineError } from '../error-definitions.js';
 
 export class RegistryRequestError extends ImageEngineError {
   readonly registryStatus: number;

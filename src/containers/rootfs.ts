@@ -422,8 +422,8 @@ function capture(stream: Readable): () => string {
   let size = 0;
   stream.on('data', (value: Buffer | string) => {
     const chunk = Buffer.isBuffer(value) ? value : Buffer.from(value);
+    if (size < 64 * 1024) {chunks.push(chunk.subarray(0, 64 * 1024 - size));}
     size += chunk.length;
-    if (size <= 64 * 1024) {chunks.push(chunk);}
   });
   return () => Buffer.concat(chunks).toString('utf8');
 }
@@ -439,7 +439,10 @@ function waitForChild(child: ReturnType<typeof spawn>, name: string): Promise<Re
 
 function assertChildSuccess(name: string, result: Readonly<{ code: number | null; signal: NodeJS.Signals | null }>, stderr: string): void {
   if (result.code !== 0) {
-    throw new Error(name + ' exited with ' + (result.code ?? result.signal ?? 'unknown') + (stderr ? ': ' + stderr.trim() : ''));
+    const lines = stderr.trim().split('\n');
+    const diagnostic = lines.slice(0, 3).join('\n').slice(0, 2048);
+    throw new Error(name + ' exited with ' + (result.code ?? result.signal ?? 'unknown')
+      + (diagnostic ? ': ' + diagnostic + (lines.length > 3 ? '\nFurther diagnostics omitted' : '') : ''));
   }
 }
 

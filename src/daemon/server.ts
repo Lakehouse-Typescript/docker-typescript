@@ -1,12 +1,12 @@
 import { createServer as createHttpServer } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { type Stats } from 'node:fs';
-import { link, lstat, mkdir, open, readFile, unlink, type FileHandle } from 'node:fs/promises';
+import { constants as fsConstants, type Stats } from 'node:fs';
+import { link, lstat, mkdir, open, readFile, realpath, unlink, type FileHandle } from 'node:fs/promises';
 import { platform } from 'node:os';
-import { dirname, join } from 'node:path';
-import { Socket } from 'node:net';
+import { basename, dirname, join } from 'node:path';
+import { createConnection, createServer as createNetServer, Socket } from 'node:net';
 import {
   createEngineRequestHandler,
   createEngineUpgradeHandler,
@@ -19,8 +19,10 @@ import {
 } from './routes.js';
 import { type EngineConfig, parseListenTarget } from './config.js';
 import { openEngineState } from './state.js';
+import { lockDataRoot } from './data-root-lock.js';
 import { ImageStore } from '../images/store.js';
 import { ContainerStore } from '../containers/store.js';
+import { cleanupOrphanedContainerFiles } from '../containers/recovery.js';
 import { ContainerEngine } from '../containers/engine.js';
 import { ContainerdSnapshotter } from '../containers/containerd-snapshotter.js';
 import { SwarmEngine } from '../swarm/engine.js';
@@ -57,6 +59,22 @@ export async function startEngine(config: EngineConfig): Promise<RunningEngine> 
     requestCert: true,
     rejectUnauthorized: true,
   } : undefined;
+  const lock = await lockDataRoot(config.dataRoot);
+  try {
+    const engine = await startLockedEngine(config, target, tlsOptions);
+    let closing: Promise<void> | undefined;
+    return { server: engine.server, close: () => closing ??= engine.close().finally(() => lock.close()) };
+  } catch (error) {
+    await lock.close();
+    throw error;
+  }
+}
+
+async function startLockedEngine(
+  config: EngineConfig,
+  target: ReturnType<typeof parseListenTarget>,
+  tlsOptions: { ca: Buffer; cert: Buffer; key: Buffer; requestCert: boolean; rejectUnauthorized: boolean } | undefined,
+): Promise<RunningEngine> {
   const state = await openEngineState(config.dataRoot);
   const snapshotter = config.containerd ? new ContainerdSnapshotter(config.containerd, config.dataRoot) : undefined;
   if (snapshotter) {await snapshotter.initialize();}
@@ -71,11 +89,13 @@ export async function startEngine(config: EngineConfig): Promise<RunningEngine> 
     const stored = await containerStore.list();
     const native = stored.filter((container) => container.snapshotter === 'containerd-native');
     if (native.length && !snapshotter) {throw new Error('Existing containers require the configured containerd snapshotter');}
-    if (snapshotter) {await snapshotter.pruneContainers(new Set(native.map((container) => container.id)));}
+    if (snapshotter) {await snapshotter.pruneContainers(await containerStore.retainedIds());}
+    await cleanupOrphanedContainerFiles(containerStore, Boolean(snapshotter));
   }
   catch (error) {await plugins.shutdown(); throw error;}
   const containers = new ContainerEngine(images, containerStore, {
     runcBinary: config.runcBinary,
+    ...(config.initPath ? { initPath: config.initPath } : {}),
     ipv6: config.ipv6,
     cdiSpecDirs: config.cdiSpecDirs,
     ...(config.logConfig ? { logConfig: config.logConfig } : {}),
@@ -182,13 +202,7 @@ export async function startEngine(config: EngineConfig): Promise<RunningEngine> 
       // Node unlinks the bound pathname on close. Publish a separate link so a
       // replacement at the public path remains intact.
       socketStat = await lstat(listenerPath!);
-      try {await link(listenerPath!, target.path);}
-      catch (error) {
-        if (isFileError(error, 'EEXIST')) {
-          throw Object.assign(new Error('listen EADDRINUSE: address already in use ' + target.path), { code: 'EADDRINUSE' });
-        }
-        throw error;
-      }
+      await publishSocket(listenerPath!, target.path);
       publishedSocket = true;
       await unlink(listenerPath!);
     }
@@ -274,6 +288,83 @@ async function unlinkOwnedSocket(path: string, expected: Stats): Promise<void> {
     const current = await lstat(path);
     if (current.isSocket() && current.dev === expected.dev && current.ino === expected.ino) {await unlink(path);}
   } catch (error) {if (!isFileError(error, 'ENOENT')) {throw error;}}
+}
+
+function socketInUse(path: string): Error {
+  return Object.assign(new Error('listen EADDRINUSE: address already in use ' + path), { code: 'EADDRINUSE' });
+}
+
+async function socketIsListening(path: string): Promise<boolean> {
+  return new Promise<boolean>((resolve, reject) => {
+    const socket = createConnection(path);
+    socket.once('connect', () => {socket.destroy(); resolve(true);});
+    socket.once('error', (error) => {
+      socket.destroy();
+      if (isFileError(error, 'ECONNREFUSED') || isFileError(error, 'ENOENT')) {resolve(false);}
+      else {reject(error);}
+    });
+    socket.setTimeout(2_000, () => {
+      socket.destroy();
+      reject(new Error('Timed out checking Unix socket ' + path));
+    });
+  });
+}
+
+async function socketPublicationKey(path: string): Promise<Buffer> {
+  const directory = dirname(path);
+  const name = createHash('sha256').update(basename(path)).digest('hex');
+  const keyPath = join(directory, '.dts-' + name + '.key');
+  const temporary = join(directory, '.dts-key-' + randomBytes(12).toString('hex'));
+  const writer = await open(temporary, 'wx', 0o600);
+  try {
+    await writer.writeFile(randomBytes(32));
+    await writer.close();
+    try {await link(temporary, keyPath);}
+    catch (error) {if (!isFileError(error, 'EEXIST')) throw error;}
+  } finally {
+    await writer.close().catch(() => undefined);
+    await unlink(temporary).catch(() => undefined);
+  }
+  const reader = await open(keyPath, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+  try {
+    const stat = await reader.stat();
+    if (!stat.isFile() || stat.uid !== process.getuid?.() || (stat.mode & 0o077) !== 0 || stat.size !== 32) {
+      throw new Error('Invalid Unix socket publication key');
+    }
+    return await reader.readFile();
+  } finally {
+    await reader.close();
+  }
+}
+
+async function publishSocket(listener: string, path: string): Promise<void> {
+  // The private key keeps the crash-released abstract lock within the socket owner's control.
+  const canonical = join(await realpath(dirname(path)), basename(path));
+  const key = await socketPublicationKey(canonical);
+  const lockPath = '\0docker-ts-' + createHash('sha256').update(key).update(canonical).digest('hex');
+  const lock = createNetServer((socket) => socket.destroy());
+  await new Promise<void>((resolve, reject) => {
+    lock.once('error', (error) => reject(isFileError(error, 'EADDRINUSE') ? socketInUse(path) : error));
+    lock.listen(lockPath, () => {lock.off('error', reject); resolve();});
+  });
+  try {
+    let existing: Stats | undefined;
+    try {existing = await lstat(path);}
+    catch (error) {if (!isFileError(error, 'ENOENT')) throw error;}
+    if (existing) {
+      if (!existing.isSocket() || existing.uid !== process.getuid?.() || await socketIsListening(path)) {
+        throw socketInUse(path);
+      }
+      await unlinkOwnedSocket(path, existing);
+    }
+    try {await link(listener, path);}
+    catch (error) {
+      if (isFileError(error, 'EEXIST')) throw socketInUse(path);
+      throw error;
+    }
+  } finally {
+    await new Promise<void>((resolve) => lock.close(() => resolve()));
+  }
 }
 
 function isFileError(error: unknown, code: string): boolean {

@@ -5,6 +5,7 @@ import { Readable } from 'node:stream';
 import { ImageEngineError, RegistryRequestError } from './errors.js';
 import { normalizeDigest } from './reference.js';
 import { type RegistryAuth } from './types.js';
+import { DOCKER_TYPESCRIPT_VERSION } from '../version.js';
 
 export const IMAGE_MANIFEST_ACCEPT = [
   'application/vnd.oci.image.index.v1+json',
@@ -30,7 +31,7 @@ export class RegistryClient {
   constructor(
     private readonly origin: string,
     private readonly auth?: RegistryAuth,
-    private readonly userAgent = 'docker-typescript/0.1.0',
+    private readonly userAgent = `docker-typescript/${DOCKER_TYPESCRIPT_VERSION}`,
   ) {}
 
   async authenticate(signal?: AbortSignal): Promise<string> {

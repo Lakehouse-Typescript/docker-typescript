@@ -4,10 +4,10 @@ import { parseImageReference } from '../images/reference.js';
 import type { ImageStore } from '../images/store.js';
 import type { OciDescriptor, StoredImage } from '../images/types.js';
 import type { SbomStatement } from './buildkit-sbom.js';
+import { ProvenanceError } from '../error-definitions.js';
 
-export class ProvenanceError extends Error {
-  constructor(readonly status: number, message: string) {super(message);}
-}
+
+export { ProvenanceError } from '../error-definitions.js';
 
 export type ProvenanceOptions = {
   version: 'v1' | 'v0.2'; mode: 'min' | 'max'; inlineOnly: boolean; builderId: string; reproducible: boolean; filename: string;

@@ -3,7 +3,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { constants as osConstants } from 'node:os';
 import { type Writable } from 'node:stream';
 import { mkdir, open, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
-import { dirname, isAbsolute, join } from 'node:path';
+import { basename, dirname, isAbsolute, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { containerLogEventsPath, ContainerLogWriter } from './log-writer.js';
@@ -19,6 +19,13 @@ import { ContainerStore } from './store.js';
 import { settleBeforeTimeout } from './timeout.js';
 import { RootlessNamespaceManager } from './rootless-namespace.js';
 import { RootlessPortProxies } from './rootless-port-proxy.js';
+import { DEFAULT_CONTAINER_PATH, mergeEnvironment } from './environment.js';
+import { findContainerOomEventPath, monitorOomEvents, waitForOomHook, type OomMonitor } from './oom-monitor.js';
+import { OOM_HOOK_PID, OOM_HOOK_READY } from './oom-hook.js';
+import { retainedOomSlice, SystemdOomTracker } from './systemd-oom.js';
+import { linuxCapabilities, normalizeCapability } from './capabilities.js';
+import { resolveInitBinary } from './init-binary.js';
+import { PublishedPorts } from './published-ports.js';
 import {
   consoleBridgePaths,
   resizeConsoleBridge,
@@ -45,7 +52,7 @@ const DEFAULT_MASKED_PATHS = [
   '/sys/devices/virtual/powercap', '/sys/firmware',
 ];
 const DEFAULT_READONLY_PATHS = ['/proc/bus', '/proc/fs', '/proc/irq', '/proc/sys', '/proc/sysrq-trigger'];
-type RuntimeOptions = Readonly<{ binary?: string; runtimeRoot?: string; cdiSpecDirs?: readonly string[] }>;
+type RuntimeOptions = Readonly<{ binary?: string; runtimeRoot?: string; cdiSpecDirs?: readonly string[]; initPath?: string }>;
 type ChildExit = Readonly<{ code: number | null; signal: NodeJS.Signals | null }>;
 type ChildRun = Readonly<{
   child: ChildProcess;
@@ -114,6 +121,7 @@ export function normalizeLinuxHostConfig(hostConfig: Record<string, unknown>): R
 
 export class RuncRuntime {
   private readonly portProxies = new RootlessPortProxies();
+  private readonly publishedPorts = new PublishedPorts();
   private logPlugins: LogPluginClient | undefined;
 
   setLogPluginClient(client: LogPluginClient): void {this.logPlugins = client;}
@@ -132,6 +140,7 @@ export class RuncRuntime {
   private readonly binary: string;
   private readonly runtimeRoot: string;
   private readonly cdiSpecDirs: readonly string[];
+  private readonly initPath: string | undefined;
   private readonly children = new Map<string, ChildRun>();
   private readonly starting = new Map<string, Promise<StoredContainer>>();
   private readonly stopRequested = new Set<string>();
@@ -139,13 +148,17 @@ export class RuncRuntime {
   private readonly restartDelays = new Map<string, AbortController>();
   private readonly recoveries = new Map<string, Promise<void>>();
   private readonly exits = new Map<string, Promise<void>>();
+  private readonly oomMonitors = new Map<string, Promise<OomMonitor | undefined>>();
+  private readonly systemdOom = new SystemdOomTracker();
   private shuttingDown = false;
 
   async reconcileUnsupervised(): Promise<void> {
     for (const container of await this.containers.list()) {
       if (this.shuttingDown) {return;}
       if (container.state.running && !this.children.has(container.id)) {
-        await this.refreshState(container.id).catch((error: unknown) => {
+        await this.refreshState(container.id).then(async (current) => {
+          if (current.state.running) {await this.publishedPorts.claim(current, true);}
+        }).catch((error: unknown) => {
           console.error('Container state recovery failed:', container.id, errorMessage(error));
         });
       } else if (container.state.restarting && !this.children.has(container.id) && !this.restartDelays.has(container.id)) {
@@ -159,10 +172,21 @@ export class RuncRuntime {
   cancelPendingRestarts(): void {
     this.shuttingDown = true;
     for (const controller of this.restartDelays.values()) {controller.abort();}
+    for (const monitor of this.oomMonitors.values()) {void monitor.then((current) => current?.close());}
+    this.oomMonitors.clear();
+  }
+
+  async close(): Promise<void> {
+    this.systemdOom.close();
+    await this.publishedPorts.close();
   }
 
   async whenStartSettles(id: string): Promise<void> {
     await this.starting.get(id)?.catch(() => undefined);
+  }
+
+  async whenExitSettles(id: string): Promise<void> {
+    await this.exits.get(id);
   }
 
   isStarting(id: string): boolean {
@@ -175,17 +199,20 @@ export class RuncRuntime {
     private readonly onContainerExit?: (id: string) => Promise<void>,
     private readonly onContainerStart?: (id: string, automatic: boolean) => Promise<void>,
     private readonly onContainerSignal?: (container: StoredContainer, signal: number) => void,
+    private readonly onContainerOom?: (container: StoredContainer) => void,
   ) {
     this.rootlessNamespaces = new RootlessNamespaceManager(containers.dataRoot);
     this.binary = options.binary ?? 'runc';
     this.runtimeRoot = options.runtimeRoot ?? join(containers.dataRoot, 'runc');
     this.cdiSpecDirs = options.cdiSpecDirs ?? ['/etc/cdi', '/var/run/cdi'];
+    this.initPath = options.initPath;
   }
 
   async createBundle(container: StoredContainer): Promise<void> {
     const config = container.config;
     const imageConfig = getObject(container.imageConfig as unknown as Record<string, unknown>, 'config');
     const hostConfig = container.hostConfig;
+    const initBinary = hostConfig.Init === true ? await resolveInitBinary(this.initPath) : undefined;
     const deviceConfig = await buildDeviceConfiguration(hostConfig, this.cdiSpecDirs);
     const namespaceConfig = await buildNamespaceConfiguration(hostConfig, container.network, this.containers);
     const sysctls = buildSysctls(hostConfig, container.network);
@@ -205,11 +232,12 @@ export class RuncRuntime {
         additionalGids: cdiAdditionalGids,
         ...(typeof hostConfig.Umask === 'number' ? { umask: hostConfig.Umask } : {}),
       },
-      args: [container.path, ...container.args],
-      env: mergeEnvironment(mergeEnvironment(
-        await legacyLinkEnvironment(this.containers, container),
-        mergeEnvironment(stringArray(imageConfig, 'Env'), stringArray(config, 'Env')),
-      ), deviceConfig.env),
+      args: initBinary ? ['/dev/init', '--', container.path, ...container.args] : [container.path, ...container.args],
+      env: mergeEnvironment(
+        ['PATH=' + DEFAULT_CONTAINER_PATH],
+        [...await legacyLinkEnvironment(this.containers, container), ...stringArray(imageConfig, 'Env'),
+          ...stringArray(config, 'Env'), ...deviceConfig.env],
+      ),
       cwd: stringValue(config, 'WorkingDir') ?? stringValue(imageConfig, 'WorkingDir') ?? '/',
       capabilities: defaultCapabilities(booleanValue(hostConfig, 'Privileged', false), hostConfig),
       noNewPrivileges: !booleanValue(hostConfig, 'Privileged', false),
@@ -250,8 +278,9 @@ export class RuncRuntime {
       process: processConfig,
       root: { path: container.snapshotter === 'containerd-native' ? await realpath(container.rootfsPath) : container.rootfsPath,
         readonly: booleanValue(hostConfig, 'ReadonlyRootfs', false) },
-      ...(!namespaceConfig.useHostUts ? { hostname: stringValue(config, 'Hostname') ?? container.id.slice(0, 12) } : {}),
-      mounts: mergeCdiMounts(buildMounts(container, namespaceConfig.shmSource), deviceConfig.mounts),
+      ...(!namespaceConfig.useHostUts ? { hostname: stringValue(config, 'Hostname') || container.id.slice(0, 12) } : {}),
+      mounts: mergeCdiMounts(buildMounts(container, namespaceConfig.shmSource), [...deviceConfig.mounts,
+        ...(initBinary ? [{ destination: '/dev/init', type: 'bind', source: initBinary, options: ['bind', 'ro', 'nosuid', 'nodev'] }] : [])]),
       linux,
     };
     await mkdir(container.bundlePath, { recursive: true, mode: 0o700 });
@@ -267,6 +296,10 @@ export class RuncRuntime {
       const path = process.env.PATH ?? '/usr/sbin:/usr/bin:/sbin:/bin';
       const hookPhase = container.network.rootlessNamespace ? 'createContainer' : 'createRuntime';
       hooks[hookPhase] = [...(hooks[hookPhase] ?? []), { path: process.execPath, args: [process.execPath, hookPath], env: ['PATH=' + path] }];
+    }
+    if (cgroupsPath.includes(':')) {
+      const hookPath = fileURLToPath(new URL('./oom-hook.js', import.meta.url));
+      hooks.createRuntime = [...(hooks.createRuntime ?? []), { path: process.execPath, args: [process.execPath, hookPath] }];
     }
     if (Object.keys(hooks).length > 0) {spec.hooks = hooks;}
     await writeFile(join(container.bundlePath, 'config.json'), serializeOciSpec(spec), { mode: 0o600 });
@@ -342,6 +375,7 @@ export class RuncRuntime {
     }
     await mkdir(this.runtimeRoot, { recursive: true, mode: 0o700 });
     await rm(container.pidPath, { force: true });
+    await Promise.all([OOM_HOOK_PID, OOM_HOOK_READY].map((name) => rm(join(container.bundlePath, name), { force: true })));
     await this.deleteRuntimeState(container.id).catch(() => undefined);
 
     const logging = parseLogConfig(container.hostConfig.LogConfig, true);
@@ -356,6 +390,8 @@ export class RuncRuntime {
     let child: ChildProcess;
     let childExited: ChildRun['exited'];
     try {
+      await this.prepareOomSlice(container);
+      await this.publishedPorts.claim(container);
       await this.portProxies.start(container);
       runtimeLog = await open(container.runtimeLogPath, 'w', 0o600);
       if (terminal && consolePaths) {
@@ -393,7 +429,9 @@ export class RuncRuntime {
         child.stderr?.pipe(logWriter.stderr);
       }
     } catch (error) {
+      await this.releaseOomSlice(container);
       await this.portProxies.stop(container.id);
+      await this.publishedPorts.release(container.id);
       if (consolePaths) {await stopConsoleBridge(consoleBridge, consolePaths).catch(() => undefined);}
       await logWriter.close().catch(() => undefined);
       throw error;
@@ -413,6 +451,9 @@ export class RuncRuntime {
     });
     let publishStart = (): void => undefined;
     const startPublished = new Promise<void>((resolve) => {publishStart = resolve;});
+    const oomHook = new AbortController();
+    void waitForOomHook(container.bundlePath, (pid) => this.monitorContainerOom(container, pid, startedAt, startPublished), oomHook.signal)
+      .catch(() => undefined);
     const handled = exited.then(async ({ code, signal }) => {
       await startPublished;
       await this.onExit(container.id, code, signal, startedAt);
@@ -432,14 +473,20 @@ export class RuncRuntime {
     try {pid = await this.waitForPid(container.pidPath, exited);}
     catch (error) {
       publishStart();
+      const monitor = await this.oomMonitors.get(container.id);
+      this.oomMonitors.delete(container.id);
+      monitor?.close();
+      await this.releaseOomSlice(container);
       this.children.delete(container.id);
       await this.portProxies.stop(container.id);
+      await this.publishedPorts.release(container.id);
       if (child.exitCode === null && child.signalCode === null) {child.kill('SIGKILL');}
       if (consolePaths) {await stopConsoleBridge(consoleBridge, consolePaths).catch(() => undefined);}
       const details = await runtimeFailureMessage(container.runtimeLogPath);
       if (details) {throw new ImageEngineError(500, details, { cause: error });}
       throw error;
-    }
+    } finally {oomHook.abort();}
+    await this.monitorContainerOom(container, pid, startedAt, startPublished);
     try {
       const updated = await this.containers.update(container.id, (saved) => {
         if (!this.children.has(container.id)) {return saved;}
@@ -453,6 +500,7 @@ export class RuncRuntime {
             paused: false,
             restarting: false,
             manuallyStopped: false,
+            oomKilled: false,
             restartCount: automatic ? saved.state.restartCount ?? 0 : 0,
             pid,
             error: '',
@@ -664,12 +712,15 @@ export class RuncRuntime {
 
   async remove(container: StoredContainer): Promise<void> {
     if (this.starting.has(container.id)) {throw new ImageEngineError(409, 'Container is starting');}
+    await this.whenExitSettles(container.id);
+    container = await this.containers.get(container.id);
     this.stopRequested.add(container.id);
     this.restartDelays.get(container.id)?.abort();
     if (container.state.running) {
       await this.stop(container, 'SIGKILL', 0);
     }
     await this.deleteRuntimeState(container.id).catch(() => undefined);
+    await this.releaseOomSlice(container);
     const consolePaths = consoleBridgePaths(this.containers.dataRoot, container.id);
     await stopConsoleBridge(this.children.get(container.id)?.consoleBridge, consolePaths).catch(() => undefined);
     await Promise.all([
@@ -711,6 +762,7 @@ export class RuncRuntime {
     const state = await runtimeState(this.binary, this.runtimeRoot, container.id).catch(() => undefined);
     if (state?.status === 'running' || state?.status === 'paused') {
       const status = state.status;
+      await this.monitorContainerOom(container, state.pid, container.state.startedAt, Promise.resolve());
       return this.updateObservedState(container, (current) => ({
           ...current,
           status,
@@ -783,6 +835,83 @@ export class RuncRuntime {
     return operation;
   }
 
+  private monitorContainerOom(container: StoredContainer, pid: number, startedAt: string, ready: Promise<void>): Promise<void> {
+    const { id } = container;
+    const existing = this.oomMonitors.get(id);
+    if (existing) {return existing.then(() => undefined);}
+    const monitor = (async () => {
+      const path = await findContainerOomEventPath(pid, id, container.bundlePath);
+      if (!path) {return undefined;}
+      let reported = false;
+      const report = (): void => {
+        if (reported) {return;}
+        reported = true;
+        void ready.then(() => this.recordContainerOom(id, startedAt)).catch(() => undefined);
+      };
+      const kernel = await monitorOomEvents(path, report);
+      const unit = basename(dirname(path));
+      const parent = basename(dirname(dirname(path)));
+      const slice = path.endsWith('/memory.events') && retainedOomSlice(parent + ':docker:' + id, id);
+      const retained = slice ? await monitorOomEvents(join(dirname(dirname(path)), 'memory.events'), report) : undefined;
+      const scope = !retained && unit.endsWith('.scope') ? await this.systemdOom.open(unit) : undefined;
+      const check = async (final = false): Promise<boolean> => {
+        const killed = await kernel.check() || await retained?.check() || await scope?.check(final) || false;
+        if (killed) {report();}
+        return killed;
+      };
+      const timer = scope ? setInterval(() => {void check().catch(() => undefined);}, 5_000) : undefined;
+      timer?.unref();
+      return { check, close: () => {kernel.close(); retained?.close(); scope?.close(); if (timer) {clearInterval(timer);}} };
+    })().catch(() => undefined);
+    this.oomMonitors.set(id, monitor);
+    return monitor.then(() => undefined);
+  }
+
+  private async prepareOomSlice(container: StoredContainer): Promise<void> {
+    const group = await buildCgroupsPath(container.hostConfig, container.id);
+    if (!group.includes(':')) {return;}
+    const path = join(container.bundlePath, 'config.json');
+    let content: string;
+    try {content = await readFile(path, 'utf8');}
+    catch (error) {if (isMissingFile(error)) {return;} throw error;}
+    const spec: unknown = JSON.parse(content);
+    if (!isRecord(spec) || !isRecord(spec.linux)) {throw new Error('Missing Linux configuration');}
+    await this.releaseOomSlice(container);
+    const prepared = await this.systemdOom.prepare(group, container.id);
+    try {
+      if (spec.linux.cgroupsPath === prepared) {return;}
+      const temporary = path + '.tmp-' + randomUUID();
+      try {
+        await writeFile(temporary, serializeOciSpec({ ...spec, linux: { ...spec.linux, cgroupsPath: prepared } }),
+          { flag: 'wx', mode: 0o600 });
+        await rename(temporary, path);
+      } finally {await rm(temporary, { force: true });}
+    } catch (error) {
+      const slice = retainedOomSlice(prepared, container.id);
+      if (slice) {await this.systemdOom.release(slice);}
+      throw error;
+    }
+  }
+
+  private async releaseOomSlice(container: StoredContainer): Promise<void> {
+    try {
+      const spec: unknown = JSON.parse(await readFile(join(container.bundlePath, 'config.json'), 'utf8'));
+      if (!isRecord(spec) || !isRecord(spec.linux) || typeof spec.linux.cgroupsPath !== 'string') {return;}
+      const slice = retainedOomSlice(spec.linux.cgroupsPath, container.id);
+      if (slice) {await this.systemdOom.release(slice);}
+    } catch { /* The bundle may already have been removed. */ }
+  }
+
+  private async recordContainerOom(id: string, startedAt: string): Promise<void> {
+    let changed = false;
+    const container = await this.containers.update(id, (current) => {
+      if (current.state.startedAt !== startedAt || current.state.oomKilled) {return current;}
+      changed = true;
+      return { ...current, state: { ...current.state, oomKilled: true } };
+    });
+    if (changed) {this.onContainerOom?.(container);}
+  }
+
   private async handleExit(id: string, code: number | null, signal: NodeJS.Signals | null, startedAt?: string): Promise<void> {
     const childRun = this.children.get(id);
     this.children.delete(id);
@@ -796,6 +925,14 @@ export class RuncRuntime {
         await rm(childRun.consolePaths.directory, { recursive: true, force: true });
       }
       const container = await this.containers.get(id);
+      const monitor = await this.oomMonitors.get(id);
+      this.oomMonitors.delete(id);
+      if (monitor) {
+        const killed = await monitor.check(true);
+        monitor.close();
+        if (killed) {await this.recordContainerOom(id, startedAt ?? container.state.startedAt).catch(() => undefined);}
+      }
+      await this.releaseOomSlice(container);
       const exitCode = code ?? signalExitCode(signal);
       const elapsed = Date.now() - Date.parse(startedAt ?? container.state.startedAt);
       if (elapsed >= 10_000) {this.restartTimeouts.delete(id);}
@@ -830,7 +967,7 @@ export class RuncRuntime {
       }
     } catch {
       // The container may have been removed while its runtime process was exiting.
-    }
+    } finally {await this.publishedPorts.release(id);}
   }
 
   private async restartAfterDelay(id: string, timeout: number, exitCode: number, controller: AbortController): Promise<void> {
@@ -871,7 +1008,7 @@ export class RuncRuntime {
       child.once('close', (code) => {
         const message = Buffer.concat(stderr).toString('utf8').trim();
         if (code === 0) {resolveResult(Buffer.concat(stdout).toString('utf8'));}
-        else {reject(new ImageEngineError(500, message || 'OCI runtime command failed with exit code ' + code));}
+        else {reject(new ImageEngineError(500, runtimeErrorMessage(message) || 'OCI runtime command failed with exit code ' + code));}
       });
     });
   }
@@ -900,6 +1037,16 @@ async function runtimeFailureMessage(path: string): Promise<string | undefined> 
   return undefined;
 }
 
+function runtimeErrorMessage(message: string): string {
+  for (const line of message.split('\n').reverse()) {
+    try {
+      const entry: unknown = JSON.parse(line);
+      if (isRecord(entry) && typeof entry.msg === 'string' && entry.level === 'error') {return entry.msg;}
+    } catch { /* Keep looking for a runtime message. */ }
+  }
+  return message;
+}
+
 async function runtimeState(binary: string, root: string, id: string): Promise<Readonly<{ status: 'created' | 'running' | 'paused' | 'stopped'; pid: number }>> {
   const output = await runCommand(binary, ['--root', root, 'state', id]);
   const parsed: unknown = JSON.parse(output);
@@ -923,7 +1070,7 @@ function runCommand(binary: string, args: readonly string[]): Promise<string> {
     child.once('error', (error) => reject(new ImageEngineError(500, 'Could not execute OCI runtime: ' + error.message, { cause: error })));
     child.once('close', (code) => code === 0
       ? resolveResult(Buffer.concat(stdout).toString('utf8'))
-      : reject(new ImageEngineError(500, Buffer.concat(stderr).toString('utf8').trim() || 'OCI runtime command failed')));
+      : reject(new ImageEngineError(500, runtimeErrorMessage(Buffer.concat(stderr).toString('utf8').trim()) || 'OCI runtime command failed')));
   });
 }
 
@@ -1102,6 +1249,8 @@ function buildMounts(container: StoredContainer, ipcShmSource?: string): readonl
     (process.getuid?.() ?? 0) !== 0 && container.network.mode === 'host'
       ? { destination: '/sys', type: 'bind', source: '/sys', options: ['rbind', 'rprivate', 'nosuid', 'noexec', 'nodev', 'ro', 'rro'] }
       : { destination: '/sys', type: 'sysfs', source: 'sysfs', options: ['nosuid', 'noexec', 'nodev', ...(privileged ? [] : ['ro'])] },
+    { destination: '/sys/fs/cgroup', type: 'cgroup', source: 'cgroup',
+      options: ['nosuid', 'noexec', 'nodev', 'relatime', ...(privileged ? [] : ['ro'])] },
     { destination: '/dev/mqueue', type: 'mqueue', source: 'mqueue', options: ['nosuid', 'noexec', 'nodev'] },
   ];
   const mounts = defaultMounts.filter((mount) => {
@@ -1169,7 +1318,9 @@ async function buildLinuxResources(
   const memory: Record<string, unknown> = {};
   copyNumber(hostConfig, memory, 'Memory', 'limit', includeZeroFields);
   copyNumber(hostConfig, memory, 'MemoryReservation', 'reservation', includeZeroFields);
-  copyNumber(hostConfig, memory, 'MemorySwap', 'swap', includeZeroFields);
+  if (hostConfig.Memory !== 0 || hostConfig.MemorySwap !== -1 || includeZeroFields.has('MemorySwap')) {
+    copyNumber(hostConfig, memory, 'MemorySwap', 'swap', includeZeroFields);
+  }
   const swappiness = hostConfig.MemorySwappiness;
   if (typeof swappiness === 'number' && Number.isSafeInteger(swappiness) && swappiness >= 0 && swappiness <= 100) {
     memory.swappiness = swappiness;
@@ -1411,14 +1562,7 @@ function copyBoolean(source: Record<string, unknown>, target: Record<string, unk
 }
 
 function defaultCapabilities(privileged: boolean, hostConfig: Record<string, unknown>): Record<string, readonly string[]> {
-  const allCapabilities = [
-    'CAP_AUDIT_CONTROL', 'CAP_AUDIT_READ', 'CAP_AUDIT_WRITE', 'CAP_BLOCK_SUSPEND', 'CAP_BPF', 'CAP_CHECKPOINT_RESTORE',
-    'CAP_CHOWN', 'CAP_DAC_OVERRIDE', 'CAP_DAC_READ_SEARCH', 'CAP_FOWNER', 'CAP_FSETID', 'CAP_IPC_LOCK', 'CAP_IPC_OWNER',
-    'CAP_KILL', 'CAP_LEASE', 'CAP_LINUX_IMMUTABLE', 'CAP_MAC_ADMIN', 'CAP_MAC_OVERRIDE', 'CAP_MKNOD', 'CAP_NET_ADMIN',
-    'CAP_NET_BIND_SERVICE', 'CAP_NET_BROADCAST', 'CAP_NET_RAW', 'CAP_PERFMON', 'CAP_SETGID', 'CAP_SETFCAP', 'CAP_SETPCAP',
-    'CAP_SETUID', 'CAP_SYS_ADMIN', 'CAP_SYS_BOOT', 'CAP_SYS_CHROOT', 'CAP_SYS_MODULE', 'CAP_SYS_NICE', 'CAP_SYS_PACCT',
-    'CAP_SYS_PTRACE', 'CAP_SYS_RAWIO', 'CAP_SYS_RESOURCE', 'CAP_SYS_TIME', 'CAP_SYS_TTY_CONFIG', 'CAP_SYSLOG', 'CAP_WAKE_ALARM',
-  ];
+  const allCapabilities = linuxCapabilities;
   const defaults = privileged ? allCapabilities : [
     'CAP_CHOWN', 'CAP_DAC_OVERRIDE', 'CAP_FOWNER', 'CAP_FSETID', 'CAP_KILL', 'CAP_SETGID', 'CAP_SETUID', 'CAP_SETPCAP',
     'CAP_NET_BIND_SERVICE', 'CAP_NET_RAW', 'CAP_SYS_CHROOT', 'CAP_MKNOD', 'CAP_AUDIT_WRITE', 'CAP_SETFCAP',
@@ -1480,7 +1624,7 @@ function resolveAdditionalGroups(rawGroupAdd: unknown, groupFile: string, userNa
   return [...gids];
 }
 
-function buildRlimits(hostConfig: Record<string, unknown>): readonly Record<string, unknown>[] {
+export function buildRlimits(hostConfig: Record<string, unknown>): readonly Record<string, unknown>[] {
   const supported = new Set([
     'AS', 'CORE', 'CPU', 'DATA', 'FSIZE', 'LOCKS', 'MEMLOCK', 'MSGQUEUE', 'NICE', 'NOFILE', 'NPROC',
     'RSS', 'RTPRIO', 'RTTIME', 'SIGPENDING', 'STACK',
@@ -1524,13 +1668,6 @@ function serializeOciSpec(value: unknown): string {
   }, 2);
   if (json === undefined) {throw new ImageEngineError(500, 'Could not serialize the OCI runtime configuration');}
   return json.replaceAll(JSON.stringify(OCI_RLIMIT_INFINITY_TOKEN), OCI_RLIMIT_INFINITY_VALUE);
-}
-
-function mergeEnvironment(imageValues: readonly string[], containerValues: readonly string[]): readonly string[] {
-  const values = new Map<string, string>();
-  for (const entry of imageValues) {setEnvironment(values, entry);}
-  for (const entry of containerValues) {setEnvironment(values, entry);}
-  return [...values].map(([key, value]) => key + '=' + value);
 }
 
 async function legacyLinkEnvironment(containers: ContainerStore, container: StoredContainer): Promise<readonly string[]> {
@@ -1601,13 +1738,6 @@ async function legacyLinkEnvironment(containers: ContainerStore, container: Stor
   return result;
 }
 
-function setEnvironment(values: Map<string, string>, entry: string): void {
-  const separator = entry.indexOf('=');
-  const key = separator < 0 ? entry : entry.slice(0, separator);
-  if (!key) {return;}
-  if (separator < 0) {values.delete(key);}
-  else {values.set(key, entry.slice(separator + 1));}
-}
 
 export function normalizeSignal(signal: string): string {
   const normalized = signal.toUpperCase().replace(/^SIG/, '');
@@ -1640,11 +1770,6 @@ function signalNumber(signal: string): number {
 
 export function isKillSignal(signal: string): boolean {
   return signalNumber(normalizeSignal(signal)) === osConstants.signals.SIGKILL;
-}
-
-function normalizeCapability(value: string): string {
-  const normalized = value.toUpperCase();
-  return normalized.startsWith('CAP_') ? normalized : 'CAP_' + normalized;
 }
 
 function defaultSeccompProfile(): Readonly<Record<string, unknown>> {

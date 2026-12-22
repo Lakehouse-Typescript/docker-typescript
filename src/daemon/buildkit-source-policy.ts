@@ -1,5 +1,7 @@
 import { RE2 } from 're2-wasm';
 import { parseImageReference } from '../images/reference.js';
+import { SourcePolicyError } from '../error-definitions.js';
+
 
 export type SourcePolicy = {
   version?: number;
@@ -19,9 +21,7 @@ export async function evaluateSource(policy: SourcePolicies | undefined, evaluat
   return evaluator ? await evaluator(source, platform) : applySourcePolicy(policy, source);
 }
 
-export class SourcePolicyError extends Error {
-  constructor(readonly status: number, message: string) {super(message);}
-}
+export { SourcePolicyError } from '../error-definitions.js';
 
 function invalid(message: string): never {throw new SourcePolicyError(3, 'Invalid source policy: ' + message);}
 

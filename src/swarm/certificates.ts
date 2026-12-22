@@ -67,7 +67,7 @@ export async function createCertificateSigningRequest(): Promise<Readonly<{ csr:
   const request = await Pkcs10CertificateRequestGenerator.create({
     name: 'CN=swarm-node',
     signingAlgorithm: { name: 'ECDSA', hash: 'SHA-256' },
-    keys,
+    keys: keys as unknown as CryptoKeyPair,
   }, peculiarCrypto);
   const privateKey = await webcrypto.subtle.exportKey('pkcs8', keys.privateKey);
   return {
@@ -97,7 +97,7 @@ async function signNodeCertificate(
   const ca = new X509Certificate(rootCACertificate);
   const signingKey = await webcrypto.subtle.importKey(
     'pkcs8',
-    privateKeyDer(rootCAPrivateKey),
+    new Uint8Array(privateKeyDer(rootCAPrivateKey)),
     { name: 'ECDSA', namedCurve: 'P-256' },
     false,
     ['sign'],
@@ -110,7 +110,7 @@ async function signNodeCertificate(
     subject: 'CN=' + escapeName(nodeId) + ', OU=swarm-' + role + ', O=' + escapeName(clusterId),
     issuer: ca.subject,
     publicKey,
-    signingKey,
+    signingKey: signingKey as unknown as CryptoKey,
     signingAlgorithm: { name: 'ECDSA', hash: 'SHA-256' },
     notBefore: new Date(now - 60_000),
     notAfter: new Date(now + 90 * 24 * 60 * 60 * 1000),

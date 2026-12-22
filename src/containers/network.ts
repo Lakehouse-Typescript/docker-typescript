@@ -107,7 +107,7 @@ export class NetworkManager {
     const network = await this.findNetwork(reference);
     return this.withWriteLock(async () => {
       const leases = await this.readLeases(network.id);
-      const currentAddresses = (await this.containers.list())
+      const currentAddresses = (await this.containers.listForNetwork?.(network.id) ?? await this.containers.list())
         .flatMap((container) => networkAttachments(container.network, container.id))
         .filter((endpoint) => endpoint.networkId === network.id)
         .flatMap(endpointIPAMAddresses);
@@ -781,7 +781,7 @@ export class NetworkManager {
     const pluginSocketPath = pluginClient?.socketPathForCapability(network.driver, 'networkdriver');
     return this.withWriteLock(async () => {
       const leases = await this.readLeases(network.id);
-      const currentAddresses = (await this.containers.list())
+      const currentAddresses = (await this.containers.listForNetwork?.(network.id) ?? await this.containers.list())
         .flatMap((container) => networkAttachments(container.network, container.id))
         .filter((endpoint) => endpoint.networkId === network.id)
         .flatMap(endpointIPAMAddresses);

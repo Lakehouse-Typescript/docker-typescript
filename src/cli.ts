@@ -2,6 +2,7 @@
 import { startEngine } from './daemon/server.js';
 import { ENGINE_API_VERSION, MIN_ENGINE_API_VERSION } from './engine/api-version.js';
 import { parseArguments } from './cli-options.js';
+import { bridgeNetworkingWarning } from './daemon/host-tools.js';
 
 async function main(arguments_: readonly string[]): Promise<void> {
   const options = parseArguments(arguments_);
@@ -15,6 +16,10 @@ async function main(arguments_: readonly string[]): Promise<void> {
   }
   const config = options.config;
 
+  if (process.platform === 'linux') {
+    const warning = await bridgeNetworkingWarning();
+    if (warning) {process.stderr.write('dockerd-ts: ' + warning + '\n');}
+  }
   const engine = await startEngine(config);
   let stopping = false;
   const shutdown = (): void => {
@@ -55,6 +60,7 @@ function printHelp(): void {
     '      --insecure-registry <host>             Allow an HTTP registry endpoint',
     '      --cdi-spec-dir <path>                  Add a CDI specification directory',
     '      --runc-binary <path>                    OCI runtime executable',
+    '      --init-path <path>                     Container init executable',
     '      --log-driver <name>                     Default container logging driver',
     '      --log-opt <key=value>                   Default logging option',
     '      --containerd-address <path>             Use a containerd native snapshotter',

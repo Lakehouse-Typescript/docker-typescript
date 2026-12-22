@@ -1,3 +1,4 @@
+import { ApiVersionError } from '../error-definitions.js';
 export const ENGINE_API_VERSION = '1.57' as const;
 export const MIN_ENGINE_API_VERSION = '1.40' as const;
 
@@ -9,15 +10,7 @@ export type ParsedApiVersion = Readonly<{
   text: EngineApiVersion;
 }>;
 
-export class ApiVersionError extends Error {
-  readonly requestedVersion: string;
-
-  constructor(requestedVersion: string) {
-    super('Unsupported Engine API version: ' + requestedVersion);
-    this.name = 'ApiVersionError';
-    this.requestedVersion = requestedVersion;
-  }
-}
+export { ApiVersionError } from '../error-definitions.js';
 
 export function parseApiVersion(value: string): ParsedApiVersion {
   const match = /^(0|[1-9]\d*)\.(0|[1-9]\d*)$/.exec(value);

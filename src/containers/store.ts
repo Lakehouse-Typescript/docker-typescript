@@ -1,21 +1,34 @@
 import { randomBytes, randomUUID } from 'node:crypto';
-import { mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { mkdir, open, readFile, readdir, rename, rm } from 'node:fs/promises';
+import { basename, dirname, join } from 'node:path';
 import { ImageEngineError } from '../images/errors.js';
+import { MetadataDirectory, PrefixIndex } from '../storage/metadata-directory.js';
 import { type JsonObject, type StoredContainer } from './types.js';
 
 const containerNamePattern = /^\/?[A-Za-z0-9][A-Za-z0-9_.-]+$/;
+class InvalidContainerMetadataError extends ImageEngineError {}
 
 export class ContainerStore {
   readonly containersDirectory: string;
   readonly bundlesDirectory: string;
   readonly rootfsDirectory: string;
+  private readonly quarantineDirectory: string;
   private writeQueue: Promise<void> = Promise.resolve();
+  private readonly records: MetadataDirectory<StoredContainer>;
+  private view: Readonly<{
+    source: ReadonlyMap<string, StoredContainer>;
+    sorted: readonly StoredContainer[];
+    names: ReadonlyMap<string, readonly StoredContainer[]>;
+    ids: PrefixIndex<StoredContainer>;
+  }> | undefined;
 
   constructor(readonly dataRoot: string) {
     this.containersDirectory = join(dataRoot, 'containers', 'records');
     this.bundlesDirectory = join(dataRoot, 'containers', 'bundles');
     this.rootfsDirectory = join(dataRoot, 'containers', 'rootfs');
+    this.quarantineDirectory = join(dataRoot, 'containers', 'quarantine');
+    this.records = new MetadataDirectory(this.containersDirectory, (path) => this.readRecord(path),
+      (error, path) => this.skipUnreadableRecord(error, path));
   }
 
   async initialize(): Promise<void> {
@@ -27,28 +40,41 @@ export class ContainerStore {
   }
 
   async list(): Promise<readonly StoredContainer[]> {
-    const entries = await readdir(this.containersDirectory, { withFileTypes: true });
-    const containers: StoredContainer[] = [];
-    for (const entry of entries) {
-      if (entry.isFile() && entry.name.endsWith('.json')) {
-        try {containers.push(await this.readRecord(join(this.containersDirectory, entry.name)));}
-        catch (error) {
-          if (error instanceof ImageEngineError && (error.cause as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') {continue;}
-          throw error;
-        }
-      }
+    return structuredClone((await this.containerView()).sorted);
+  }
+
+  async listActive(include: readonly string[] = []): Promise<readonly StoredContainer[]> {
+    const ids = new Set(include);
+    const records = (await this.records.records()).values();
+    return structuredClone([...records].filter((container) => container.state.running || ids.has(container.id))
+      .sort((left, right) => right.createdAt.localeCompare(left.createdAt)));
+  }
+
+  async listForNetwork(networkId: string): Promise<readonly StoredContainer[]> {
+    const records = (await this.records.records()).values();
+    return structuredClone([...records].filter(({ network }) => network.networkId === networkId
+      || network.secondaryEndpoints?.some((endpoint) => endpoint.networkId === networkId)));
+  }
+
+  async imageUsageCounts(): Promise<ReadonlyMap<string, number>> {
+    const counts = new Map<string, number>();
+    for (const container of (await this.containerView()).sorted) {
+      counts.set(container.imageId, (counts.get(container.imageId) ?? 0) + 1);
     }
-    return containers.sort((left, right) => right.createdAt.localeCompare(left.createdAt));
+    return counts;
   }
 
   async get(reference: string): Promise<StoredContainer> {
     const normalized = reference.trim().replace(/^\//, '');
     if (!normalized) {throw new ImageEngineError(404, 'No such container: ' + reference);}
-    const containers = await this.list();
-    const matches = containers.filter((container) => container.id.startsWith(normalized)
-      || container.name === normalized || '/' + container.name === reference);
-    if (matches.length === 1) {return matches[0]!;}
-    if (matches.length > 1) {throw new ImageEngineError(409, 'Container identifier is ambiguous: ' + reference);}
+    const view = await this.containerView();
+    const ids = view.ids.matches(normalized);
+    const exactId = ids.find((container) => container.id === normalized);
+    if (exactId) {return structuredClone(exactId);}
+    const names = view.names.get(normalized) ?? [];
+    const matches = new Set(names.length ? names : reference.startsWith('/') ? [] : ids);
+    if (matches.size === 1) {return structuredClone(matches.values().next().value!);}
+    if (matches.size > 1) {throw new ImageEngineError(409, 'Container identifier is ambiguous: ' + reference);}
     throw new ImageEngineError(404, 'No such container: ' + reference);
   }
 
@@ -57,7 +83,7 @@ export class ContainerStore {
       throw new ImageEngineError(400, 'Invalid container name: ' + name);
     }
     const normalized = name.replace(/^\//, '');
-    if ((await this.list()).some((container) => container.name === normalized)) {
+    if ((await this.containerView()).names.has(normalized)) {
       throw new ImageEngineError(409, 'Conflict. The container name ' + normalized + ' is already in use');
     }
   }
@@ -84,8 +110,7 @@ export class ContainerStore {
 
   async create(container: Omit<StoredContainer, 'id'> & Readonly<{ id?: string }>): Promise<StoredContainer> {
     return this.withWriteLock(async () => {
-      const current = await this.list();
-      if (current.some((item) => item.name === container.name)) {
+      if ((await this.containerView()).names.has(container.name)) {
         throw new ImageEngineError(409, 'Conflict. The container name ' + container.name + ' is already in use');
       }
       const record: StoredContainer = { ...container, id: container.id ?? this.createId() };
@@ -97,9 +122,30 @@ export class ContainerStore {
   async remove(reference: string): Promise<StoredContainer> {
     return this.withWriteLock(async () => {
       const container = await this.get(reference);
-      await rm(this.recordPath(container.id), { force: true });
+      const path = this.recordPath(container.id);
+      const snapshot = await this.records.beginChange();
+      try {
+        await rm(path, { force: true });
+        await syncDirectory(this.containersDirectory);
+        if (snapshot) {await this.records.finishChange(snapshot, basename(path));}
+      } finally {if (snapshot) {this.records.endChange(snapshot);}}
       return container;
     });
+  }
+
+  async retainedIds(): Promise<ReadonlySet<string>> {
+    const ids = new Set((await this.list()).map((container) => container.id));
+    // Preserve associated resources while a damaged or unreadable record is awaiting repair.
+    for (const directory of [this.containersDirectory, this.quarantineDirectory]) {
+      const names = await readdir(directory).catch((error: NodeJS.ErrnoException) => {
+        if (error.code === 'ENOENT') {return [] as string[];} throw error;
+      });
+      for (const name of names) {
+        const match = /^([a-f0-9]{64})\.json(?:\.[a-f0-9-]{36})?$/.exec(name);
+        if (match) {ids.add(match[1]!);}
+      }
+    }
+    return ids;
   }
 
   async rename(reference: string, name: string): Promise<StoredContainer> {
@@ -107,7 +153,7 @@ export class ContainerStore {
     const normalized = name.replace(/^\//, '');
     return this.withWriteLock(async () => {
       const current = await this.get(reference);
-      if ((await this.list()).some((container) => container.name === normalized && container.id !== current.id)) {
+      if ((await this.containerView()).names.get(normalized)?.some((container) => container.id !== current.id)) {
         throw new ImageEngineError(409, 'Conflict. The container name ' + normalized + ' is already in use');
       }
       const updated = { ...current, name: normalized };
@@ -120,32 +166,75 @@ export class ContainerStore {
     return join(this.containersDirectory, id + '.json');
   }
 
+  private async containerView(): Promise<NonNullable<ContainerStore['view']>> {
+    const source = await this.records.records();
+    if (this.view?.source === source) {return this.view;}
+    const sorted = [...source.values()].sort((left, right) => right.createdAt.localeCompare(left.createdAt));
+    const names = new Map<string, StoredContainer[]>();
+    for (const container of sorted) {
+      const matches = names.get(container.name) ?? [];
+      matches.push(container);
+      names.set(container.name, matches);
+    }
+    return this.view = { source, sorted, names, ids: new PrefixIndex(sorted, (container) => container.id) };
+  }
+
   private async writeRecord(container: StoredContainer): Promise<void> {
     const path = this.recordPath(container.id);
     const temp = path + '.tmp-' + process.pid + '-' + randomUUID();
-    await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+    const snapshot = await this.records.beginChange();
     try {
-      await writeFile(temp, JSON.stringify(container), { flag: 'wx', mode: 0o600 });
-      await rename(temp, path);
-    } finally {
-      await rm(temp, { force: true });
-    }
+      await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+      let content: string;
+      try {
+        content = JSON.stringify(container);
+        parseContainerRecord(JSON.parse(content) as unknown, path);
+        const file = await open(temp, 'wx', 0o600);
+        try {await file.writeFile(content); await file.sync();}
+        finally {await file.close();}
+        await rename(temp, path);
+        await syncDirectory(this.containersDirectory);
+      } finally {await rm(temp, { force: true });}
+      if (snapshot) {
+        try {await this.records.finishChange(snapshot, basename(path), parseContainerRecord(JSON.parse(content) as unknown, path));}
+        catch {this.records.invalidate();}
+      }
+    } finally {if (snapshot) {this.records.endChange(snapshot);}}
   }
 
   private async readRecord(path: string): Promise<StoredContainer> {
-    let value: unknown;
+    let content: string;
     try {
-      value = JSON.parse(await readFile(path, 'utf8')) as unknown;
+      content = await readFile(path, 'utf8');
     } catch (error) {
       throw new ImageEngineError(500, 'Could not read container metadata: ' + errorMessage(error), { cause: error });
     }
-    if (isJsonObject(value) && value.links === undefined) {
-      value = { ...value, links: [] };
+    let value: unknown;
+    try {value = JSON.parse(content) as unknown;}
+    catch (error) {throw new InvalidContainerMetadataError(500, 'Invalid container metadata: ' + path, { cause: error });}
+    return parseContainerRecord(value, path);
+  }
+
+  private async skipUnreadableRecord(error: unknown, path: string): Promise<boolean> {
+    const code = error instanceof Error ? (error.cause as NodeJS.ErrnoException | undefined)?.code : undefined;
+    if (code === 'ENOENT') {return true;}
+    if (code === 'EACCES' || code === 'EPERM') {
+      console.error('Could not read container metadata:', path, errorMessage(error));
+      return true;
     }
-    if (!isStoredContainer(value)) {
-      throw new ImageEngineError(500, 'Container metadata has an invalid shape: ' + path);
+    if (!(error instanceof InvalidContainerMetadataError)) {return false;}
+    try {
+      await mkdir(this.quarantineDirectory, { recursive: true, mode: 0o700 });
+      const destination = join(this.quarantineDirectory, basename(path) + '.' + randomUUID());
+      await rename(path, destination);
+      await Promise.all([syncDirectory(this.containersDirectory), syncDirectory(this.quarantineDirectory)]);
+      console.error('Quarantined invalid container metadata:', destination);
+    } catch (failure) {
+      if ((failure as NodeJS.ErrnoException).code !== 'ENOENT') {
+        console.error('Could not quarantine container metadata:', path, errorMessage(failure));
+      }
     }
-    return value;
+    return true;
   }
 
   private async withWriteLock<T>(action: () => Promise<T>): Promise<T> {
@@ -158,6 +247,12 @@ export class ContainerStore {
   }
 }
 
+function parseContainerRecord(value: unknown, path: string): StoredContainer {
+  if (isJsonObject(value) && value.links === undefined) {value = { ...value, links: [] };}
+  if (!isStoredContainer(value)) {throw new InvalidContainerMetadataError(500, 'Container metadata has an invalid shape: ' + path);}
+  return value;
+}
+
 export function isJsonObject(value: unknown): value is JsonObject {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -166,7 +261,7 @@ function isStoredContainer(value: unknown): value is StoredContainer {
   if (!isJsonObject(value)) {return false;}
   return typeof value.id === 'string' && typeof value.name === 'string'
     && typeof value.createdAt === 'string' && typeof value.imageReference === 'string'
-    && typeof value.imageId === 'string' && typeof value.imageConfig === 'object' && value.imageConfig !== null
+    && typeof value.imageId === 'string' && isJsonObject(value.imageConfig)
     && typeof value.bundlePath === 'string'
     && typeof value.rootfsPath === 'string' && typeof value.stdoutPath === 'string'
     && typeof value.stderrPath === 'string' && typeof value.runtimeLogPath === 'string'
@@ -180,4 +275,9 @@ function isStoredContainer(value: unknown): value is StoredContainer {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+async function syncDirectory(path: string): Promise<void> {
+  const directory = await open(path, 'r');
+  try {await directory.sync();} finally {await directory.close();}
 }
