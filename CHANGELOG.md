@@ -4,6 +4,7 @@
 
 - Expands the Docker client and runtime APIs for container, image, network, BuildKit, and Swarm workflows.
 - Adds runtime capability reporting, log access, resource controls, and recovery behavior.
+- Keeps the daemon-reported version aligned with the npm package version.
 - Updates client and daemon guides.
 
 ## 0.1.2

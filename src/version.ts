@@ -1,1 +1,6 @@
-export const DOCKER_TYPESCRIPT_VERSION = '0.1.2';
+import { createRequire } from 'node:module';
+
+const require = createRequire(import.meta.url);
+const packageMetadata = require('../package.json') as { version: string };
+
+export const DOCKER_TYPESCRIPT_VERSION = packageMetadata.version;
