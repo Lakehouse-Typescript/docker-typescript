@@ -67,9 +67,16 @@ function completeLogLines(data: Buffer): number | undefined {
 export function encodeJsonLogBatch(stream: ContainerLogStream, data: Buffer, time: number,
   attributes: Readonly<Record<string, string>>): Buffer | undefined {
   if (completeLogLines(data) === undefined || !isUtf8(data)) {return undefined;}
-  const lines = data.toString('utf8').split('\n');
+  const text = data.toString('utf8');
   const suffix = ',"stream":"' + (stream === 1 ? 'stdout' : 'stderr') + '","time":"' + new Date(time).toISOString() + '"'
     + (Object.keys(attributes).length ? ',"attrs":' + JSON.stringify(attributes) : '') + '}\n';
+  // For plain lines only the terminating newline needs JSON escaping.
+  if (!/[\x00-\x09\x0b-\x1f"\\]/u.test(text)) {
+    const prefix = '{"log":"';
+    const end = '\\n"' + suffix;
+    return Buffer.from(prefix + text.slice(0, -1).split('\n').join(end + prefix) + end);
+  }
+  const lines = text.split('\n');
   let output = '';
   for (let index = 0; index < lines.length - 1; index++) {
     output += '{"log":' + JSON.stringify(lines[index]! + '\n') + suffix;

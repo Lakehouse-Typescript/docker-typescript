@@ -84,6 +84,25 @@ with a memory limit when creating a container or independently during an update.
 For a new container, the default combined memory and swap limit is twice the
 memory limit when swap controls are available.
 
+## Container security defaults
+
+Containers start with a seccomp profile and with `no-new-privileges` enabled. Docker leaves
+`no-new-privileges` off, so programs that gain privileges through setuid binaries, such as `sudo`, need it
+turned off here:
+
+```sh
+docker run --security-opt no-new-privileges=false example
+```
+
+The daemon also accepts `seccomp=unconfined`, `seccomp=<profile.json>`, `apparmor=<profile>`,
+`writable-cgroups=true`, and `label=disable`. The older `name:value` form also works. It rejects unknown options and SELinux labels.
+
+A rootless daemon maps only its own user into containers, so container processes run as UID 0. Containers and
+exec commands that select another user, for example with `--user 1000`, fail to start.
+
+`host-gateway` in `--add-host` stands for the gateway of the default bridge network. A rootless daemon keeps containers
+away from services on the host's loopback and bridge addresses, so use another address of the host to reach them.
+
 ## Native containerd snapshots
 
 Connect to a local containerd socket to use its native snapshotter for container root

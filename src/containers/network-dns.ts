@@ -203,6 +203,37 @@ export async function startContainerNetworkDns(pid: number, statePath: string, p
   throw new Error('The container DNS service did not become ready');
 }
 
+const dnsRequestPath = (pidPath: string): string => pidPath + '.request';
+
+/**
+ * Called by the network hook of a rootless container before its process starts. The hook runs in the PID
+ * namespace of the container, so the DNS service has to be started by the daemon. Waits until it answered.
+ */
+export async function requestNetworkDns(pidPath: string, timeout = 5_000): Promise<void> {
+  const requestPath = dnsRequestPath(pidPath);
+  // /proc still belongs to the host here, so this is the process ID that the daemon sees.
+  const pid = await readlink('/proc/self');
+  await writeFile(requestPath + '.tmp', pid, { mode: 0o600 });
+  await rename(requestPath + '.tmp', requestPath);
+  const deadline = Date.now() + timeout;
+  while (Date.now() < deadline && await readFile(requestPath).then(() => true, () => false)) {await delay(10);}
+  await rm(requestPath, { force: true });
+}
+
+/** Starts the DNS service for a container whose network hook asks for it. */
+export async function answerNetworkDnsRequest(statePath: string, pidPath: string, signal: AbortSignal): Promise<void> {
+  const requestPath = dnsRequestPath(pidPath);
+  while (!signal.aborted) {
+    const pid = await readPid(requestPath);
+    if (pid) {
+      try {await startContainerNetworkDns(pid, statePath, pidPath);}
+      finally {await rm(requestPath, { force: true });}
+      return;
+    }
+    await delay(10, undefined, { ref: false });
+  }
+}
+
 export async function stopContainerNetworkDns(pidPath: string): Promise<void> {
   const pid = await readPid(pidPath);
   const statePath = pidPath.replace(/\.pid$/, '.json');

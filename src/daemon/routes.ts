@@ -7,9 +7,9 @@ import { join, posix } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { ApiVersionError, assertSupportedApiVersion, compareApiVersions, ENGINE_API_VERSION, MIN_ENGINE_API_VERSION } from '../engine/api-version.js';
 import { type EngineConfig } from './config.js';
-import { filterValues, matchesLabel, matchesLabelFilters } from '../engine/filters.js';
+import { assertSupportedFilters, filterValues, matchesLabel, matchesLabelFilters, parseUntilFilter } from '../engine/filters.js';
 import { type EngineState } from './state.js';
-import { ImageEngineError } from '../images/errors.js';
+import { BuildCommandError, ImageEngineError } from '../images/errors.js';
 import { imageReferenceDigest, imageReferenceTag, InvalidImageReferenceError, normalizeDigest, parseImageReference } from '../images/reference.js';
 import { decodeRegistryAuthHeader } from '../images/registry-auth.js';
 import { pullImage } from '../images/pull.js';
@@ -608,7 +608,7 @@ async function handleRequest(
     await swarm.inspectService(reference);
     const tasks = await swarm.listTasks({ service: [reference] });
     const containerIds = tasks.map(taskContainerIdFromApi).filter((id): id is string => id !== undefined);
-    await sendSwarmLogs(response, request, containers, containerIds, requestUrl.searchParams);
+    await sendSwarmLogs(response, request, containers, containerIds, requestUrl.searchParams, apiVersion);
     return;
   }
 
@@ -679,7 +679,7 @@ async function handleRequest(
     const reference = decodePathParameter(taskLogsMatch[1]);
     const task = await swarm.inspectTask(reference);
     const containerId = taskContainerIdFromApi(task);
-    await sendSwarmLogs(response, request, containers, containerId ? [containerId] : [], requestUrl.searchParams);
+    await sendSwarmLogs(response, request, containers, containerId ? [containerId] : [], requestUrl.searchParams, apiVersion);
     return;
   }
 
@@ -973,6 +973,7 @@ async function handleRequest(
 
   const containerLogsMatch = /^\/containers\/(.+)\/logs$/.exec(path);
   if (request.method === 'GET' && containerLogsMatch?.[1]) {
+    const contentType = logStreamContentType(await containers.hasTerminal(decodePathParameter(containerLogsMatch[1])), apiVersion);
     const follow = parseBooleanParameter(requestUrl.searchParams.get('follow'));
     if (follow) {
       await containers.validateLogs(decodePathParameter(containerLogsMatch[1]), requestUrl.searchParams);
@@ -981,7 +982,7 @@ async function handleRequest(
       request.once('aborted', abort);
       response.once('close', abort);
       response.statusCode = 200;
-      response.setHeader('Content-Type', 'application/vnd.docker.raw-stream');
+      response.setHeader('Content-Type', contentType);
       response.setHeader('Connection', 'close');
       response.flushHeaders();
       try {
@@ -998,7 +999,7 @@ async function handleRequest(
     }
     const content = await containers.logs(decodePathParameter(containerLogsMatch[1]), requestUrl.searchParams);
     response.statusCode = 200;
-    response.setHeader('Content-Type', 'application/vnd.docker.raw-stream');
+    response.setHeader('Content-Type', contentType);
     response.end(content);
     return;
   }
@@ -2537,8 +2538,16 @@ async function sendSwarmLogs(
   containers: ContainerEngine,
   containerIds: readonly string[],
   query: URLSearchParams,
+  apiVersion: string | undefined,
 ): Promise<void> {
   const ids = [...new Set(containerIds)];
+  // Every task of a service shares one configuration, so the first available container decides the format.
+  let terminal = false;
+  for (const id of ids) {
+    try {terminal = await containers.hasTerminal(id); break;}
+    catch (error) {if (statusCodeForError(error) !== 404) {throw error;}}
+  }
+  const contentType = logStreamContentType(terminal, apiVersion);
   const follow = parseBooleanParameter(query.get('follow'));
   if (!follow) {
     const chunks: Buffer[] = [];
@@ -2547,7 +2556,7 @@ async function sendSwarmLogs(
       catch (error) {if (statusCodeForError(error) !== 404) {throw error;}}
     }
     response.statusCode = 200;
-    response.setHeader('Content-Type', 'application/vnd.docker.raw-stream');
+    response.setHeader('Content-Type', contentType);
     response.end(Buffer.concat(chunks));
     return;
   }
@@ -2556,7 +2565,7 @@ async function sendSwarmLogs(
   request.once('aborted', abort);
   response.once('close', abort);
   response.statusCode = 200;
-  response.setHeader('Content-Type', 'application/vnd.docker.raw-stream');
+  response.setHeader('Content-Type', contentType);
   response.setHeader('Connection', 'close');
   response.flushHeaders();
   try {
@@ -2804,7 +2813,7 @@ function resolveApiPath(pathname: string): Readonly<{ path: string; apiVersion?:
     assertSupportedApiVersion(requestedVersion);
   } catch (error) {
     if (error instanceof ApiVersionError) {
-      throw new RequestApiError(400, error.message);
+      throw new RequestApiError(400, unsupportedApiVersionMessage(requestedVersion));
     }
     throw error;
   }
@@ -2815,7 +2824,21 @@ function resolveApiPath(pathname: string): Readonly<{ path: string; apiVersion?:
   };
 }
 
+function unsupportedApiVersionMessage(version: string): string {
+  return compareApiVersions(version, MIN_ENGINE_API_VERSION) < 0
+    ? 'client version ' + version + ' is too old. Minimum supported API version is ' + MIN_ENGINE_API_VERSION
+      + ', please upgrade your client to a newer version'
+    : 'client version ' + version + ' is too new. Maximum supported API version is ' + ENGINE_API_VERSION;
+}
+
+/** API 1.42 introduced a separate content type for output that carries stream frame headers. */
+function logStreamContentType(terminal: boolean, apiVersion: string | undefined): string {
+  return terminal || compareApiVersions(apiVersion ?? ENGINE_API_VERSION, '1.42') < 0
+    ? 'application/vnd.docker.raw-stream' : 'application/vnd.docker.multiplexed-stream';
+}
+
 function versionInfo(config: EngineConfig): Record<string, unknown> {
+  const runtimeVersion = 'TypeScript / Node.js ' + process.versions.node;
   return {
     Platform: { Name: 'Docker TypeScript Engine' },
     Components: [
@@ -2824,7 +2847,14 @@ function versionInfo(config: EngineConfig): Record<string, unknown> {
         Version: config.serverVersion,
         Details: {
           ApiVersion: ENGINE_API_VERSION,
+          Arch: dockerArchitecture(),
+          BuildTime: config.buildTime,
+          Experimental: 'false',
+          GitCommit: config.gitCommit,
+          GoVersion: runtimeVersion,
+          KernelVersion: release(),
           MinAPIVersion: MIN_ENGINE_API_VERSION,
+          Os: platform(),
         },
       },
     ],
@@ -2832,7 +2862,7 @@ function versionInfo(config: EngineConfig): Record<string, unknown> {
     ApiVersion: ENGINE_API_VERSION,
     MinAPIVersion: MIN_ENGINE_API_VERSION,
     GitCommit: config.gitCommit,
-    GoVersion: 'TypeScript / Node.js ' + process.versions.node,
+    GoVersion: runtimeVersion,
     Os: platform(),
     Arch: dockerArchitecture(),
     KernelVersion: release(),
@@ -2946,11 +2976,12 @@ function filterImageSummaries(
   summaries: readonly ImageSummary[],
   query: URLSearchParams,
 ): readonly ImageSummary[] {
-  const filters = decodeImageFilters(query.get('filters'));
+  const filters = decodeImageFilters(query.get('filters'), ['before', 'dangling', 'label', 'label!', 'reference', 'since', 'until']);
   let result = [...summaries];
   if (!parseBooleanParameter(query.get('all'))) {
     const parentIds = new Set(summaries.map((image) => image.ParentId).filter(Boolean));
-    result = result.filter((image) => !parentIds.has(image.Id));
+    // Only untagged parents are intermediate build results. A tagged image stays visible when it has children.
+    result = result.filter((image) => !parentIds.has(image.Id) || image.RepoTags.length > 0 || image.RepoDigests.length > 0);
   }
   const dangling = filters.dangling;
   if (dangling && dangling.length > 0) {
@@ -2967,8 +2998,15 @@ function filterImageSummaries(
   }
 
   if (filters.reference?.length) {
-    result = result.filter((image) => image.RepoTags.some((tag) => filters.reference!.some((pattern) => matchesImagePattern(tag, pattern)))
-      || image.RepoDigests.some((digest) => filters.reference!.some((pattern) => matchesImagePattern(digest, pattern))));
+    const matches = (reference: string): boolean => filters.reference!.some((pattern) => matchesImagePattern(reference, pattern));
+    result = result.flatMap((image) => {
+      const RepoTags = image.RepoTags.filter(matches);
+      const RepoDigests = image.RepoDigests.filter(matches);
+      return RepoTags.length > 0 || RepoDigests.length > 0 ? [{ ...image, RepoTags, RepoDigests }] : [];
+    });
+  }
+  if (filters['label!']?.length) {
+    result = result.filter((image) => matchesLabelFilters(image.Labels, { 'label!': filters['label!']! }));
   }
   if (filters.label?.length) {
     result = result.filter((image) => filters.label!.every((label) => matchesLabel(image.Labels, label)));
@@ -3097,6 +3135,7 @@ async function imageManifestSummary(
     Available: available,
     Size: { Content: content, Total: content },
     Kind: kind,
+    ...(kind === 'attestation' ? { AttestationData: { For: descriptor.annotations?.['vnd.docker.reference.digest'] ?? '' } } : {}),
     ...(kind === 'image' ? {
       ImageData: {
         Platform: apiImagePlatform(descriptor.platform ?? fallbackPlatform),
@@ -3168,7 +3207,7 @@ function apiImageDescriptor(descriptor: OciDescriptor): Record<string, unknown> 
 
 type ImageListFilters = Readonly<Record<string, readonly string[]>>;
 
-function decodeImageFilters(value: string | null): ImageListFilters {
+function decodeImageFilters(value: string | null, supported: readonly string[]): ImageListFilters {
   if (!value) {return {};}
   let parsed: unknown;
   try {
@@ -3179,10 +3218,9 @@ function decodeImageFilters(value: string | null): ImageListFilters {
   if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
     throw new RequestApiError(400, 'filters must be a JSON object');
   }
-  const allowed = new Set(['before', 'dangling', 'label', 'label!', 'reference', 'since', 'until']);
+  assertSupportedFilters(parsed as Record<string, unknown>, supported);
   const result: Record<string, readonly string[]> = {};
   for (const [key, raw] of Object.entries(parsed)) {
-    if (!allowed.has(key)) {continue;}
     const values = filterValues(raw);
     if (!values) {
       throw new RequestApiError(400, 'filter ' + key + ' must contain string values');
@@ -3196,18 +3234,24 @@ function imageMatchesReference(image: ImageSummary, reference: string): boolean 
   if (image.Id === reference || image.Id.startsWith(reference) || image.Id.replace(/^sha256:/, '').startsWith(reference.replace(/^sha256:/, ''))) {
     return true;
   }
-  return image.RepoTags.includes(reference) || image.RepoDigests.includes(reference);
+  if (image.RepoTags.includes(reference) || image.RepoDigests.includes(reference)) {return true;}
+  try {
+    const parsed = parseImageReference(reference);
+    return !parsed.digest && image.RepoTags.includes(parsed.familiarName + ':' + (parsed.tag ?? 'latest'));
+  } catch {return false;}
 }
 
-function matchesImagePattern(value: string, pattern: string): boolean {
+/** Matches a full reference or its repository name. Like Docker, `*` and `?` stop at a slash. */
+function matchesImagePattern(reference: string, pattern: string): boolean {
   let expression = '^';
   for (const character of pattern) {
-    if (character === '*') {expression += '.*';}
-    else if (character === '?') {expression += '.';}
+    if (character === '*') {expression += '[^/]*';}
+    else if (character === '?') {expression += '[^/]';}
     else {expression += character.replace(/[|\\{}()[\]^$+?.]/g, '\\$&');}
   }
-  expression += '$';
-  return new RegExp(expression).test(value);
+  const matcher = new RegExp(expression + '$');
+  const repository = reference.replace(/@.*$/, '').replace(/:[^/:]*$/, '');
+  return matcher.test(reference) || matcher.test(repository);
 }
 
 async function handleImageCreate(
@@ -3441,7 +3485,7 @@ async function handleImageBuild(
     if (response.headersSent) {
       const message = errorMessage(error);
       if (!response.destroyed && !response.writableEnded) {
-        response.write(JSON.stringify({ error: message, errorDetail: { message, code: statusCodeForError(error) } }) + '\n');
+        response.write(JSON.stringify({ error: message, errorDetail: { message, ...(error instanceof BuildCommandError ? { code: error.exitCode } : {}) } }) + '\n');
         response.end();
       }
       return;
@@ -3780,9 +3824,9 @@ async function pruneContainers(
   containers: ContainerEngine,
   query: URLSearchParams,
 ): Promise<Readonly<{ ContainersDeleted: readonly string[]; SpaceReclaimed: number }>> {
-  const all = await containers.list(new URLSearchParams('all=1'));
-  const filters = decodeImageFilters(query.get('filters'));
-  const candidates = all.filter((item) => item.State !== 'running' && item.State !== 'paused');
+  const filters = decodeImageFilters(query.get('filters'), ['label', 'label!', 'until']);
+  const all = await containers.list(new URLSearchParams('all=1&size=1'));
+  const candidates = all.filter((item) => item.State === 'created' || item.State === 'exited' || item.State === 'dead');
   const until = filters.until?.map(parseUntilFilter);
   const deleted: string[] = [];
   let reclaimed = 0;
@@ -3794,7 +3838,12 @@ async function pruneContainers(
     const labels = typeof item.Labels === 'object' && item.Labels !== null && !Array.isArray(item.Labels)
       ? item.Labels as Record<string, unknown> : {};
     if (!matchesLabelFilters(labels, filters)) {continue;}
-    await containers.remove(id);
+    // A container that started or disappeared since the listing must not stop the others from being pruned.
+    try {await containers.remove(id);}
+    catch (error) {
+      if (error instanceof ImageEngineError && (error.statusCode === 404 || error.statusCode === 409)) {continue;}
+      throw error;
+    }
     deleted.push(id);
     if (typeof item.SizeRw === 'number') {reclaimed += item.SizeRw;}
   }
@@ -3834,7 +3883,7 @@ async function pruneImages(
   query: URLSearchParams,
   plugins: PluginEngine,
 ): Promise<Readonly<{ ImagesDeleted: readonly Record<string, string>[]; SpaceReclaimed: number }>> {
-  const filters = decodeImageFilters(query.get('filters'));
+  const filters = decodeImageFilters(query.get('filters'), ['dangling', 'label', 'label!', 'until']);
   const dangling = filters.dangling ?? [];
   const pruneAllUnused = dangling.some((value) => value === 'false' || value === '0');
   if (dangling.some((value) => !['true', 'false', '1', '0'].includes(value))) {
@@ -3865,26 +3914,6 @@ async function pruneImages(
   }
   const spaceReclaimed = await images.garbageCollectBlobs(() => plugins.referencedBlobDigests());
   return { ImagesDeleted: deleted, SpaceReclaimed: spaceReclaimed };
-}
-
-function parseUntilFilter(value: string): number {
-  if (/^\d+$/.test(value)) {
-    const timestamp = Number(value);
-    if (Number.isSafeInteger(timestamp)) {return timestamp;}
-    throw new RequestApiError(400, 'until filter must be a timestamp or duration');
-  }
-  const timestamp = Date.parse(value);
-  if (Number.isFinite(timestamp)) {return Math.floor(timestamp / 1000);}
-  const duration = /^(\d+(?:\.\d+)?(?:ns|us|µs|ms|s|m|h|d))+$/i;
-  if (!duration.test(value)) {throw new RequestApiError(400, 'until filter must be a timestamp or duration');}
-  const parts = [...value.matchAll(/(\d+(?:\.\d+)?)(ns|us|µs|ms|s|m|h|d)/gi)];
-  const milliseconds = parts.reduce((total, part) => {
-    const factor = part[2]!.toLowerCase() === 'd' ? 86_400_000 : part[2]!.toLowerCase() === 'h' ? 3_600_000
-      : part[2]!.toLowerCase() === 'm' ? 60_000 : part[2]!.toLowerCase() === 's' ? 1000
-        : part[2]!.toLowerCase() === 'ms' ? 1 : part[2]!.toLowerCase() === 'us' || part[2] === 'µs' ? 0.001 : 0.000001;
-    return total + Number(part[1]) * factor;
-  }, 0);
-  return Math.floor((Date.now() - milliseconds) / 1000);
 }
 
 function parseIntegerParameter(value: string | null, fallback: number, name: string): number {

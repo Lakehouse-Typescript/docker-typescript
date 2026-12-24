@@ -37,10 +37,9 @@ async function main(arguments_: readonly string[]): Promise<void> {
   process.once('SIGINT', shutdown);
   process.once('SIGTERM', shutdown);
 
-  const address = engine.server.address();
   process.stdout.write('Docker TypeScript Engine ' + config.serverVersion + '\n');
   process.stdout.write('API ' + MIN_ENGINE_API_VERSION + '–' + ENGINE_API_VERSION + '\n');
-  process.stdout.write('Listening on ' + (typeof address === 'string' ? address : config.host) + '\n');
+  process.stdout.write('Listening on ' + config.host + '\n');
   process.stdout.write('Data root ' + config.dataRoot + '\n');
 }
 

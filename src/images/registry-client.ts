@@ -472,7 +472,7 @@ export class RegistryClient {
     } catch {
       // Use the HTTP status text when the registry error body is not JSON.
     }
-    return new RegistryRequestError(response.status, 'Registry ' + operation + ' failed with HTTP ' + response.status + (detail ? ': ' + detail : ''));
+    return new RegistryRequestError(response.status, 'Registry ' + operation + ' failed with HTTP ' + response.status + (detail ? ': ' + detail : ''), detail);
   }
 }
 

@@ -777,15 +777,13 @@ export class ImageStore {
   async history(name: string): Promise<readonly Record<string, unknown>[]> {
     const image = await this.find(name);
     const history = image.config.history ?? [];
-    const diffIds = image.config.rootfs?.diff_ids ?? [];
     let layerIndex = 0;
     const entries: Record<string, unknown>[] = [];
     for (const item of history) {
       const emptyLayer = item.empty_layer === true;
-      const id = emptyLayer ? '<missing>' : diffIds[layerIndex++] ?? '<missing>';
-      const layer = emptyLayer ? undefined : image.manifest.layers[layerIndex - 1];
+      const layer = emptyLayer ? undefined : image.manifest.layers[layerIndex++];
       entries.push({
-        Id: id,
+        Id: '<missing>',
         Created: item.created ? createdSeconds(item.created) : 0,
         CreatedBy: item.created_by ?? '',
         Tags: [],
@@ -794,8 +792,9 @@ export class ImageStore {
       });
     }
     entries.reverse();
-    const oldest = entries.at(-1);
-    if (oldest) {oldest.Tags = image.repoTags;}
+    // Only the newest entry identifies an image. A layer digest is not an image ID that clients can inspect.
+    const newest = entries[0];
+    if (newest) {newest.Id = image.id; newest.Tags = image.repoTags;}
     return entries;
   }
 

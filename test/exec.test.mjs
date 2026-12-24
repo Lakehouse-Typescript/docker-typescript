@@ -59,14 +59,14 @@ test('Exec validates configuration and resolves image users and environment', as
   const { root, container, manager } = await fixture(t);
   await assert.rejects(manager.create({ ...container, state: { running: false } }, { Cmd: ['true'] }), { statusCode: 409 });
   await assert.rejects(manager.create({ ...container, state: { running: true, paused: true } }, { Cmd: ['true'] }), { statusCode: 409 });
-  for (const body of [null, {}, { Cmd: 'bad' }, { Cmd: ['true'], Env: ['invalid'] }, { Cmd: ['true'], Tty: 'yes' },
+  for (const body of [null, {}, { Cmd: 'bad' }, { Cmd: ['true'], Tty: 'yes' },
     { Cmd: ['true'], User: 'missing' }, { Cmd: ['true'], User: 'app:missing' }, { Cmd: ['true'], WorkingDir: 'relative' }]) {
     await assert.rejects(manager.create(container, body), { statusCode: 400 });
   }
-  const { Id } = await manager.create(container, { Cmd: ['echo', 'hello'], Env: ['A=exec'], AttachStdout: true });
+  const { Id } = await manager.create(container, { Cmd: ['echo', 'hello'], Env: ['A=exec', 'UNSET', '=ignored'], AttachStdout: true });
   const spec = JSON.parse(await readFile(join(root, 'exec', 'process', Id + '.json'), 'utf8'));
   assert.deepEqual(spec.user, { uid: 123, gid: 789, additionalGids: [] });
-  assert.deepEqual(spec.env, ['PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin', 'A=exec']);
+  assert.deepEqual(spec.env, ['PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin', 'HOSTNAME=container', 'A=exec']);
   assert.equal(spec.cwd, '/app');
   assert.deepEqual((await manager.inspect(Id)).ProcessConfig.arguments, ['hello']);
   await assert.rejects(manager.inspect('missing'), { statusCode: 404 });
@@ -417,6 +417,39 @@ test('Attached exec records signal exits with output streams disabled', async (t
   assert.equal((await manager.inspect(Id)).ExitCode, 143);
 });
 
+test('Exec reports missing and non-executable commands with the Docker exit codes', { timeout: 15000 }, async (t) => {
+  const { root, container, manager } = await fixture(t);
+  const binary = join(root, 'runtime');
+  // Like runc, the fake runtime prints its error, writes no PID file and exits with status 255.
+  await writeFile(binary, '#!' + process.execPath + '\nconst fs = require("node:fs"); const args = process.argv.slice(2);\n'
+    + 'const [command] = JSON.parse(fs.readFileSync(args[args.indexOf("--process") + 1])).args;\n'
+    + 'if (command === "prints") {fs.writeFileSync(args[args.indexOf("--pid-file") + 1], String(process.pid));}\n'
+    + 'const reason = command === "directory" ? "is a directory" : "executable file not found in $PATH";\n'
+    + 'process.stderr.write(`exec failed: unable to start container process: exec: "${command}": ${reason}\\n`);\n'
+    + 'setTimeout(() => {process.exitCode = 255;}, 30);\n');
+  await chmod(binary, 0o700);
+  let current;
+  const server = createServer((req, res) => {
+    void manager.startHttp(current, {}, req, res).catch((error) => {res.statusCode = 500; res.end(String(error));});
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  // A command that started and only printed the same text keeps its own exit status.
+  for (const [command, exitCode] of [['missing', 127], ['directory', 126], ['prints', 255]]) {
+    ({ Id: current } = await manager.create(container, { Cmd: [command], AttachStdout: true, AttachStderr: true }));
+    const response = await fetch('http://127.0.0.1:' + server.address().port, { method: 'POST' });
+    assert.match(await response.text(), /unable to start container process/);
+    assert.equal((await manager.inspect(current)).ExitCode, exitCode, command);
+  }
+  const { Id } = await manager.create(container, { Cmd: ['missing'] });
+  await assert.rejects(manager.startHttp(Id, { Detach: true }, { resume() {} }, {}),
+    { statusCode: 400, message: /^OCI runtime exec failed: exec failed: .*executable file not found/ });
+  const failed = await manager.inspect(Id);
+  assert.equal(failed.Running, false);
+  assert.equal(failed.ExitCode, 127);
+});
+
 test('Attached exec handles missing output and process ID streams', async (t) => {
   const { root, container, manager } = await fixture(t);
   const binary = join(root, 'runtime');
@@ -642,4 +675,41 @@ test('Detached exec completion does not recreate removed status files', async (t
     await writeFile(pidPath + '.release', 'done').catch(() => undefined);
     finish();
   }
+});
+
+test('Exec events cover creation, start and exit of attached and detached commands', { timeout: 15000 }, async (t) => {
+  const { root, container } = await fixture(t);
+  const events = [];
+  const manager = new ExecManager({ dataRoot: root }, { binary: join(root, 'runtime') }, async () => container,
+    (action, id, attributes) => events.push([action, id, attributes]));
+  const attached = await manager.create(container, { Cmd: ['fail', 'now'], AttachStdout: true });
+  const server = createServer((req, res) => {void manager.startHttp(attached.Id, {}, req, res);});
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  await (await fetch('http://127.0.0.1:' + server.address().port, { method: 'POST' })).text();
+  await until(() => events.length === 3);
+  assert.deepEqual(events.splice(0), [
+    ['exec_create: fail now', 'container', { execID: attached.Id }],
+    ['exec_start: fail now', 'container', { execID: attached.Id }],
+    ['exec_die', 'container', { execID: attached.Id, exitCode: '7' }],
+  ]);
+
+  const detached = await manager.create(container, { Cmd: ['fail'] });
+  await manager.startHttp(detached.Id, { Detach: true }, { resume() {} }, { writeHead() {}, setHeader() {}, end() {} });
+  assert.deepEqual(events.map(([action]) => action), ['exec_create: fail', 'exec_start: fail']);
+  await releaseDetached(root, manager, detached.Id);
+  await until(() => events.length === 3);
+  assert.deepEqual(events[2], ['exec_die', 'container', { execID: detached.Id, exitCode: '7' }]);
+});
+
+test('Privileged exec commands receive every capability', async (t) => {
+  const { root, container, manager } = await fixture(t);
+  const capabilities = async (body) => {
+    const { Id } = await manager.create(container, { Cmd: ['true'], ...body });
+    return JSON.parse(await readFile(join(root, 'exec', 'process', Id + '.json'), 'utf8')).capabilities;
+  };
+  const privileged = await capabilities({ Privileged: true });
+  for (const set of ['bounding', 'effective', 'permitted']) {assert.ok(privileged[set].includes('CAP_SYS_ADMIN'), set);}
+  assert.ok(!(await capabilities({}))?.effective?.includes('CAP_SYS_ADMIN'));
 });

@@ -71,10 +71,15 @@ test('Container listing combines lifecycle, network, port, health and image filt
   assert.deepEqual(await list({ isolation: ['hyperv'] }), []);
   assert.equal((await list({}, { limit: '1' })).length, 1);
   for (const filters of [{ health: ['bad'] }, { exited: ['bad'] }, { 'is-task': ['maybe'] },
-    { isolation: ['bad'] }, { before: ['missing'] }, { ancestor: ['missing'] }]) {
+    { isolation: ['bad'] }, { before: ['missing'] }, { status: ['stopped'] }, { typo: ['alpha'] }]) {
     await assert.rejects(list(filters), { statusCode: 400 }, JSON.stringify(filters));
   }
-  await assert.rejects(engine.list(new URLSearchParams('limit=-1')), { statusCode: 400 });
+  assert.deepEqual(await list({ ancestor: ['missing'] }), []);
+  assert.deepEqual(await list({}, { limit: '-1' }), ['alpha', 'beta', 'gamma']);
+  assert.deepEqual((await engine.list(new URLSearchParams({ filters: '{"status":["exited"]}' }))).map(({ Id }) => Id), ['beta']);
+  assert.deepEqual(await list({ exited: ['0'] }), []);
+  assert.deepEqual(await list({ name: ['^/(alpha|beta)$'] }), ['alpha', 'beta']);
+  assert.deepEqual(await list({ name: ['^alph$'] }), []);
   await assert.rejects(engine.list(new URLSearchParams('all=invalid')), { statusCode: 400 });
   await assert.rejects(engine.list(new URLSearchParams('filters=%7B')), { statusCode: 400 });
 });
@@ -93,7 +98,10 @@ test('Container listing validates filter shapes and formats status ages', async 
     [new Date(Date.now() - 121_000).toISOString(), 'Up 2 minutes'],
     [new Date(Date.now() - 7_201_000).toISOString(), 'Up 2 hours'],
     [new Date(Date.now() - 172_801_000).toISOString(), 'Up 2 days'],
-    ['invalid', 'Up 0 seconds'],
+    [new Date(Date.now() - 1_100).toISOString(), 'Up 1 second'],
+    [new Date(Date.now() - 61_000).toISOString(), 'Up About a minute'],
+    [new Date(Date.now() - 3_601_000).toISOString(), 'Up About an hour'],
+    ['invalid', 'Up Less than a second'],
   ]) {
     await store.update('alpha', (current) => ({
       ...current,

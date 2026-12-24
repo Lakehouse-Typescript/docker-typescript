@@ -10,6 +10,26 @@ import { RuncRuntime } from '../dist/containers/runtime.js';
 import { ContainerStore } from '../dist/containers/store.js';
 import { initialContainerState } from '../dist/containers/types.js';
 
+test('falls back to the original cgroup when the D-Bus socket is missing', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'docker-ts-dbus-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const address = 'unix:path=' + join(root, 'missing.sock');
+  for (const key of ['DBUS_SESSION_BUS_ADDRESS', 'DBUS_SYSTEM_BUS_ADDRESS']) {
+    const previous = process.env[key];
+    t.after(() => {
+      if (previous === undefined) {delete process.env[key];}
+      else {process.env[key] = previous;}
+    });
+    process.env[key] = address;
+  }
+  const tracker = new SystemdOomTracker();
+  t.after(() => tracker.close());
+  const id = 'a'.repeat(64);
+  const group = 'system.slice:docker:' + id;
+  assert.equal(await tracker.prepare(group, id), group);
+  assert.equal(await tracker.prepare(group, id), group);
+});
+
 test('selects only the container memory cgroup and reads kill counts', () => {
   assert.equal(containerOomEventPath({ unified: '/cg/docker-abc.scope', controllers: {} }, 'abc'), '/cg/docker-abc.scope/memory.events');
   assert.equal(containerOomEventPath({ controllers: { memory: '/cg/abc' } }, 'abc'), '/cg/abc/memory.oom_control');

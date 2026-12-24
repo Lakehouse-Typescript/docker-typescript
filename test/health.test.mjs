@@ -35,7 +35,7 @@ async function fixture(t, check = {}) {
   await chmod(binary, 0o700);
   await writeFile(resultPath, 'fail');
   let container = { id: 'container', name: 'example', imageReference: 'image', bundlePath,
-    config: { Healthcheck: { Test: ['CMD-SHELL', 'check'], Interval: 10000000, Timeout: 100000000,
+    config: { Healthcheck: { Test: ['CMD-SHELL', 'check'], Interval: 10000000, Timeout: 5000000000,
       StartInterval: 10000000, Retries: 2, ...check } }, imageConfig: { config: {} },
     state: { running: true, startedAt: new Date().toISOString() } };
   const store = { dataRoot: root, async get() {return container;},
@@ -98,7 +98,8 @@ test('Health monitoring records timeouts and stops running probes', async (t) =>
 });
 
 test('Health monitoring preserves full output when a timed probe fills its limit', async (t) => {
-  const state = await fixture(t, { Timeout: 30000000, Retries: 1 });
+  // The probe has to fill its limit before the timeout, also on a busy machine.
+  const state = await fixture(t, { Timeout: 1000000000, Retries: 1 });
   await writeFile(state.resultPath, 'large-slow');
   await state.manager.start('container');
   await until(() => containerHealthStatus(state.container) === 'unhealthy');

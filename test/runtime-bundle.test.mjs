@@ -45,6 +45,26 @@ test('Linux host configuration normalizes CPU quotas and validates resource sett
   assert.throws(() => cpuQuotaForNanoCpus(Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER), { statusCode: 400 });
 });
 
+test('OCI bundles apply security options, shared memory limits and terminal defaults', async (t) => {
+  const { bundle } = await fixture(t);
+  const ordinary = await bundle();
+  assert.equal(ordinary.process.noNewPrivileges, true);
+  assert.ok(ordinary.linux.seccomp);
+  assert.ok(ordinary.mounts.find((mount) => mount.destination === '/dev/shm').options.includes('size=67108864'));
+  assert.ok(!ordinary.process.env.some((entry) => entry.startsWith('TERM=')));
+  const relaxed = await bundle({ SecurityOpt: ['no-new-privileges=false', 'seccomp=unconfined', 'writable-cgroups=true', 'apparmor=custom'] });
+  assert.equal(relaxed.process.noNewPrivileges, false);
+  assert.equal(relaxed.process.apparmorProfile, 'custom');
+  assert.equal(relaxed.linux.seccomp, undefined);
+  assert.ok(!relaxed.mounts.find((mount) => mount.destination === '/sys/fs/cgroup').options.includes('ro'));
+  const privileged = await bundle({ Privileged: true });
+  assert.equal(privileged.process.noNewPrivileges, false);
+  assert.equal(privileged.linux.seccomp, undefined);
+  const terminal = await bundle({}, { config: { Tty: true, Hostname: 'app', User: 'app' } });
+  assert.ok(terminal.process.env.includes('TERM=xterm'));
+  await assert.rejects(bundle({ SecurityOpt: ['seccomp=missing.json'] }), { statusCode: 400 });
+});
+
 test('OCI bundles mount the cgroup filesystem with the requested access', async (t) => {
   const { root, bundle } = await fixture(t);
   const mounts = (spec) => spec.mounts.filter((mount) => mount.destination === '/sys/fs/cgroup');
@@ -76,7 +96,7 @@ test('OCI bundles include user groups, resources, mounts and network plans', asy
   assert.equal(spec.ociVersion, '1.3.0');
   assert.equal(spec.root.readonly, true);
   assert.deepEqual(spec.process.user, { uid: 123, gid: 456, additionalGids: [789, 999, 1000], umask: 18 });
-  assert.deepEqual(spec.process.env, ['PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin', 'A=container', 'B=image']);
+  assert.deepEqual(spec.process.env, ['PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin', 'HOSTNAME=app', 'A=container', 'B=image']);
   assert.deepEqual(spec.linux.resources.memory, { limit: 1048576, reservation: 524288, swap: 2097152, swappiness: 10 });
   assert.deepEqual(spec.linux.resources.cpu, { shares: 512, period: 100000, quota: 50000, cpus: '0-1' });
   assert.deepEqual(spec.linux.resources.pids, { limit: 50 });

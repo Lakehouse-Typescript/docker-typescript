@@ -13,17 +13,21 @@ import { driverLogPath, logAttributes } from './log-format.js';
 import { logSegmentsDirectory } from './log-storage.js';
 import { resolveCdiDeviceRequests } from './cdi.js';
 import { ImageEngineError } from '../images/errors.js';
+import { commandStartFailure } from './command-errors.js';
 import { removeOwnershipFile } from '../images/root-ownership.js';
 import { networkAttachments, type ContainerNetwork, type ContainerLink, type StoredContainer } from './types.js';
 import { ContainerStore } from './store.js';
+import { StartupOutput } from './startup-output.js';
 import { settleBeforeTimeout } from './timeout.js';
+import { answerNetworkDnsRequest, hasEmbeddedDns } from './network-dns.js';
 import { RootlessNamespaceManager } from './rootless-namespace.js';
 import { RootlessPortProxies } from './rootless-port-proxy.js';
-import { DEFAULT_CONTAINER_PATH, mergeEnvironment } from './environment.js';
+import { defaultEnvironment, mergeEnvironment } from './environment.js';
 import { findContainerOomEventPath, monitorOomEvents, waitForOomHook, type OomMonitor } from './oom-monitor.js';
 import { OOM_HOOK_PID, OOM_HOOK_READY } from './oom-hook.js';
 import { retainedOomSlice, SystemdOomTracker } from './systemd-oom.js';
 import { linuxCapabilities, normalizeCapability } from './capabilities.js';
+import { buildSeccomp, parseSecurityOptions } from './security-options.js';
 import { resolveInitBinary } from './init-binary.js';
 import { PublishedPorts } from './published-ports.js';
 import {
@@ -37,20 +41,14 @@ import {
 type OciSpec = Record<string, unknown>;
 const OCI_RLIMIT_INFINITY_TOKEN = '__oci_rlimit_infinity__';
 const OCI_RLIMIT_INFINITY_VALUE = '18446744073709551615';
-const DEFAULT_SHM_SIZE = 64 * 1024 * 1024;
+export const DEFAULT_SHM_SIZE = 64 * 1024 * 1024;
 const DEFAULT_CPU_PERIOD = 100_000;
-const DEFAULT_SECCOMP_SYSCALLS = [
-  'add_key', 'bpf', 'clock_adjtime', 'delete_module', 'finit_module', 'fsconfig', 'fsmount', 'fsopen', 'fspick',
-  'init_module', 'ioperm', 'iopl', 'kexec_file_load', 'kexec_load', 'keyctl', 'move_mount', 'mount',
-  'name_to_handle_at', 'open_by_handle_at', 'open_tree', 'perf_event_open', 'pivot_root', 'process_madvise',
-  'process_vm_readv', 'process_vm_writev', 'ptrace', 'reboot', 'request_key', 'setns', 'swapon', 'swapoff',
-  'syslog', 'umount', 'umount2', 'unshare', 'userfaultfd',
-];
 const DEFAULT_MASKED_PATHS = [
   '/proc/acpi', '/proc/asound', '/proc/interrupts', '/proc/kcore', '/proc/keys', '/proc/latency_stats',
   '/proc/sched_debug', '/proc/scsi', '/proc/timer_list', '/proc/timer_stats',
   '/sys/devices/virtual/powercap', '/sys/firmware',
 ];
+const TMPFS_BASE_FLAGS = new Set(['suid', 'nosuid', 'dev', 'nodev', 'exec', 'noexec', 'rw', 'ro']);
 const DEFAULT_READONLY_PATHS = ['/proc/bus', '/proc/fs', '/proc/irq', '/proc/sys', '/proc/sysrq-trigger'];
 type RuntimeOptions = Readonly<{ binary?: string; runtimeRoot?: string; cdiSpecDirs?: readonly string[]; initPath?: string }>;
 type ChildExit = Readonly<{ code: number | null; signal: NodeJS.Signals | null }>;
@@ -66,7 +64,8 @@ type ChildRun = Readonly<{
 export function normalizeLinuxHostConfig(hostConfig: Record<string, unknown>): Record<string, unknown> {
   const normalized = { ...hostConfig };
   const shmSize = normalized.ShmSize;
-  if (shmSize === undefined || shmSize === null) {normalized.ShmSize = DEFAULT_SHM_SIZE;}
+  // Docker clients send 0 for the default size. A tmpfs mounted with size=0 has no limit.
+  if (shmSize === undefined || shmSize === null || shmSize === 0) {normalized.ShmSize = DEFAULT_SHM_SIZE;}
   else if (typeof shmSize !== 'number' || !Number.isSafeInteger(shmSize) || shmSize < 0) {
     throw new ImageEngineError(400, 'HostConfig.ShmSize must be a non-negative safe integer number of bytes');
   }
@@ -106,12 +105,16 @@ export function normalizeLinuxHostConfig(hostConfig: Record<string, unknown>): R
       throw new ImageEngineError(400, 'HostConfig.' + field + ' must be a valid integer');
     }
   }
-  if (typeof normalized.NanoCpus === 'number' && normalized.NanoCpus > 0
-    && (normalized.CpuQuota === undefined || normalized.CpuQuota === null || normalized.CpuQuota === 0)) {
+  if (typeof normalized.NanoCpus === 'number' && normalized.NanoCpus > 0) {
     const period = typeof normalized.CpuPeriod === 'number' && normalized.CpuPeriod > 0
       ? normalized.CpuPeriod : DEFAULT_CPU_PERIOD;
+    const quota = cpuQuotaForNanoCpus(normalized.NanoCpus, period);
+    // Inspect reports the derived quota, so a matching value must stay valid when a container is recreated from it.
+    if (normalized.CpuQuota && normalized.CpuQuota !== quota) {
+      throw new ImageEngineError(400, 'Conflicting options: Nano CPUs and CPU Quota cannot both be set');
+    }
     normalized.CpuPeriod = period;
-    normalized.CpuQuota = cpuQuotaForNanoCpus(normalized.NanoCpus, period);
+    normalized.CpuQuota = quota;
   }
   const ipcMode = normalized.IpcMode;
   if (ipcMode === undefined || ipcMode === null || ipcMode === '') {normalized.IpcMode = 'private';}
@@ -218,6 +221,12 @@ export class RuncRuntime {
     const sysctls = buildSysctls(hostConfig, container.network);
     const cgroupsPath = await buildCgroupsPath(hostConfig, container.id);
     const annotations = buildAnnotations(hostConfig);
+    const privileged = booleanValue(hostConfig, 'Privileged', false);
+    const security = parseSecurityOptions(hostConfig.SecurityOpt);
+    const capabilities = defaultCapabilities(privileged, hostConfig);
+    const seccomp = buildSeccomp(security, privileged, capabilities.bounding ?? []);
+    const hostname = stringValue(config, 'Hostname') || container.id.slice(0, 12);
+    const terminal = booleanValue(config, 'Tty', false);
     const resolvedUser = await resolveUser(
       stringValue(config, 'User') ?? stringValue(imageConfig, 'User') ?? '',
       container.rootfsPath,
@@ -225,8 +234,8 @@ export class RuncRuntime {
     );
     const cdiAdditionalGids = [...new Set([...resolvedUser.additionalGids, ...deviceConfig.additionalGids])];
     const processConfig = {
-      terminal: booleanValue(config, 'Tty', false),
-      ...(booleanValue(config, 'Tty', false) ? { consoleSize: initialConsoleSize(hostConfig) } : {}),
+      terminal,
+      ...(terminal ? { consoleSize: initialConsoleSize(hostConfig) } : {}),
       user: {
         ...resolvedUser,
         additionalGids: cdiAdditionalGids,
@@ -234,13 +243,14 @@ export class RuncRuntime {
       },
       args: initBinary ? ['/dev/init', '--', container.path, ...container.args] : [container.path, ...container.args],
       env: mergeEnvironment(
-        ['PATH=' + DEFAULT_CONTAINER_PATH],
+        defaultEnvironment(hostname, terminal),
         [...await legacyLinkEnvironment(this.containers, container), ...stringArray(imageConfig, 'Env'),
           ...stringArray(config, 'Env'), ...deviceConfig.env],
       ),
       cwd: stringValue(config, 'WorkingDir') ?? stringValue(imageConfig, 'WorkingDir') ?? '/',
-      capabilities: defaultCapabilities(booleanValue(hostConfig, 'Privileged', false), hostConfig),
-      noNewPrivileges: !booleanValue(hostConfig, 'Privileged', false),
+      capabilities,
+      noNewPrivileges: security.noNewPrivileges ?? !privileged,
+      ...(security.appArmorProfile && security.appArmorProfile !== 'unconfined' ? { apparmorProfile: security.appArmorProfile } : {}),
       ...((process.getuid?.() ?? 0) !== 0 && numberValue(hostConfig, 'OomScoreAdj') === 0
         ? {} : { oomScoreAdj: numberValue(hostConfig, 'OomScoreAdj') }),
       rlimits: buildRlimits(hostConfig),
@@ -255,7 +265,7 @@ export class RuncRuntime {
           : { type: 'user' }]),
         ...namespaceConfig.namespaces,
       ],
-      ...(!booleanValue(hostConfig, 'Privileged', false) ? { seccomp: defaultSeccompProfile() } : {}),
+      ...(seccomp ? { seccomp } : {}),
       resources: await buildLinuxResources(hostConfig, deviceConfig.permissions),
       cgroupsPath,
       ...buildPathRestrictions(hostConfig),
@@ -278,8 +288,8 @@ export class RuncRuntime {
       process: processConfig,
       root: { path: container.snapshotter === 'containerd-native' ? await realpath(container.rootfsPath) : container.rootfsPath,
         readonly: booleanValue(hostConfig, 'ReadonlyRootfs', false) },
-      ...(!namespaceConfig.useHostUts ? { hostname: stringValue(config, 'Hostname') || container.id.slice(0, 12) } : {}),
-      mounts: mergeCdiMounts(buildMounts(container, namespaceConfig.shmSource), [...deviceConfig.mounts,
+      ...(!namespaceConfig.useHostUts ? { hostname } : {}),
+      mounts: mergeCdiMounts(buildMounts(container, namespaceConfig.shmSource, security.writableCgroups), [...deviceConfig.mounts,
         ...(initBinary ? [{ destination: '/dev/init', type: 'bind', source: initBinary, options: ['bind', 'ro', 'nosuid', 'nodev'] }] : [])]),
       linux,
     };
@@ -389,6 +399,7 @@ export class RuncRuntime {
     let consoleBridge: ChildProcess | undefined;
     let child: ChildProcess;
     let childExited: ChildRun['exited'];
+    const startupOutput = terminal ? undefined : new StartupOutput();
     try {
       await this.prepareOomSlice(container);
       await this.publishedPorts.claim(container);
@@ -425,8 +436,11 @@ export class RuncRuntime {
       childExited = waitForExit(child);
       void childExited.catch(() => undefined);
       if (!terminal) {
-        child.stdout?.pipe(logWriter.stdout);
-        child.stderr?.pipe(logWriter.stderr);
+        for (const name of ['stdout', 'stderr'] as const) {
+          const source = child[name];
+          const sink = logWriter[name];
+          if (source) {startupOutput?.add(source, (chunk) => {sink.write(chunk);}, () => {source.pipe(sink);});}
+        }
       }
     } catch (error) {
       await this.releaseOomSlice(container);
@@ -442,6 +456,7 @@ export class RuncRuntime {
     const exited = childExited.then(async (result) => {
       if (consoleBridge) {await settleBeforeTimeout(waitForChild(consoleBridge), 1_000);}
       if (consolePaths) {await stopConsoleBridge(consoleBridge, consolePaths).catch(() => undefined);}
+      await startupOutput?.decided;
       await logWriter.close().catch(() => undefined);
       return result;
     }, async (error: unknown) => {
@@ -451,8 +466,13 @@ export class RuncRuntime {
     });
     let publishStart = (): void => undefined;
     const startPublished = new Promise<void>((resolve) => {publishStart = resolve;});
-    const oomHook = new AbortController();
-    void waitForOomHook(container.bundlePath, (pid) => this.monitorContainerOom(container, pid, startedAt, startPublished), oomHook.signal)
+    const startupHooks = new AbortController();
+    if (container.network.rootlessNamespace && hasEmbeddedDns(container.network, container.id)) {
+      const runtimeFilesPath = dirname(container.pidPath);
+      void answerNetworkDnsRequest(join(runtimeFilesPath, 'network-dns.json'), join(runtimeFilesPath, 'network-dns.pid'), startupHooks.signal)
+        .catch((error: unknown) => {console.error('Container DNS service failed:', container.id, errorMessage(error));});
+    }
+    void waitForOomHook(container.bundlePath, (pid) => this.monitorContainerOom(container, pid, startedAt, startPublished), startupHooks.signal)
       .catch(() => undefined);
     const handled = exited.then(async ({ code, signal }) => {
       await startPublished;
@@ -470,8 +490,12 @@ export class RuncRuntime {
     child.unref();
 
     let pid: number;
-    try {pid = await this.waitForPid(container.pidPath, exited);}
-    catch (error) {
+    try {
+      pid = await this.waitForPid(container.pidPath, childExited);
+      startupOutput?.release();
+    } catch (error) {
+      // The runtime error is part of the start failure, so it does not belong in the container log.
+      startupOutput?.discard();
       publishStart();
       const monitor = await this.oomMonitors.get(container.id);
       this.oomMonitors.delete(container.id);
@@ -483,9 +507,16 @@ export class RuncRuntime {
       if (child.exitCode === null && child.signalCode === null) {child.kill('SIGKILL');}
       if (consolePaths) {await stopConsoleBridge(consoleBridge, consolePaths).catch(() => undefined);}
       const details = await runtimeFailureMessage(container.runtimeLogPath);
+      const failure = commandStartFailure(details ?? '');
+      if (failure) {
+        await this.containers.update(container.id, (saved) => ({
+          ...saved, state: { ...saved.state, exitCode: failure.exitCode, error: details! },
+        }));
+        throw new ImageEngineError(400, details!, { cause: error });
+      }
       if (details) {throw new ImageEngineError(500, details, { cause: error });}
       throw error;
-    } finally {oomHook.abort();}
+    } finally {startupHooks.abort();}
     await this.monitorContainerOom(container, pid, startedAt, startPublished);
     try {
       const updated = await this.containers.update(container.id, (saved) => {
@@ -804,7 +835,8 @@ export class RuncRuntime {
   }
 
   private async waitForPid(pidPath: string, exited: ChildRun['exited']): Promise<number> {
-    const deadline = Date.now() + 10_000;
+    // The runtime reports its own failures by exiting, so this only ends a start that hangs. A busy host can need many seconds.
+    const deadline = Date.now() + 60_000;
     while (Date.now() < deadline) {
       try {
         const value = Number((await readFile(pidPath, 'utf8')).trim());
@@ -951,7 +983,7 @@ export class RuncRuntime {
           exitCode,
           restartCount: (current.state.restartCount ?? 0) + (shouldRestart ? 1 : 0),
           finishedAt: new Date().toISOString(),
-          error: exitCode === 0 ? '' : 'Container process exited with code ' + exitCode,
+          error: '',
         },
       }));
       if (this.onContainerExit) {await this.onContainerExit(id).catch(() => undefined);}
@@ -1220,7 +1252,7 @@ export function cpuQuotaForNanoCpus(nanoCpus: number, period: number): number {
   return quota;
 }
 
-function buildPathRestrictions(hostConfig: Record<string, unknown>): Readonly<{ maskedPaths: readonly string[]; readonlyPaths: readonly string[] }> {
+export function buildPathRestrictions(hostConfig: Record<string, unknown>): Readonly<{ maskedPaths: readonly string[]; readonlyPaths: readonly string[] }> {
   if (booleanValue(hostConfig, 'Privileged', false)) {return { maskedPaths: [], readonlyPaths: [] };}
   return {
     maskedPaths: normalizePathList(hostConfig.MaskedPaths, 'HostConfig.MaskedPaths', DEFAULT_MASKED_PATHS),
@@ -1228,7 +1260,7 @@ function buildPathRestrictions(hostConfig: Record<string, unknown>): Readonly<{ 
   };
 }
 
-function buildMounts(container: StoredContainer, ipcShmSource?: string): readonly Record<string, unknown>[] {
+function buildMounts(container: StoredContainer, ipcShmSource?: string, writableCgroups = false): readonly Record<string, unknown>[] {
   const privileged = booleanValue(container.hostConfig, 'Privileged', false);
   const ipcMode = stringValue(container.hostConfig, 'IpcMode') ?? 'private';
   const hasCustomDevMount = container.mounts.some((mount) => mount.destination === '/dev');
@@ -1250,7 +1282,7 @@ function buildMounts(container: StoredContainer, ipcShmSource?: string): readonl
       ? { destination: '/sys', type: 'bind', source: '/sys', options: ['rbind', 'rprivate', 'nosuid', 'noexec', 'nodev', 'ro', 'rro'] }
       : { destination: '/sys', type: 'sysfs', source: 'sysfs', options: ['nosuid', 'noexec', 'nodev', ...(privileged ? [] : ['ro'])] },
     { destination: '/sys/fs/cgroup', type: 'cgroup', source: 'cgroup',
-      options: ['nosuid', 'noexec', 'nodev', 'relatime', ...(privileged ? [] : ['ro'])] },
+      options: ['nosuid', 'noexec', 'nodev', 'relatime', ...(privileged || writableCgroups ? [] : ['ro'])] },
     { destination: '/dev/mqueue', type: 'mqueue', source: 'mqueue', options: ['nosuid', 'noexec', 'nodev'] },
   ];
   const mounts = defaultMounts.filter((mount) => {
@@ -1259,11 +1291,7 @@ function buildMounts(container: StoredContainer, ipcShmSource?: string): readonl
   });
   for (const mount of container.mounts) {
     if (mount.type === 'tmpfs') {
-      const options = ['nosuid', 'nodev', mount.readWrite ? 'rw' : 'ro'];
-      const size = mount.tmpfsOptions?.size;
-      const mode = mount.tmpfsOptions?.mode;
-      if (typeof size === 'number' || typeof size === 'string') {options.push('size=' + size);}
-      if (typeof mode === 'number') {options.push('mode=' + mode.toString(8));}
+      const options = tmpfsMountOptions(mount.tmpfsOptions, mount.readWrite);
       mounts.push({ destination: mount.destination, type: 'tmpfs', source: 'tmpfs', options });
     } else {
       mounts.push({
@@ -1275,6 +1303,22 @@ function buildMounts(container: StoredContainer, ipcShmSource?: string): readonl
     }
   }
   return mounts;
+}
+
+function tmpfsMountOptions(settings: Readonly<Record<string, unknown>> = {}, readWrite: boolean): readonly string[] {
+  const enabled = (name: string): boolean => settings[name] === true;
+  const options = [
+    enabled('suid') ? 'suid' : 'nosuid',
+    enabled('dev') ? 'dev' : 'nodev',
+    enabled('exec') ? 'exec' : 'noexec',
+    readWrite && !enabled('ro') ? 'rw' : 'ro',
+  ];
+  for (const [key, value] of Object.entries(settings)) {
+    if (key === 'mode' && typeof value === 'number') {options.push('mode=' + value.toString(8));}
+    else if (typeof value === 'number' || typeof value === 'string') {options.push(key + '=' + value);}
+    else if (value === true && !TMPFS_BASE_FLAGS.has(key)) {options.push(key);}
+  }
+  return options;
 }
 
 function mergeCdiMounts(
@@ -1770,13 +1814,6 @@ function signalNumber(signal: string): number {
 
 export function isKillSignal(signal: string): boolean {
   return signalNumber(normalizeSignal(signal)) === osConstants.signals.SIGKILL;
-}
-
-function defaultSeccompProfile(): Readonly<Record<string, unknown>> {
-  return {
-    defaultAction: 'SCMP_ACT_ALLOW',
-    syscalls: [{ names: DEFAULT_SECCOMP_SYSCALLS, action: 'SCMP_ACT_ERRNO', errnoRet: 1 }],
-  };
 }
 
 function signalExitCode(signal: NodeJS.Signals | null): number {

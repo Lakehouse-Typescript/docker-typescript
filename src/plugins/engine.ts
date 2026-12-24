@@ -14,6 +14,7 @@ import { EngineEventBus } from '../engine/events.js';
 import { ImageEngineError } from '../images/errors.js';
 import { decodeRegistryAuthHeader } from '../images/registry-auth.js';
 import { digestBytes, RegistryClient } from '../images/registry-client.js';
+import { assertSupportedFilters } from '../engine/filters.js';
 import { getRegistryOrigin, imageReferenceDigest, imageReferenceTag, normalizeDigest, parseImageReference, type ParsedImageReference } from '../images/reference.js';
 import { ImageStore } from '../images/store.js';
 import { ensureRootfsDestination, prepareContainerRootfs } from '../containers/rootfs.js';
@@ -146,6 +147,7 @@ export class PluginEngine {
   }
 
   async list(filters: Readonly<Record<string, readonly string[]>> = {}): Promise<readonly PluginObject[]> {
+    assertSupportedFilters(filters, ['capability', 'enable', 'enabled']);
     let plugins = [...this.records.values()];
     const capabilityFilters = filters.capability ?? [];
     if (capabilityFilters.length > 0) {
@@ -1224,7 +1226,7 @@ function normalizeArchiveMember(value: string): string {
   return normalized;
 }
 
-function ensurePluginDestination(rootfs: string, destination: string, directory: boolean): Promise<void> {
+function ensurePluginDestination(rootfs: string, destination: string, directory: boolean): Promise<string> {
   return ensureRootfsDestination(rootfs, destination, directory);
 }
 

@@ -18,7 +18,7 @@ async function fixture(t) {
   return { root, store };
 }
 
-test('Image history orders metadata and filesystem layers with the original tags', async (t) => {
+test('Image history identifies the image and its tags on the newest entry', async (t) => {
   const { root, store } = await fixture(t);
   const rootfs = join(root, 'rootfs');
   await mkdir(rootfs);
@@ -28,14 +28,14 @@ test('Image history orders metadata and filesystem layers with the original tags
     history: [{ created_by: 'ENV KEY=value', empty_layer: true, comment: 'metadata' }], createdBy: 'COPY value /value' });
   const history = await store.history('example:one');
   assert.equal(history.length, 2);
-  assert.equal(history[0].Id, image.config.rootfs.diff_ids[0]);
+  assert.equal(history[0].Id, image.id);
   assert.equal(history[0].Size, image.manifest.layers[0].size);
   assert.equal(history[0].CreatedBy, 'COPY value /value');
-  assert.deepEqual(history[0].Tags, []);
+  assert.deepEqual(history[0].Tags, ['example:one', 'example:two']);
   assert.equal(history[1].Id, '<missing>');
   assert.equal(history[1].Size, 0);
   assert.equal(history[1].Comment, 'metadata');
-  assert.deepEqual(history[1].Tags, ['example:one', 'example:two']);
+  assert.deepEqual(history[1].Tags, []);
   assert.ok(history[0].Created > 0);
   await assert.rejects(store.history('missing'), { statusCode: 404 });
 });

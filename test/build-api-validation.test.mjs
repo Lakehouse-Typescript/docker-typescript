@@ -73,7 +73,14 @@ test('Build API validates image output and resource options before reading conte
     buildargs: '{"unused":null}', labels: '{"release":"stable"}', cachefrom: 'null', memory: '0', shmsize: '0', q: '1',
     ulimits: '[{"Name":"nofile","Soft":1024,"Hard":2048}]' }, archive);
   assert.equal(built.status, 200, built.body);
-  assert.match(built.body, /Successfully built/);
+  // The CLI prints the output of a quiet build as the result of the command.
+  const quiet = built.body.trim().split('\n').map(JSON.parse);
+  assert.match(quiet[0].stream, /^sha256:[a-f0-9]{64}\n$/);
+  assert.deepEqual(quiet, [{ stream: quiet[0].stream }, { aux: { ID: quiet[0].stream.trim() } }]);
+
+  const tagged = await call(socketPath, { t: 'example', nocache: '1' }, archive);
+  assert.deepEqual(tagged.body.trim().split('\n').map((line) => JSON.parse(line).stream).filter(Boolean).map((line) => line.replace(/[a-f0-9]{12}/, 'ID')),
+    ['Step 1/2 : FROM scratch\n', 'Step 2/2 : LABEL example=ready\n', 'Successfully built ID\n', 'Successfully tagged example:latest\n']);
 
   const configured = await call(socketPath, { version: '2' }, archive, {
     'x-registry-config': Buffer.from(JSON.stringify({ 'registry.example.test': { auth: 'fixture' } })).toString('base64'),

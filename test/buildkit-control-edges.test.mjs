@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { BuildkitControl } from '../dist/daemon/buildkit-control.js';
 import { controlMethod, gatewayMethod, grpcFrame, grpcMessages } from '../dist/daemon/buildkit-codec.js';
+import { BuildCommandError, ImageEngineError } from '../dist/images/errors.js';
 import { createImageIndex, saveFilesystemImage } from '../dist/images/create.js';
 import { ImageStore } from '../dist/images/store.js';
 
@@ -25,7 +26,11 @@ class RpcStream extends EventEmitter {
   }
 
   [Symbol.asyncIterator]() {return this.input[Symbol.asyncIterator]();}
-  respond(headers) {this.headersSent = true; this.response = headers;}
+  respond(headers, options = {}) {
+    this.headersSent = true;
+    this.response = headers;
+    if (options.endStream) {this.writableEnded = true; this.emit('finish');}
+  }
   write(chunk) {this.writes.push(Buffer.from(chunk)); return true;}
   sendTrailers(headers) {this.trailers = headers;}
   end() {
@@ -789,4 +794,55 @@ test('BuildKit expires stale status history', () => {
     globalThis.setTimeout = original;
   }
   control.close();
+});
+
+test('BuildKit clients list and prune the build cache', async (t) => {
+  const { images } = await makeImageFixture(t);
+  const control = new BuildkitControl(images, {}, { serverVersion: '1.2.3', insecureRegistries: [] }, {});
+  t.after(() => control.close());
+  const directory = join(images.dataRoot, 'build-cache-v1');
+  await mkdir(directory, { recursive: true });
+  const keys = ['a', 'b'].map((letter) => letter.repeat(64));
+  for (const key of keys) {
+    await writeFile(join(directory, key + '.json'), JSON.stringify({ version: 1, key, imageId: 'sha256:' + key }));
+  }
+  const call = async (name, request) => {
+    const method = controlMethod(name);
+    const stream = await dispatch(control, '/moby.buildkit.v1.Control/' + name, method, request);
+    return { stream, messages: await responses(stream, method) };
+  };
+
+  const [usage] = (await call('DiskUsage', {})).messages;
+  assert.deepEqual(usage.record.map(({ ID }) => ID).sort(), keys);
+  assert.equal(usage.record[0].RecordType, 'regular');
+  assert.ok(usage.record[0].Size > 0);
+  assert.ok(Math.abs(usage.record[0].LastUsedAt.seconds - Date.now() / 1000) < 60);
+  const filtered = await call('DiskUsage', { filter: ['id~=^aaa,type==regular'] });
+  assert.deepEqual(filtered.messages[0].record.map(({ ID }) => ID), [keys[0]]);
+
+  assert.deepEqual((await call('Prune', { all: true, keepDuration: 3600 * 1e9 })).messages, []);
+  assert.deepEqual((await call('Prune', { all: true, filter: ['type==exec.cachemount'] })).messages, []);
+  assert.deepEqual((await call('Prune', { all: true, filter: ['id==' + keys[1]] })).messages.map(({ ID }) => ID), [keys[1]]);
+  const pruned = await call('Prune', { filter: ['inuse==false', 'private'] });
+  assert.deepEqual(pruned.messages.map(({ ID }) => ID), [keys[0]]);
+  assert.ok(pruned.messages[0].Size > 0);
+  assert.equal(pruned.stream.trailers['grpc-status'], '0');
+  assert.deepEqual((await call('DiskUsage', {})).messages, [{}]);
+  for (const filter of ['unknown==1', 'id', 'type~=regular', 'id!=1']) {
+    const { stream } = await call('Prune', { filter: [filter] });
+    assert.equal(stream.trailers['grpc-status'], '3', filter);
+  }
+});
+
+test('BuildKit reports errors in a build differently from faults of the builder', async () => {
+  const control = makeControl();
+  for (const [error, status] of [
+    [new BuildCommandError(3, 'command failed'), '2'], [new ImageEngineError(400, 'invalid'), '3'],
+    [new ImageEngineError(404, 'missing'), '5'], [new ImageEngineError(403, 'denied'), '7'],
+    [new ImageEngineError(500, 'fault'), '13'], [new Error('fault'), '13'],
+  ]) {
+    control.solve = async () => {throw error;};
+    const stream = await dispatch(control, '/moby.buildkit.v1.Control/Solve', controlMethod('Solve'), { ref: 'failed', frontend: 'dockerfile.v0' });
+    assert.equal(stream.trailers['grpc-status'], status, error.message);
+  }
 });

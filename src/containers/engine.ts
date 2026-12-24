@@ -1,7 +1,8 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { chmod, chown, mkdir, readFile, readdir, readlink, rm, writeFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { hostname as systemHostname } from 'node:os';
+import { dirname, join, posix } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ImageEngineError } from '../images/errors.js';
 import { matchesOciPlatform } from '../images/platform.js';
@@ -12,13 +13,14 @@ import { type OciImageConfiguration, type StoredImage } from '../images/types.js
 import { containerFilesystemSizes } from './archive.js';
 import { containerImage, containerImageSnapshot } from './image.js';
 import { ensureRootfsDestination, prepareContainerRootfs, resolveImageRootfsSubpath } from './rootfs.js';
+import { lstatOrUndefined, resolveRootfsPath, rootfsRelative } from './rootfs-path.js';
 import { removeOwnershipFile } from '../images/root-ownership.js';
-import { NetworkManager, type NetworkPluginClient, type SwarmNetworkRoutingTarget, type SwarmTaskNetworkReservation } from './network.js';
+import { DEFAULT_BRIDGE_GATEWAY, NetworkManager, type NetworkPluginClient, type SwarmNetworkRoutingTarget, type SwarmTaskNetworkReservation } from './network.js';
 import { hasEmbeddedDns, NetworkDnsManager } from './network-dns.js';
 import { VolumeManager, type PluginVolumeClient, type VolumeRecord } from './volumes.js';
 import { ContainerStore, isJsonObject } from './store.js';
 import { defaultGatewayAttachment, defaultNetworkAttachment, networkAttachments, type ContainerLink, type ContainerMount, type ContainerNetwork, type ContainerNetworkEndpoint, type JsonObject, type StoredContainer, initialContainerState } from './types.js';
-import { cpuQuotaForNanoCpus, isKillSignal, normalizeLinuxHostConfig, normalizeSignal, RuncRuntime } from './runtime.js';
+import { buildPathRestrictions, cpuQuotaForNanoCpus, DEFAULT_SHM_SIZE, isKillSignal, normalizeLinuxHostConfig, normalizeSignal, RuncRuntime } from './runtime.js';
 import { normalizeMemoryResources } from './memory-resources.js';
 import { validateContainerConfiguration } from './config-validation.js';
 import { connectContainerEndpoint, disconnectContainerEndpoint } from './network-hook.js';
@@ -28,7 +30,7 @@ import type { Writable } from 'node:stream';
 import { type ContainerAttachSession, prepareContainerAttach } from './attach.js';
 import { isIP, type Socket } from 'node:net';
 import { EngineEventBus } from '../engine/events.js';
-import { filterValues, matchesLabel, matchesLabelFilters } from '../engine/filters.js';
+import { assertSupportedFilters, filterValues, matchesLabel, matchesLabelFilters, matchesNamePattern, parseUntilFilter } from '../engine/filters.js';
 import { type ContainerLogStream } from './log-writer.js';
 import { listLogSegments, logSegment, readLogBatch } from './log-storage.js';
 import { containerLogConfig, mergeLogConfig, parseLogConfig } from './log-config.js';
@@ -71,6 +73,13 @@ type ContainerLogLine = ContainerLogChunk;
 
 const adjectiveNames = ['bright', 'calm', 'eager', 'gentle', 'jolly', 'keen', 'kind', 'lucky', 'merry', 'swift'];
 const animalNames = ['badger', 'beaver', 'bobcat', 'dolphin', 'falcon', 'gecko', 'lemur', 'otter', 'panda', 'tiger'];
+const containerStates: readonly string[] = ['created', 'running', 'paused', 'restarting', 'removing', 'exited', 'dead'];
+const containerListFilters = ['ancestor', 'annotation', 'before', 'exited', 'expose', 'health', 'id', 'is-task', 'isolation',
+  'label', 'name', 'network', 'publish', 'since', 'status', 'volume'];
+const networkListFilters = ['dangling', 'driver', 'id', 'label', 'name', 'scope', 'type'];
+const networkPruneFilters = ['label', 'label!', 'until'];
+const volumeListFilters = ['dangling', 'driver', 'label', 'label!', 'name'];
+const volumePruneFilters = ['all', 'label', 'label!'];
 const updateNumericFields = [
   'Memory', 'MemoryReservation', 'MemorySwap', 'MemorySwappiness', 'KernelMemory', 'KernelMemoryTCP',
   'CpuShares', 'NanoCpus', 'CpuPeriod', 'CpuQuota', 'CpuRealtimePeriod', 'CpuRealtimeRuntime', 'CpuBurst', 'CpuIdle',
@@ -92,6 +101,7 @@ export class ContainerEngine {
   private readonly execs: ExecManager;
   private readonly healthchecks: HealthcheckManager;
   private readonly managedStops = new Map<string, number>();
+  private readonly attachments = new Map<string, Set<Promise<void>>>();
   private readonly restarts = new Map<string, Promise<void>>();
   private logPlugins: LogPluginClient | undefined;
   private readonly defaultLogConfig: ReturnType<typeof parseLogConfig>;
@@ -137,12 +147,8 @@ export class ContainerEngine {
       await this.networkDns.stop(id);
       await this.networks.cleanupHostResources(id);
       await this.networkDns.refreshAll();
-      const restartPolicyName = stringValue(asObject(container?.hostConfig.RestartPolicy), 'Name') ?? '';
-      if (container && !this.managedStops.has(id) && booleanValue(container.hostConfig, 'AutoRemove', false)
-        && (restartPolicyName === '' || restartPolicyName === 'no')) {
-        void this.runtime.whenStartSettles(id).then(() => this.remove(id, true, true)).catch((error: unknown) => {
-          console.error('Automatic container removal failed:', id, error instanceof Error ? error.message : String(error));
-        });
+      if (container && !this.managedStops.has(id) && removesAfterExit(container)) {
+        void this.runtime.whenStartSettles(id).then(() => this.removeAutomatically(id));
       }
     }, async (id, automatic) => {
       const container = await this.containers.get(id).catch(() => undefined);
@@ -160,7 +166,11 @@ export class ContainerEngine {
     this.execs = new ExecManager(containers, {
       ...(options.runcBinary ? { binary: options.runcBinary } : {}),
       ...(options.runtimeRoot ? { runtimeRoot: options.runtimeRoot } : {}),
-    }, (reference) => this.runtime.refreshState(reference));
+    }, (reference) => this.runtime.refreshState(reference), (action, containerId, attributes) => {
+      void this.containers.get(containerId).then((container) => {
+        this.events.emit('container', action, containerId, { ...eventAttributes(container), ...attributes });
+      }).catch(() => undefined);
+    });
   }
 
   async initialize(): Promise<void> {
@@ -327,8 +337,9 @@ export class ContainerEngine {
     const imageConfig = image.config;
     assertImagePlatform(image, requestedPlatform);
     const configWithDefaults = normalizeConfig(config, imageConfig);
-    const args = buildCommand(configWithDefaults, imageConfig);
-    if (args.length === 0) {throw new ImageEngineError(400, 'No command was specified and the image has no default command');}
+    configWithDefaults.Hostname ||= defaultHostname(id, hostConfig);
+    const args = [...stringArray(configWithDefaults, 'Entrypoint'), ...stringArray(configWithDefaults, 'Cmd')];
+    if (!args[0]) {throw new ImageEngineError(400, 'No command was specified and the image has no default command');}
     if (logConfig.type !== 'none') {
       logAttributes(logConfig.options, { id, name, imageId: image.id, imageReference, path: args[0]!, args: args.slice(1), config: configWithDefaults });
     }
@@ -340,7 +351,11 @@ export class ContainerEngine {
       networkingConfig,
       options.allowNonAttachableSwarmNetworks === true,
       options.swarmTaskNetworkReservations,
-    );
+    ).catch((error: unknown) => {
+      // Docker clients take a 404 from this request for a missing image, and would try to pull it.
+      if (error instanceof ImageEngineError && error.statusCode === 404) {throw new ImageEngineError(400, error.message, { cause: error });}
+      throw error;
+    });
     let mounts: readonly ContainerMount[] = [];
     let createdContainer: StoredContainer | undefined;
     await mkdir(directory, { recursive: true, mode: 0o700 });
@@ -474,7 +489,7 @@ export class ContainerEngine {
       if (!target) {continue;}
       links.push('/' + target.name + ':/' + container.name + '/' + link.alias);
     }
-    return { ...container.hostConfig, Links: links };
+    return inspectHostConfig(container.hostConfig, links);
   }
 
   private async syncPluginNetworkPlan(container: StoredContainer): Promise<StoredContainer> {
@@ -537,16 +552,23 @@ export class ContainerEngine {
     let limit = 0;
     if (query.has('limit')) {
       limit = Number(query.get('limit'));
-      if (!Number.isSafeInteger(limit) || limit < 0) {throw new ImageEngineError(400, 'limit must be a non-negative integer');}
+      if (!Number.isSafeInteger(limit)) {throw new ImageEngineError(400, 'limit must be an integer');}
+      // Docker clients send -1 for an unlimited list.
+      limit = Math.max(0, limit);
+    }
+    const filters = decodeFilters(query.get('filters'), containerListFilters);
+    const invalidStatus = filters.status?.find((value) => !containerStates.includes(value));
+    if (invalidStatus !== undefined) {
+      throw new ImageEngineError(400, "invalid filter 'status=" + invalidStatus + "': must be one of " + containerStates.join(', '));
     }
     let containers = await this.containers.list();
-    if (!all && limit === 0) {containers = containers.filter((container) => container.state.running);}
-    const filters = decodeFilters(query.get('filters'));
+    // A status filter selects from every container, including stopped ones.
+    if (!all && limit === 0 && !filters.status?.length) {containers = containers.filter((container) => container.state.running);}
     if (filters.id?.length) {
-      containers = containers.filter((container) => filters.id!.some((value) => container.id.startsWith(value)));
+      containers = containers.filter((container) => matchesNamePattern([container.id], filters.id!));
     }
     if (filters.name?.length) {
-      containers = containers.filter((container) => filters.name!.some((value) => container.name.includes(value.replace(/^\//, ''))));
+      containers = containers.filter((container) => matchesNamePattern(['/' + container.name, container.name], filters.name!));
     }
     if (filters.status?.length) {
       containers = containers.filter((container) => filters.status!.includes(container.state.status));
@@ -554,7 +576,8 @@ export class ContainerEngine {
     if (filters.exited?.length) {
       const codes = filters.exited.map(Number);
       if (codes.some((code) => !Number.isSafeInteger(code))) {throw new ImageEngineError(400, 'exited filter must contain integer exit codes');}
-      containers = containers.filter((container) => codes.includes(container.state.exitCode));
+      containers = containers.filter((container) => !container.state.running && container.state.status !== 'created'
+        && codes.includes(container.state.exitCode));
     }
     if (filters.label?.length) {
       containers = containers.filter((container) => filters.label!.every((label) => matchesLabel(asObject(container.config.Labels), label)));
@@ -611,10 +634,10 @@ export class ContainerEngine {
     if (filters.ancestor?.length) {
       const images = await this.images.list();
       const imageById = new Map(images.map((image) => [image.id, image]));
-      const ancestors = await Promise.all(filters.ancestor.map(async (value) => {
-        try {return (await this.images.find(value)).id;}
-        catch {throw new ImageEngineError(400, 'ancestor filter references an image that does not exist: ' + value);}
-      }));
+      const ancestors = (await Promise.all(filters.ancestor.map(async (value) => {
+        try {return [(await this.images.find(value)).id];}
+        catch {return [];}
+      }))).flat();
       containers = containers.filter((container) => ancestors.some((ancestor) => imageHasAncestor(container.imageId, ancestor, imageById)));
     }
     if (limit > 0) {containers = containers.slice(0, limit);}
@@ -670,9 +693,36 @@ export class ContainerEngine {
     await this.networkDns.refreshAll(container.id);
     let started: StoredContainer;
     try {started = await this.runtime.start(container);}
-    catch (error) {await this.networkDns.refreshAll().catch(() => undefined); throw error;}
+    catch (error) {await this.recordStartFailure(container, error); throw error;}
     await this.syncPluginNetworkPlan(started);
     await this.networkDns.refreshAll().catch(() => undefined);
+  }
+
+  /** Keeps the reason on the container, and removes it when it was created to disappear after its first run. */
+  private async recordStartFailure(container: StoredContainer, error: unknown): Promise<void> {
+    const alreadyStarted = error instanceof ImageEngineError && error.statusCode === 304;
+    if (!alreadyStarted) {
+      try {
+        await this.containers.update(container.id, (current) => current.state.running ? current : {
+          ...current, state: { ...current.state, exitCode: current.state.exitCode || 128,
+            error: error instanceof Error ? error.message : String(error) },
+        });
+      } catch { /* The start error matters more than recording it. */ }
+    }
+    await this.networkDns.refreshAll().catch(() => undefined);
+    // There is no output to wait for, and attached clients only leave after the answer to the start request.
+    if (!alreadyStarted && removesAfterExit(container)) {await this.removeAutomatically(container.id, false);}
+  }
+
+  private async removeAutomatically(id: string, waitForClients = true): Promise<void> {
+    try {
+      if (waitForClients) {await this.attachedClientsSettled(id);}
+      await this.remove(id, true, true);
+    } catch (error) {
+      // A failed start and the exit of its runtime can both get here, as can a removal by a client.
+      if (error instanceof ImageEngineError && (error.statusCode === 404 || error.statusCode === 409)) {return;}
+      console.error('Automatic container removal failed:', id, error instanceof Error ? error.message : String(error));
+    }
   }
 
   async stop(reference: string, signal?: string, timeout?: number): Promise<void> {
@@ -693,10 +743,15 @@ export class ContainerEngine {
     await this.volumes.unmountPluginVolumes(container.id);
     await this.networkDns.refreshAll().catch(() => undefined);
     this.events.emit('container', 'stop', container.id, eventAttributes(container));
-    const restartPolicyName = stringValue(asObject(container.hostConfig.RestartPolicy), 'Name') ?? '';
-    if (booleanValue(container.hostConfig, 'AutoRemove', false) && (restartPolicyName === '' || restartPolicyName === 'no')) {
-      await this.remove(container.id, true, true);
+    if (removesAfterExit(container)) {
+      // A client that stops reading delays the removal, but not the answer to the stop request.
+      await Promise.race([this.removeAutomatically(container.id), delay(5_000, undefined, { ref: false })]);
     }
+  }
+
+  /** Attached clients read output from the container log, so the log has to outlive them. */
+  private async attachedClientsSettled(id: string): Promise<void> {
+    while (this.attachments.has(id)) {await Promise.allSettled([...this.attachments.get(id) ?? []]);}
   }
 
   async kill(reference: string, signal = 'SIGKILL'): Promise<void> {
@@ -818,9 +873,9 @@ export class ContainerEngine {
     const containers = (await this.containers.list()).filter((container) => ids.has(container.imageId)
       || container.mounts.some((mount) => mount.type === 'image' && mount.imageId && ids.has(mount.imageId)));
     for (const container of containers) {
-      if (!force || container.state.running || container.state.restarting
-        || container.mounts.some((mount) => mount.type === 'image' && mount.imageId && ids.has(mount.imageId))) {
-        throw new ImageEngineError(409, 'Image is being used by a container: ' + container.imageId);
+      const mounted = container.mounts.find((mount) => mount.type === 'image' && mount.imageId && ids.has(mount.imageId))?.imageId;
+      if (!force || mounted || container.state.running || container.state.restarting) {
+        throw imageInUse(container, mounted ?? container.imageId, !mounted);
       }
     }
     for (const container of containers) {
@@ -828,7 +883,7 @@ export class ContainerEngine {
       const image = await this.images.find(container.imageId);
       await this.containers.update(container.id, (current) => {
         if (current.state.running || current.state.restarting) {
-          throw new ImageEngineError(409, 'Image is being used by a container: ' + current.imageId);
+          throw imageInUse(current, current.imageId, true);
         }
         return { ...current, imageSnapshot: containerImageSnapshot(image) };
       });
@@ -836,10 +891,10 @@ export class ContainerEngine {
   }
 
   async listNetworks(query: URLSearchParams): Promise<readonly Record<string, unknown>[]> {
-    const filters = decodeFilters(query.get('filters'));
+    const filters = decodeFilters(query.get('filters'), networkListFilters);
     let networks = [...await this.networks.listNetworks()];
-    if (filters.name?.length) {networks = networks.filter((network) => filters.name!.some((value) => String(network.Name).includes(value)));}
-    if (filters.id?.length) {networks = networks.filter((network) => filters.id!.some((value) => String(network.Id).startsWith(value)));}
+    if (filters.name?.length) {networks = networks.filter((network) => matchesNamePattern([String(network.Name)], filters.name!));}
+    if (filters.id?.length) {networks = networks.filter((network) => matchesNamePattern([String(network.Id)], filters.id!));}
     if (filters.driver?.length) {networks = networks.filter((network) => filters.driver!.includes(String(network.Driver)));}
     if (filters.scope?.length) {
       networks = networks.filter((network) => filters.scope!.some((scope) => scope === String(network.Scope)
@@ -861,7 +916,9 @@ export class ContainerEngine {
       const includeUsed = danglingValues.has('false') || danglingValues.has('0');
       const checked = await Promise.all(networks.map(async (network) => ({
         network,
-        inUse: typeof network.Id === 'string' ? await this.networks.networkInUse(network.Id) : false,
+        // The predefined networks always exist, so they are never dangling.
+        inUse: ['bridge', 'host', 'none'].includes(String(network.Name))
+          || (typeof network.Id === 'string' && await this.networks.networkInUse(network.Id)),
       })));
       networks = checked.filter(({ inUse }) => inUse ? includeUsed : includeDangling).map(({ network }) => network);
     }
@@ -1079,7 +1136,8 @@ export class ContainerEngine {
   }
 
   async pruneNetworks(query: URLSearchParams): Promise<Readonly<{ NetworksDeleted: readonly string[] }>> {
-    const filters = decodeFilters(query.get('filters'));
+    const filters = decodeFilters(query.get('filters'), networkPruneFilters);
+    const until = filters.until?.map(parseUntilFilter);
     const networks = await this.networks.listNetworks();
     const deleted: string[] = [];
     for (const network of networks) {
@@ -1087,8 +1145,9 @@ export class ContainerEngine {
       const id = typeof network.Id === 'string' ? network.Id : '';
       if (!id || ['bridge', 'host', 'none'].includes(name) || await this.networks.networkInUse(id)) {continue;}
       if (!matchesLabelFilters(asObject(network.Labels), filters)) {continue;}
+      if (until?.length && !until.some((limit) => Date.parse(String(network.Created)) / 1000 <= limit)) {continue;}
       await this.removeNetwork(id);
-      deleted.push(id);
+      deleted.push(name);
     }
     if (deleted.length > 0) {this.events.emit('network', 'prune', '', { count: String(deleted.length) });}
     return { NetworksDeleted: deleted };
@@ -1112,7 +1171,7 @@ export class ContainerEngine {
   }
 
   async listVolumes(query: URLSearchParams = new URLSearchParams()): Promise<Readonly<{ Volumes: readonly Record<string, unknown>[]; Warnings: null }>> {
-    const filters = decodeFilters(query.get('filters'));
+    const filters = decodeFilters(query.get('filters'), volumeListFilters);
     const dangling = filters.dangling ?? [];
     if (dangling.some((value) => !['true', 'false', '1', '0'].includes(value))) {
       throw new ImageEngineError(400, 'dangling filter must be true or false');
@@ -1120,7 +1179,7 @@ export class ContainerEngine {
     let volumes = await this.volumes.list();
     if (filters.driver?.length) {volumes = volumes.filter((volume) => filters.driver!.some((driver) => this.volumes.matchesDriverFilter(volume.driver, driver)));}
     volumes = volumes.filter((volume) => matchesLabelFilters(volume.labels, filters));
-    if (filters.name?.length) {volumes = volumes.filter((volume) => filters.name!.some((name) => volume.name.includes(name)));}
+    if (filters.name?.length) {volumes = volumes.filter((volume) => matchesNamePattern([volume.name], filters.name!));}
     if (dangling.length) {
       const includeDangling = dangling.some((value) => value === 'true' || value === '1');
       const includeInUse = dangling.some((value) => value === 'false' || value === '0');
@@ -1139,7 +1198,7 @@ export class ContainerEngine {
     const options = value.DriverOpts === undefined || value.DriverOpts === null
       ? null
       : stringRecordOrError(value.DriverOpts, 'DriverOpts');
-    const volume = await this.volumes.create(name, driver, labels, options);
+    const volume = await this.volumes.create(name, driver, labels, options, !name);
     this.events.emit('volume', 'create', volume.name, { name: volume.name, driver: volume.driver, ...labelAttributes(volume.labels) });
     return volumeApiObject(volume);
   }
@@ -1154,13 +1213,18 @@ export class ContainerEngine {
   }
 
   async removeVolume(name: string, force = false): Promise<void> {
-    if (!force && await this.volumes.inUse(name)) {throw new ImageEngineError(409, 'Volume is in use by a container: ' + name);}
+    // Force ignores a missing volume. It never removes data that a container still references.
+    if (force) {
+      try {await this.volumes.get(name);}
+      catch (error) {if (error instanceof ImageEngineError && error.statusCode === 404) {return;} throw error;}
+    }
+    if (await this.volumes.inUse(name)) {throw new ImageEngineError(409, 'Volume is in use by a container: ' + name);}
     await this.volumes.remove(name);
     this.events.emit('volume', 'destroy', name, { name });
   }
 
   async pruneVolumes(query: URLSearchParams): Promise<Readonly<{ VolumesDeleted: readonly string[]; SpaceReclaimed: number }>> {
-    const filters = decodeFilters(query.get('filters'));
+    const filters = decodeFilters(query.get('filters'), volumePruneFilters);
     const allValues = filters.all ?? [];
     if (allValues.some((value) => !['true', 'false', '1', '0'].includes(value))) {
       throw new ImageEngineError(400, 'all filter must be true or false');
@@ -1348,6 +1412,10 @@ export class ContainerEngine {
     throw new ImageEngineError(501, 'configured logging driver does not support reading');
   }
 
+  async hasTerminal(reference: string): Promise<boolean> {
+    return booleanValue((await this.containers.get(reference)).config, 'Tty', false);
+  }
+
   async validateLogs(reference: string, query: URLSearchParams): Promise<void> {
     const container = await this.containers.get(reference);
     await this.assertReadableLogs(container);
@@ -1490,7 +1558,19 @@ export class ContainerEngine {
     const session = await prepareContainerAttach(this.containers, this.runtime, reference, query);
     const container = await this.containers.get(reference);
     this.events.emit('container', 'attach', container.id, eventAttributes(container));
-    return session;
+    return { ...session, run: (...args) => this.trackAttachment(container.id, session.run(...args)) };
+  }
+
+  private trackAttachment(id: string, operation: Promise<void>): Promise<void> {
+    const active = this.attachments.get(id) ?? new Set<Promise<void>>();
+    this.attachments.set(id, active);
+    active.add(operation);
+    const finish = (): void => {
+      active.delete(operation);
+      if (active.size === 0 && this.attachments.get(id) === active) {this.attachments.delete(id);}
+    };
+    void operation.then(finish, finish);
+    return operation;
   }
 
   containerStdin(reference: string): Writable | undefined {
@@ -1503,13 +1583,13 @@ export class ContainerEngine {
       Names: ['/' + container.name],
       Image: container.imageReference,
       ImageID: container.imageId,
-      Command: [container.path, ...container.args].join(' '),
+      Command: commandText(container),
       Created: Math.floor(Date.parse(container.createdAt) / 1000),
       Ports: portSummary(container.network),
       Labels: asObject(container.config.Labels),
       State: container.state.status,
       Status: statusText(container),
-      HostConfig: { NetworkMode: stringValue(container.hostConfig, 'NetworkMode') ?? 'bridge' },
+      HostConfig: { NetworkMode: inspectNetworkMode(container.hostConfig) },
       NetworkSettings: networkSettings(container),
       Mounts: containerMounts(container),
       Health: containerHealthSummary(container),
@@ -1517,6 +1597,19 @@ export class ContainerEngine {
     if (includeSize) {Object.assign(result, await containerFilesystemSizes(this.images, container));}
     return result;
   }
+}
+
+// Stopped containers keep a copy of their image configuration, but a mounted image has to stay.
+function imageInUse(container: StoredContainer, imageId: string, forceable: boolean): ImageEngineError {
+  const active = container.state.running || container.state.restarting;
+  return new ImageEngineError(409, 'conflict: unable to delete ' + imageId.replace(/^sha256:/, '').slice(0, 12)
+    + (active || !forceable ? ' (cannot be forced)' : ' (must be forced)') + ' - image is being used by '
+    + (active ? 'running' : 'stopped') + ' container ' + container.id.slice(0, 12));
+}
+
+function removesAfterExit(container: StoredContainer): boolean {
+  const restartPolicy = stringValue(asObject(container.hostConfig.RestartPolicy), 'Name') ?? '';
+  return booleanValue(container.hostConfig, 'AutoRemove', false) && (restartPolicy === '' || restartPolicy === 'no');
 }
 
 function normalizeConfig(config: JsonObject, imageConfig: OciImageConfiguration): JsonObject {
@@ -1540,26 +1633,84 @@ function normalizeConfig(config: JsonObject, imageConfig: OciImageConfiguration)
   let healthcheck: Record<string, unknown> | undefined;
   try {healthcheck = mergeHealthcheckConfig(config.Healthcheck, imageDefaults.Healthcheck);}
   catch (error) {throw new ImageEngineError(400, error instanceof Error ? error.message : String(error));}
+  // The image command belongs to the image entrypoint, so a new entrypoint discards it. An entrypoint of
+  // [""] is how Docker clients clear the image entrypoint.
+  const requestedEntrypoint = Array.isArray(config.Entrypoint) ? stringArray(config, 'Entrypoint') : undefined;
+  const clearsEntrypoint = requestedEntrypoint?.length === 1 && requestedEntrypoint[0] === '';
+  const entrypoint = clearsEntrypoint ? [] : requestedEntrypoint ?? stringArray(imageDefaults, 'Entrypoint');
+  const requestedCommand = stringArray(config, 'Cmd');
+  const command = requestedCommand.length > 0 || requestedEntrypoint?.length ? requestedCommand : stringArray(imageDefaults, 'Cmd');
+  const volumes = { ...asObject(imageDefaults.Volumes), ...asObject(config.Volumes) };
   const normalized: JsonObject = {
     ...config,
     AttachStdin: booleanValue(config, 'AttachStdin', false),
     AttachStdout: booleanValue(config, 'AttachStdout', true),
     AttachStderr: booleanValue(config, 'AttachStderr', true),
+    Domainname: stringValue(config, 'Domainname') ?? '',
     Tty: booleanValue(config, 'Tty', false),
     OpenStdin: booleanValue(config, 'OpenStdin', false),
     StdinOnce: booleanValue(config, 'StdinOnce', false),
     Env: mergeEnvironment(stringArray(imageDefaults, 'Env'), stringArray(config, 'Env')),
-    Cmd: Array.isArray(config.Cmd) ? stringArray(config, 'Cmd') : stringArray(imageDefaults, 'Cmd'),
-    Entrypoint: Array.isArray(config.Entrypoint) ? stringArray(config, 'Entrypoint') : stringArray(imageDefaults, 'Entrypoint'),
+    Cmd: command,
+    Entrypoint: entrypoint,
     User: stringValue(config, 'User') || stringValue(imageDefaults, 'User') || '',
     WorkingDir: stringValue(config, 'WorkingDir') || stringValue(imageDefaults, 'WorkingDir') || '/',
     StopSignal: typeof stopSignal === 'string' ? stopSignal : '',
     ...(typeof stopTimeout === 'number' ? { StopTimeout: stopTimeout } : {}),
     ExposedPorts: { ...asObject(imageDefaults.ExposedPorts), ...asObject(config.ExposedPorts) },
-    Labels: asObject(config.Labels),
+    Labels: { ...asObject(imageDefaults.Labels), ...asObject(config.Labels) },
+    Volumes: Object.keys(volumes).length > 0 ? volumes : null,
     ...(healthcheck ? { Healthcheck: healthcheck } : {}),
   };
   return normalized;
+}
+
+// Docker also accepts underscores, which RFC 1123 does not allow.
+const hostnamePattern = /^[A-Za-z0-9_](?:[A-Za-z0-9_.-]{0,251}[A-Za-z0-9_])?$/;
+
+function defaultHostname(id: string, hostConfig: JsonObject): string {
+  const host = systemHostname();
+  return stringValue(hostConfig, 'NetworkMode') === 'host' && hostnamePattern.test(host) ? host : id.slice(0, 12);
+}
+
+/** Docker reports every HostConfig field, including the ones that the client left out. */
+function inspectHostConfig(hostConfig: JsonObject, links: readonly string[]): JsonObject {
+  const restartPolicy = asObject(hostConfig.RestartPolicy);
+  const paths = buildPathRestrictions(hostConfig);
+  return {
+    Binds: null, ContainerIDFile: '', PortBindings: {}, AutoRemove: false, VolumeDriver: '', VolumesFrom: null,
+    ConsoleSize: [0, 0], CapAdd: null, CapDrop: null, Dns: null, DnsOptions: null, DnsSearch: null, ExtraHosts: null,
+    GroupAdd: null, Cgroup: '', OomScoreAdj: 0, PidMode: '', Privileged: false, PublishAllPorts: false,
+    ReadonlyRootfs: false, SecurityOpt: null, UTSMode: '', UsernsMode: '', Isolation: '', CpuShares: 0, Memory: 0,
+    NanoCpus: 0, CgroupParent: '', BlkioWeight: 0, BlkioWeightDevice: null, BlkioDeviceReadBps: null,
+    BlkioDeviceWriteBps: null, BlkioDeviceReadIOps: null, BlkioDeviceWriteIOps: null, CpuPeriod: 0, CpuQuota: 0,
+    CpuRealtimePeriod: 0, CpuRealtimeRuntime: 0, CpusetCpus: '', CpusetMems: '', Devices: null, DeviceCgroupRules: null,
+    DeviceRequests: null, MemoryReservation: 0, MemorySwap: 0, MemorySwappiness: null, OomKillDisable: false,
+    PidsLimit: null, Ulimits: null, CpuCount: 0, CpuPercent: 0, IOMaximumIOps: 0, IOMaximumBandwidth: 0,
+    ...hostConfig,
+    NetworkMode: inspectNetworkMode(hostConfig),
+    RestartPolicy: {
+      Name: stringValue(restartPolicy, 'Name') || 'no',
+      MaximumRetryCount: numberValue(restartPolicy, 'MaximumRetryCount') ?? 0,
+    },
+    IpcMode: stringValue(hostConfig, 'IpcMode') || 'private',
+    CgroupnsMode: stringValue(hostConfig, 'CgroupnsMode') || 'private',
+    ShmSize: numberValue(hostConfig, 'ShmSize') || DEFAULT_SHM_SIZE,
+    Runtime: stringValue(hostConfig, 'Runtime') || 'runc',
+    MaskedPaths: paths.maskedPaths,
+    ReadonlyPaths: paths.readonlyPaths,
+    Links: links,
+  };
+}
+
+function inspectNetworkMode(hostConfig: JsonObject): string {
+  const mode = stringValue(hostConfig, 'NetworkMode') || 'default';
+  return mode === 'default' ? 'bridge' : mode;
+}
+
+function commandText(container: StoredContainer): string {
+  const args = container.args.map((argument) => argument.includes(' ') ? "'" + argument + "'" : argument);
+  return [container.path, ...args].join(' ');
 }
 
 function containerStopSignal(container: StoredContainer): string {
@@ -1569,14 +1720,6 @@ function containerStopSignal(container: StoredContainer): string {
 function containerStopTimeout(container: StoredContainer): number {
   const value = container.config.StopTimeout;
   return typeof value === 'number' && Number.isSafeInteger(value) ? value : 10;
-}
-
-function buildCommand(config: JsonObject, imageConfig: OciImageConfiguration): readonly string[] {
-  const imageDefaults = imageConfig.config ?? {};
-  const entrypoint = Array.isArray(config.Entrypoint) ? stringArray(config, 'Entrypoint')
-    : stringArray(imageDefaults, 'Entrypoint');
-  const command = Array.isArray(config.Cmd) ? stringArray(config, 'Cmd') : stringArray(imageDefaults, 'Cmd');
-  return [...entrypoint, ...command];
 }
 
 function mergeEnvironment(imageValues: readonly string[], containerValues: readonly string[]): readonly string[] {
@@ -1596,22 +1739,17 @@ function setEnvironment(values: Map<string, string>, entry: string): void {
 
 async function ensureWorkingDirectory(rootfs: string, workingDirectory: string): Promise<void> {
   if (!workingDirectory.startsWith('/')) {throw new ImageEngineError(400, 'WorkingDir must be an absolute path');}
-  const relativeDirectory = workingDirectory.replace(/^\/+/, '') || '.';
-  const target = join(rootfs, relativeDirectory);
-  if (target !== rootfs && !target.startsWith(rootfs + '/')) {throw new ImageEngineError(400, 'WorkingDir escapes the container root filesystem');}
+  const requested = join(rootfs, workingDirectory);
+  if (requested !== rootfs && requested !== rootfs + '/' && !requested.startsWith(rootfs + '/')) {
+    throw new ImageEngineError(400, 'WorkingDir escapes the container root filesystem');
+  }
+  const target = await resolveRootfsPath(rootfs, posix.normalize(workingDirectory));
   let current = rootfs;
-  for (const part of relativeDirectory.split('/').filter(Boolean)) {
-    if (part === '.') {continue;}
+  for (const part of rootfsRelative(rootfs, target).split('/').filter(Boolean)) {
     current = join(current, part);
-    try {
-      const info = await import('node:fs/promises').then(({ lstat }) => lstat(current));
-      if (info.isSymbolicLink() || !info.isDirectory()) {
-        throw new ImageEngineError(400, 'WorkingDir traverses a non-directory path in the image');
-      }
-    } catch (error) {
-      if (isMissingFile(error)) {await mkdir(current, { mode: 0o755 });}
-      else {throw error;}
-    }
+    const info = await lstatOrUndefined(current);
+    if (!info) {await mkdir(current, { mode: 0o755 });}
+    else if (!info.isDirectory()) {throw new ImageEngineError(400, 'WorkingDir traverses a non-directory path in the image');}
   }
 }
 
@@ -1632,8 +1770,8 @@ async function writeRuntimeConfigFiles(
 ): Promise<void> {
   const hostname = stringValue(config, 'Hostname') || id.slice(0, 12);
   const domainname = stringValue(config, 'Domainname') || '';
-  if (!/^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$/.test(hostname)) {
-    throw new ImageEngineError(400, 'Hostname must be a valid RFC 1123 hostname');
+  if (!hostnamePattern.test(hostname)) {
+    throw new ImageEngineError(400, 'Hostname must contain only letters, digits, underscores, periods, and hyphens');
   }
   const hostLines = ['127.0.0.1 localhost', '::1 localhost ip6-localhost ip6-loopback', '127.0.1.1 ' + hostname + (domainname ? ' ' + hostname + '.' + domainname : '')];
   if (network.ipAddress) {hostLines.push(network.ipAddress + ' ' + hostname);}
@@ -1641,7 +1779,8 @@ async function writeRuntimeConfigFiles(
   for (const entry of stringArray(hostConfig, 'ExtraHosts')) {
     const separator = entry.indexOf(':');
     const host = entry.slice(0, separator);
-    const address = entry.slice(separator + 1);
+    const requested = entry.slice(separator + 1);
+    const address = requested === 'host-gateway' ? DEFAULT_BRIDGE_GATEWAY : requested;
     if (separator < 1 || !host || /\s/.test(host) || isIP(address) === 0) {
       throw new ImageEngineError(400, 'ExtraHosts entries must use hostname:ip-address format');
     }
@@ -1685,8 +1824,8 @@ async function writeRuntimeConfigFiles(
     ['/etc/resolv.conf', resolvLines.join('\n') + '\n'],
   ];
   for (const [containerPath, contents] of files) {
-    await ensureRootfsDestination(rootfs, containerPath, false);
-    await writeFile(join(rootfs, containerPath.replace(/^\/+/, '')), contents, { mode: 0o644 });
+    // These files belong to the container, so a link in the image must not redirect them to another path.
+    await writeFile(await ensureRootfsDestination(rootfs, containerPath, false, false), contents, { mode: 0o644 });
   }
 }
 
@@ -2068,31 +2207,44 @@ function portSummary(network: ContainerNetwork): readonly Record<string, unknown
 }
 
 function statusText(container: StoredContainer): string {
-  if (container.state.running) {
+  const { state } = container;
+  if (state.restarting) {return 'Restarting (' + state.exitCode + ') ' + relativeTime(state.finishedAt) + ' ago';}
+  if (state.running) {
+    if (state.paused) {return 'Up ' + relativeTime(state.startedAt) + ' (Paused)';}
     const health = containerHealthStatus(container);
     const suffix = health === 'none' ? '' : health === 'starting' ? ' (health: starting)' : ' (' + health + ')';
-    return 'Up ' + relativeTime(container.state.startedAt) + suffix;
+    return 'Up ' + relativeTime(state.startedAt) + suffix;
   }
-  if (container.state.status === 'created') {return 'Created';}
-  return 'Exited (' + container.state.exitCode + ') ' + relativeTime(container.state.finishedAt);
+  if (state.status === 'created') {return 'Created';}
+  return 'Exited (' + state.exitCode + ') ' + relativeTime(state.finishedAt) + ' ago';
 }
 
+/** Matches the wording and rounding that Docker clients expect in a container status. */
 function relativeTime(value: string): string {
   const milliseconds = Date.parse(value);
-  if (!Number.isFinite(milliseconds)) {return '0 seconds';}
-  const seconds = Math.max(0, Math.floor((Date.now() - milliseconds) / 1000));
+  const seconds = Number.isFinite(milliseconds) ? Math.max(0, Math.floor((Date.now() - milliseconds) / 1000)) : 0;
+  if (seconds < 1) {return 'Less than a second';}
+  if (seconds === 1) {return '1 second';}
   if (seconds < 60) {return seconds + ' seconds';}
-  if (seconds < 3600) {return Math.floor(seconds / 60) + ' minutes';}
-  if (seconds < 86400) {return Math.floor(seconds / 3600) + ' hours';}
-  return Math.floor(seconds / 86400) + ' days';
+  const minutes = Math.floor(seconds / 60);
+  if (minutes === 1) {return 'About a minute';}
+  if (minutes < 60) {return minutes + ' minutes';}
+  const hours = Math.round(seconds / 3600);
+  if (hours === 1) {return 'About an hour';}
+  if (hours < 48) {return hours + ' hours';}
+  if (hours < 24 * 14) {return Math.floor(hours / 24) + ' days';}
+  if (hours < 24 * 60) {return Math.floor(hours / 24 / 7) + ' weeks';}
+  if (hours < 24 * 365 * 2) {return Math.floor(hours / 24 / 30) + ' months';}
+  return Math.floor(seconds / 3600 / 24 / 365) + ' years';
 }
 
-function decodeFilters(value: string | null): Readonly<Record<string, readonly string[]>> {
+function decodeFilters(value: string | null, supported: readonly string[]): Readonly<Record<string, readonly string[]>> {
   if (!value) {return {};}
   let parsed: unknown;
   try {parsed = JSON.parse(value) as unknown;}
   catch {throw new ImageEngineError(400, 'filters must be a JSON object');}
   if (!isJsonObject(parsed)) {throw new ImageEngineError(400, 'filters must be a JSON object');}
+  assertSupportedFilters(parsed, supported);
   const result: Record<string, readonly string[]> = {};
   for (const [key, filter] of Object.entries(parsed)) {
     const values = filterValues(filter);
@@ -2259,6 +2411,11 @@ function stringValue(value: Record<string, unknown>, key: string): string | unde
 function stringArray(value: Record<string, unknown>, key: string): readonly string[] {
   const result = value[key];
   return Array.isArray(result) ? result.filter((item): item is string => typeof item === 'string') : [];
+}
+
+function numberValue(value: JsonObject, key: string): number | undefined {
+  const result = value[key];
+  return typeof result === 'number' && Number.isFinite(result) ? result : undefined;
 }
 
 function booleanValue(value: Record<string, unknown>, key: string, fallback: boolean): boolean {

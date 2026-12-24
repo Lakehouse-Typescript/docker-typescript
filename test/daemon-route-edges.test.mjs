@@ -277,6 +277,45 @@ test('Image pruning validates filters and removes only eligible dangling images'
   assert.deepEqual(events.since(0).map(({ Action }) => Action), ['delete', 'delete', 'delete', 'prune']);
 });
 
+test('Image lists keep tagged parents and match references by repository and tag', async (t) => {
+  const image = (Id, RepoTags, extra = {}) => ({ Id, RepoTags, RepoDigests: [], ParentId: '', Labels: {}, Created: 1, Size: 1, ...extra });
+  const summaries = [image('base', ['team/app:1', 'app:latest', 'app:2']), image('intermediate', [], { ParentId: 'base' }),
+    image('child', ['child:1'], { ParentId: 'intermediate', Labels: { stage: 'final' } })];
+  const images = { async listMetadata() {return { summaries, records: [], indexDigests: new Map() };} };
+  const api = await serverFor(t, { images, containers: { containers: { async imageUsageCounts() {return new Map();} } } });
+  const list = async (filters, query = '') => (await api('GET', '/images/json?filters=' + encodeURIComponent(JSON.stringify(filters)) + query)).json();
+  assert.deepEqual((await list({})).map(({ Id }) => Id), ['base', 'child']);
+  assert.deepEqual((await list({}, '&all=1')).map(({ Id }) => Id), ['base', 'intermediate', 'child']);
+  for (const [reference, tags] of [['app', ['app:latest', 'app:2']], ['app:2', ['app:2']], ['*/app', ['team/app:1']],
+    ['a*', ['app:latest', 'app:2']], ['pp', []]]) {
+    assert.deepEqual((await list({ reference: [reference] })).flatMap(({ RepoTags }) => RepoTags), tags, reference);
+  }
+  assert.deepEqual((await list({ 'label!': ['stage'] })).map(({ Id }) => Id), ['base']);
+});
+
+test('API versions and log formats are reported in the Docker form', async (t) => {
+  const containers = {
+    async hasTerminal(id) {return id === 'terminal';},
+    async logs() {return Buffer.from('');},
+  };
+  const type = async (apiVersion, id) => (await (await serverFor(t, { containers, apiVersion }))('GET', '/containers/' + id + '/logs')).headers['content-type'];
+  assert.equal(await type('1.57', 'plain'), 'application/vnd.docker.multiplexed-stream');
+  assert.equal(await type('1.57', 'terminal'), 'application/vnd.docker.raw-stream');
+  assert.equal(await type('1.41', 'plain'), 'application/vnd.docker.raw-stream');
+  for (const [apiVersion, message] of [
+    ['1.99', 'client version 1.99 is too new. Maximum supported API version is 1.57'],
+    ['1.10', 'client version 1.10 is too old. Minimum supported API version is 1.40, please upgrade your client to a newer version'],
+  ]) {
+    const response = await (await serverFor(t, { apiVersion }))('GET', '/version');
+    assert.equal(response.status, 400);
+    assert.equal(response.json().message, message);
+  }
+  const { Os, Arch, Components } = (await (await serverFor(t))('GET', '/version')).json();
+  assert.equal(Components[0].Details.Os, Os);
+  assert.equal(Components[0].Details.Arch, Arch);
+  assert.ok(Object.values(Components[0].Details).every((value) => typeof value === 'string' && value));
+});
+
 test('Image manifest summaries include image, attestation and unavailable blob details', async (t) => {
   const digest = (character) => 'sha256:' + character.repeat(64);
   const indexDigest = digest('a');
@@ -300,7 +339,7 @@ test('Image manifest summaries include image, attestation and unavailable blob d
       platform: { os: 'linux', architecture: 'amd64', variant: 'v2', 'os.version': '1', 'os.features': ['feature'], extra: true },
       urls: ['https://example.test/manifest'], annotations: { title: 'image', ignored: 1 } },
     { mediaType: 'application/vnd.oci.image.manifest.v1+json', digest: attestationDigest, size: attestationManifest.length,
-      artifactType: 'application/vnd.in-toto+json' },
+      artifactType: 'application/vnd.in-toto+json', annotations: { 'vnd.docker.reference.digest': imageManifestDigest } },
     { mediaType: 'application/vnd.oci.artifact.manifest.v1+json', digest: unknownDigest, size: 7, data: 'inline' },
   ] }));
   const blobs = new Map([[indexDigest, index], [rootManifestDigest, rootManifest],
@@ -337,6 +376,8 @@ test('Image manifest summaries include image, attestation and unavailable blob d
     Containers: [], Size: { Unpacked: 0 },
   });
   assert.equal(result.Manifests[2].ImageData, undefined);
+  // The Docker CLI reads this field without checking it when it lists images.
+  assert.deepEqual(result.Manifests.map(({ AttestationData }) => AttestationData), [undefined, undefined, { For: imageManifestDigest }, undefined]);
   assert.deepEqual(result.Manifests[1].Descriptor.platform, {
     os: 'linux', architecture: 'amd64', variant: 'v2', 'os.version': '1', 'os.features': ['feature'],
   });
@@ -350,11 +391,12 @@ test('Image manifest summaries include image, attestation and unavailable blob d
   blobs.set(indexDigest, index);
 
   const referenceFilter = encodeURIComponent(JSON.stringify({
-    unknown: ['ignored'], dangling: ['false'], reference: ['example:lat?st'],
+    dangling: ['false'], reference: ['example:lat?st'],
   }));
   const filtered = await api('GET', '/images/json?filters=' + referenceFilter);
   assert.equal(filtered.status, 200, filtered.text);
   assert.deepEqual(filtered.json().map(({ Id }) => Id), ['index-image']);
+  assert.equal((await api('GET', '/images/json?filters=' + encodeURIComponent('{"unknown":["ignored"]}'))).status, 400);
   const beforeSelf = encodeURIComponent(JSON.stringify({ before: ['index-image'] }));
   assert.deepEqual((await api('GET', '/images/json?filters=' + beforeSelf)).json(), []);
 
@@ -691,16 +733,25 @@ test('Container pruning skips missing IDs and totals writable layer sizes', asyn
         { State: 'created' },
         { Id: 'running', State: 'running', SizeRw: 20 },
         { Id: 'paused', State: 'paused', SizeRw: 20 },
+        { Id: 'restarting', State: 'restarting', SizeRw: 20 },
+        { Id: 'started', State: 'exited', SizeRw: 20 },
+        { Id: 'gone', State: 'dead', SizeRw: 20 },
         { Id: 'stopped', State: 'exited', SizeRw: 13 },
       ];
     },
-    async remove(id) {removed.push(id);},
+    async remove(id) {
+      if (id === 'broken') {throw new ImageEngineError(500, 'fixture failure');}
+      if (id !== 'stopped') {throw new ImageEngineError(id === 'gone' ? 404 : 409, 'changed since the listing');}
+      removed.push(id);
+    },
   };
   const api = await serverFor(t, { containers });
   const response = await api('POST', '/containers/prune');
   assert.equal(response.status, 200, response.text);
   assert.deepEqual(response.json(), { ContainersDeleted: ['stopped'], SpaceReclaimed: 13 });
   assert.deepEqual(removed, ['stopped']);
+  containers.list = async () => [{ Id: 'broken', State: 'exited' }];
+  assert.equal((await api('POST', '/containers/prune')).status, 500);
 });
 
 test('Route handlers destroy a response when a stream fails after headers are sent', async () => {
@@ -716,6 +767,7 @@ test('Route handlers destroy a response when a stream fails after headers are se
     destroy(error) {this.destroyed = true; this.error = error; this.emit('close');}
   }
   const containers = {
+    async hasTerminal() {return false;},
     async validateLogs() {},
     async *streamLogs() {yield Buffer.from('before failure'); throw new Error('log stream disconnected');},
   };
@@ -742,6 +794,7 @@ test('Follow log streams abort and release listeners after either client close s
   }
   const signals = [];
   const containers = {
+    async hasTerminal() {return false;},
     async validateLogs() {},
     async *streamLogs(_id, _query, signal) {
       signals.push(signal);
@@ -924,6 +977,10 @@ test('Swarm log routes skip vanished containers and merge followed streams', asy
     async inspectTask() {return task('missing');},
   };
   const containers = {
+    async hasTerminal(id) {
+      if (id === 'missing') {throw new ImageEngineError(404, 'container disappeared');}
+      return false;
+    },
     async logs(id) {
       if (failLogs) {throw new ImageEngineError(500, 'log storage failed');}
       if (id === 'missing') {throw new ImageEngineError(404, 'container disappeared');}
@@ -973,6 +1030,7 @@ test('Followed Swarm logs stop reading after the client disconnects', async (t) 
     async listTasks() {return [{ ID: 'task', Status: { ContainerStatus: { ContainerID: 'container' } } }];},
   };
   const containers = {
+    async hasTerminal() {return false;},
     async *streamLogs(_id, _query, signal) {
       signal.addEventListener('abort', () => observedAbort(signal.reason?.message), { once: true });
       try {
@@ -1168,6 +1226,27 @@ test('Image create streams registry pull progress and emits a pull event', async
   const failureLines = failed.text.trim().split('\n').map(JSON.parse);
   assert.match(failureLines[0].status, /Pulling from/);
   assert.equal(failureLines[1].errorDetail.code, 404);
+  assert.match(failureLines[1].error, /^manifest for registry\.example\.test\/team\/missing:latest not found/);
+});
+
+test('Image pulls explain refused registry requests like Docker', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'docker-ts-pull-refused-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const images = new ImageStore(join(root, 'data'));
+  await images.initialize();
+  const api = await serverFor(t, { images, containers: { events: new EngineEventBus() } });
+  const pull = async (status, query) => {
+    t.mock.method(globalThis, 'fetch', async () => Response.json({ errors: [{ message: 'registry reason' }] }, { status }));
+    return (await api('POST', '/images/create?fromImage=registry.example.test/team/app' + query)).text.trim().split('\n').map(JSON.parse).at(-1);
+  };
+  for (const query of ['&tag=1', '']) {
+    const denied = await pull(403, query);
+    assert.equal(denied.error, "pull access denied for registry.example.test/team/app, repository does not exist or may require 'docker login': registry reason");
+    assert.equal(denied.errorDetail.code, 404);
+  }
+  const digest = 'sha256:' + 'a'.repeat(64);
+  assert.equal((await pull(404, '&tag=' + encodeURIComponent(digest))).error, 'manifest for registry.example.test/team/app@' + digest + ' not found: registry reason');
+  assert.match((await pull(500, '&tag=1')).error, /HTTP 500: registry reason/);
 });
 
 test('Distribution inspection cancels its registry request when the client disconnects', async (t) => {
@@ -1463,7 +1542,9 @@ test('Build route streams image output, canonical tags, and post-progress errors
   await images.initialize();
   const events = new EngineEventBus();
   const sessions = [];
-  const api = await serverFor(t, { containers: { events }, images,
+  const containers = { events, async create() {return { Id: 'runner' };}, async start() {}, async wait() {return { StatusCode: 3 };},
+    async logs() {return Buffer.alloc(0);}, async kill() {}, async remove() {} };
+  const api = await serverFor(t, { containers, images,
     plugins: { referencedBlobDigests() {return [];} }, buildSessions: { secretProvider(id) {
       sessions.push(id);
       return { async getSecret() {return undefined;}, async listenSshAgent() {return undefined;} };
@@ -1499,11 +1580,16 @@ test('Build route streams image output, canonical tags, and post-progress errors
 
   await writeFile(join(context, 'Dockerfile'), 'FROM scratch\nCOPY missing /missing\n');
   const invalidArchive = execFileSync('tar', ['-cf', '-', '-C', context, '.']);
+  await writeFile(join(context, 'Dockerfile'), 'FROM scratch\nRUN fail\n');
+  const command = await api('POST', '/build', execFileSync('tar', ['-cf', '-', '-C', context, '.']));
+  const message = 'RUN failed at Dockerfile line 2 with exit code 3';
+  assert.deepEqual(command.text.trim().split('\n').map(JSON.parse).at(-1), { error: message, errorDetail: { message, code: 3 } });
+  cleanupLogs.length = 1;
   const failed = await api('POST', '/build?t=example.test/build:failure', invalidArchive);
   assert.equal(failed.status, 200, failed.text);
   const failure = failed.text.trim().split('\n').map(JSON.parse).at(-1);
   assert.match(failure.error, /did not match any files/);
-  assert.equal(failure.errorDetail.code, 400);
+  assert.deepEqual(failure.errorDetail, { message: failure.error });
   assert.equal(cleanupLogs.length, 2);
   assert.deepEqual(cleanupLogs[0], ['Image build blob cleanup failed:', 'fixture cleanup failure']);
 });

@@ -1,5 +1,5 @@
-import { request as httpRequest, type IncomingMessage, type RequestOptions } from 'node:http';
-import { request as httpsRequest } from 'node:https';
+import { request as httpRequest, type IncomingMessage } from 'node:http';
+import { request as httpsRequest, type RequestOptions as HttpsRequestOptions } from 'node:https';
 import {
   assertSupportedApiVersion,
   ENGINE_API_VERSION,
@@ -7,12 +7,27 @@ import {
 import { DockerApiError } from './error-definitions.js';
 
 
+/** PEM-encoded material for an endpoint that uses TLS. */
+export interface DockerClientTlsOptions {
+  /** Certificate authority that signed the Engine certificate. */
+  readonly ca?: string | Buffer;
+  /** Client certificate, for an Engine that requires mutual TLS. */
+  readonly cert?: string | Buffer;
+  /** Private key of the client certificate. */
+  readonly key?: string | Buffer;
+}
+
 export interface DockerClientOptions {
   /** Docker Engine endpoint, such as a Unix socket or HTTP URL. */
   readonly host?: string;
+  /** TLS material. A `tcp://` host uses HTTPS when this is set. */
+  readonly tls?: DockerClientTlsOptions;
   /** Engine API version used for versioned requests. */
   readonly apiVersion?: string;
-  /** Per-request timeout in milliseconds. */
+  /**
+   * Time in milliseconds that a request can stay idle. `wait()` and `exec.start()` last as long as
+   * the container process, so for them it limits only the time to connect.
+   */
   readonly timeoutMs?: number;
   /** Maximum response body size in bytes. */
   readonly maxResponseBytes?: number;
@@ -79,7 +94,14 @@ export interface DockerContainerLogsOptions {
   readonly tail?: number | 'all';
 }
 
+/** Options for a request that lasts as long as a container process. */
+export interface DockerLongRequestOptions {
+  /** Cancels the request. The container process keeps running. */
+  readonly signal?: AbortSignal;
+}
+
 export interface DockerContainerStopOptions {
+  /** Grace period before the Engine kills the container. The request timeout is extended by this time. */
   readonly timeoutSeconds?: number;
   readonly signal?: string;
 }
@@ -93,7 +115,9 @@ export interface DockerContainerRemoveOptions {
 export interface DockerContainerExecOptions {
   readonly Cmd: readonly string[];
   readonly AttachStdin?: boolean;
+  /** Return standard output from `start()`. Defaults to true. */
   readonly AttachStdout?: boolean;
+  /** Return standard error from `start()`. Defaults to true. */
   readonly AttachStderr?: boolean;
   readonly Tty?: boolean;
   readonly Env?: readonly string[];
@@ -124,22 +148,37 @@ type Endpoint =
   | Readonly<{ kind: 'unix'; socketPath: string }>
   | Readonly<{ kind: 'http'; protocol: 'http:' | 'https:'; hostname: string; port?: number }>;
 
+type RequestSettings = Readonly<{
+  versioned?: boolean;
+  allowNotModified?: boolean;
+  /** Extra idle time, or 'unlimited' when only the connection attempt has a limit. */
+  extraIdleMs?: number | 'unlimited';
+  signal?: AbortSignal | undefined;
+  onContentType?: (contentType: string) => void;
+}>;
+
 type Request = (
   method: string,
   path: string,
   body?: unknown,
-  options?: Readonly<{ versioned?: boolean; allowNotModified?: boolean }>,
+  options?: RequestSettings,
 ) => Promise<Buffer>;
+
+const DEFAULT_STOP_TIMEOUT_SECONDS = 10;
+const RAW_STREAM_TYPE = 'application/vnd.docker.raw-stream';
+const MULTIPLEXED_STREAM_TYPE = 'application/vnd.docker.multiplexed-stream';
 
 export class DockerClient {
   readonly apiVersion: string;
   readonly containers: DockerContainersClient;
   readonly #endpoint: Endpoint;
+  readonly #tls: DockerClientTlsOptions | undefined;
   readonly #timeoutMs: number;
   readonly #maxResponseBytes: number;
 
   constructor(options: DockerClientOptions = {}) {
-    this.#endpoint = parseEndpoint(options.host ?? 'unix:///var/run/docker.sock');
+    this.#endpoint = parseEndpoint(options.host ?? 'unix:///var/run/docker.sock', options.tls !== undefined);
+    this.#tls = options.tls;
     this.apiVersion = assertSupportedApiVersion(options.apiVersion ?? ENGINE_API_VERSION);
     this.#timeoutMs = positiveInteger(options.timeoutMs ?? 30_000, 'timeoutMs');
     this.#maxResponseBytes = positiveInteger(
@@ -165,7 +204,7 @@ export class DockerClient {
     method: string,
     path: string,
     body?: unknown,
-    options?: Readonly<{ versioned?: boolean; allowNotModified?: boolean }>,
+    options?: RequestSettings,
   ): Promise<T> {
     const bytes = await this.#request(method, path, body, options);
     if (bytes.length === 0) return undefined as T;
@@ -182,7 +221,7 @@ export class DockerClient {
     method: string,
     path: string,
     body?: unknown,
-    options: Readonly<{ versioned?: boolean; allowNotModified?: boolean }> = {},
+    options: RequestSettings = {},
   ): Promise<Buffer> {
     const requestPath = `${options.versioned === false ? '' : `/v${this.apiVersion}`}${path}`;
     const encodedBody = body === undefined ? undefined : Buffer.from(JSON.stringify(body));
@@ -191,9 +230,12 @@ export class DockerClient {
       headers['content-type'] = 'application/json';
       headers['content-length'] = String(encodedBody.byteLength);
     }
-    const requestOptions: RequestOptions = this.#endpoint.kind === 'unix'
+    const requestOptions: HttpsRequestOptions = this.#endpoint.kind === 'unix'
       ? { socketPath: this.#endpoint.socketPath, path: requestPath, method, headers }
       : {
+        ...(this.#tls?.ca === undefined ? {} : { ca: this.#tls.ca }),
+        ...(this.#tls?.cert === undefined ? {} : { cert: this.#tls.cert }),
+        ...(this.#tls?.key === undefined ? {} : { key: this.#tls.key }),
         protocol: this.#endpoint.protocol,
         hostname: this.#endpoint.hostname,
         ...(this.#endpoint.port === undefined ? {} : { port: this.#endpoint.port }),
@@ -201,6 +243,8 @@ export class DockerClient {
         method,
         headers,
       };
+
+    if (options.signal !== undefined) requestOptions.signal = options.signal;
 
     return new Promise((resolve, reject) => {
       const handleResponse = (response: IncomingMessage): void => {
@@ -215,12 +259,13 @@ export class DockerClient {
           }
           chunks.push(bytes);
         });
-        response.once('error', reject);
+        response.on('error', reject);
         response.once('end', () => {
           const content = Buffer.concat(chunks, responseBytes);
           const statusCode = response.statusCode ?? 502;
           if ((statusCode >= 200 && statusCode < 300) ||
             (statusCode === 304 && options.allowNotModified === true)) {
+            options.onContentType?.(response.headers['content-type']?.split(';')[0]?.trim().toLowerCase() ?? '');
             resolve(content);
             return;
           }
@@ -234,10 +279,23 @@ export class DockerClient {
       const request = this.#endpoint.kind === 'http' && this.#endpoint.protocol === 'https:'
         ? httpsRequest(requestOptions, handleResponse)
         : httpRequest(requestOptions, handleResponse);
-      request.setTimeout(this.#timeoutMs, () => {
-        request.destroy(new Error(`Docker Engine request timed out after ${this.#timeoutMs} ms`));
-      });
-      request.once('error', reject);
+      const unlimited = options.extraIdleMs === 'unlimited';
+      const idleMs = this.#timeoutMs + (typeof options.extraIdleMs === 'number' ? options.extraIdleMs : 0);
+      const connectTimer = unlimited ? setTimeout(() => {
+        request.destroy(new Error(`Docker Engine connection timed out after ${idleMs} ms`));
+      }, idleMs) : undefined;
+      if (unlimited) {
+        request.once('socket', (socket) => {
+          if (!socket.connecting) clearTimeout(connectTimer);
+          else socket.once(requestOptions.protocol === 'https:' ? 'secureConnect' : 'connect', () => clearTimeout(connectTimer));
+        });
+        request.once('close', () => clearTimeout(connectTimer));
+      } else {
+        request.setTimeout(idleMs, () => {
+          request.destroy(new Error(`Docker Engine request timed out after ${idleMs} ms`));
+        });
+      }
+      request.on('error', reject);
       request.end(encodedBody);
     });
   }
@@ -314,6 +372,7 @@ export class DockerContainer {
     return this.#requestJson('GET', `/containers/${encodeURIComponent(this.id)}/json${suffix}`);
   }
 
+  /** Returns the selected log output in the order in which the container wrote it. */
   async logs(options: DockerContainerLogsOptions = {}): Promise<Buffer> {
     const query = new URLSearchParams({
       stdout: String(options.stdout ?? true),
@@ -323,13 +382,27 @@ export class DockerContainer {
     if (options.since !== undefined) query.set('since', String(options.since));
     if (options.until !== undefined) query.set('until', String(options.until));
     if (options.tail !== undefined) query.set('tail', String(options.tail));
-    return this.#request('GET', `/containers/${encodeURIComponent(this.id)}/logs?${query}`);
+    let contentType = '';
+    const output = await this.#request('GET', `/containers/${encodeURIComponent(this.id)}/logs?${query}`, undefined, {
+      onContentType: (value) => { contentType = value; },
+    });
+    if (contentType === MULTIPLEXED_STREAM_TYPE) return Buffer.concat(decodeFrames(output).map((frame) => frame.content));
+    // Engines before API 1.42 send framed output as a raw stream too. Only the container configuration tells them apart.
+    if (contentType === RAW_STREAM_TYPE && output.length > 0 && (await this.inspect()).Config?.Tty === false) {
+      return Buffer.concat(decodeFrames(output).map((frame) => frame.content));
+    }
+    return output;
   }
 
-  async wait(condition: 'not-running' | 'next-exit' | 'removed' = 'not-running'): Promise<DockerContainerWaitResponse> {
+  async wait(
+    condition: 'not-running' | 'next-exit' | 'removed' = 'not-running',
+    options: DockerLongRequestOptions = {},
+  ): Promise<DockerContainerWaitResponse> {
     return this.#requestJson(
       'POST',
       `/containers/${encodeURIComponent(this.id)}/wait?${new URLSearchParams({ condition })}`,
+      undefined,
+      { extraIdleMs: 'unlimited', signal: options.signal },
     );
   }
 
@@ -346,7 +419,10 @@ export class DockerContainer {
       'POST',
       `/containers/${encodeURIComponent(this.id)}/stop${query.size === 0 ? '' : `?${query}`}`,
       undefined,
-      { allowNotModified: true },
+      {
+        allowNotModified: true,
+        extraIdleMs: (options.timeoutSeconds ?? DEFAULT_STOP_TIMEOUT_SECONDS) * 1_000,
+      },
     );
   }
 
@@ -362,20 +438,18 @@ export class DockerContainer {
   }
 
   async exec(options: DockerContainerExecOptions): Promise<DockerExec> {
-    if (options.Cmd.length === 0 || options.Cmd.some((part) => part.length === 0)) {
-      throw new TypeError('Container exec Cmd must contain non-empty command arguments');
-    }
+    if (!options.Cmd[0]) throw new TypeError('Container exec Cmd must start with a command');
     const result = await this.#requestJson<{ readonly Id: string }>(
       'POST',
       `/containers/${encodeURIComponent(this.id)}/exec`,
-      options,
+      { AttachStdout: true, AttachStderr: true, ...options },
     );
     if (!result?.Id) throw new TypeError('Docker Engine did not return an exec ID');
     return new DockerExec(this.#request, result.Id, options.Tty === true);
   }
 
-  async #requestJson<T>(method: string, path: string, body?: unknown): Promise<T> {
-    const bytes = await this.#request(method, path, body);
+  async #requestJson<T>(method: string, path: string, body?: unknown, options?: RequestSettings): Promise<T> {
+    const bytes = await this.#request(method, path, body, options);
     if (bytes.length === 0) return undefined as T;
     try {
       return JSON.parse(bytes.toString('utf8')) as T;
@@ -399,12 +473,21 @@ export class DockerExec {
     this.id = id;
   }
 
-  async start(): Promise<Buffer | DockerExecOutput> {
+  /** Runs the command and returns its output once it exits. */
+  async start(options: DockerLongRequestOptions = {}): Promise<Buffer | DockerExecOutput> {
     const output = await this.#request('POST', `/exec/${encodeURIComponent(this.id)}/start`, {
       Detach: false,
       Tty: this.#tty,
-    });
+    }, { extraIdleMs: 'unlimited', signal: options.signal });
     return this.#tty ? output : decodeMultiplexedStream(output);
+  }
+
+  /** Runs once and inspects the exit status. TTY output is combined in stdout. */
+  async run(options: DockerLongRequestOptions = {}): Promise<DockerExecOutput & { exitCode: number | null }> {
+    const output = await this.start(options);
+    const inspection = await this.inspect();
+    const streams = Buffer.isBuffer(output) ? { stdout: output, stderr: Buffer.alloc(0) } : output;
+    return { ...streams, exitCode: inspection.Running ? null : inspection.ExitCode ?? null };
   }
 
   async inspect(): Promise<DockerExecInspection> {
@@ -413,18 +496,22 @@ export class DockerExec {
   }
 }
 
-function parseEndpoint(host: string): Endpoint {
+function parseEndpoint(host: string, tls: boolean): Endpoint {
   if (host.startsWith('unix://')) {
+    if (tls) throw new TypeError('TLS options require an HTTPS or tcp:// Docker host');
     const socketPath = decodeURIComponent(new URL(host).pathname);
     if (!socketPath.startsWith('/')) throw new TypeError('Unix socket host must use an absolute path');
     return { kind: 'unix', socketPath };
   }
-  const normalizedHost = host.startsWith('tcp://') ? `http://${host.slice('tcp://'.length)}` : host;
+  const normalizedHost = host.startsWith('tcp://') ? `${tls ? 'https' : 'http'}://${host.slice('tcp://'.length)}` : host;
   const url = new URL(normalizedHost);
   if ((url.protocol !== 'http:' && url.protocol !== 'https:') ||
     url.username.length > 0 || url.password.length > 0 ||
     (url.pathname !== '' && url.pathname !== '/') || url.search.length > 0 || url.hash.length > 0) {
     throw new TypeError('Docker host must be a Unix socket path or an HTTP(S) endpoint');
+  }
+  if (tls && url.protocol !== 'https:') {
+    throw new TypeError('TLS options require an HTTPS or tcp:// Docker host');
   }
   const port = url.port.length === 0 ? undefined : Number(url.port);
   return {
@@ -435,25 +522,32 @@ function parseEndpoint(host: string): Endpoint {
   };
 }
 
+type StreamFrame = Readonly<{ stream: 1 | 2; content: Buffer }>;
+
 function decodeMultiplexedStream(bytes: Buffer): DockerExecOutput {
-  const stdout: Buffer[] = [];
-  const stderr: Buffer[] = [];
+  const frames = decodeFrames(bytes);
+  const collect = (stream: 1 | 2): Buffer =>
+    Buffer.concat(frames.filter((frame) => frame.stream === stream).map((frame) => frame.content));
+  return { stdout: collect(1), stderr: collect(2) };
+}
+
+function decodeFrames(bytes: Buffer): readonly StreamFrame[] {
+  const frames: StreamFrame[] = [];
   let offset = 0;
   while (offset < bytes.length) {
-    if (bytes.length - offset < 8) throw new TypeError('Docker exec stream has a truncated frame header');
+    if (bytes.length - offset < 8) throw new TypeError('Docker stream has a truncated frame header');
     const stream = bytes[offset]!;
     if ((stream !== 1 && stream !== 2) || bytes[offset + 1] !== 0 ||
       bytes[offset + 2] !== 0 || bytes[offset + 3] !== 0) {
-      throw new TypeError('Docker exec stream has an invalid frame header');
+      throw new TypeError('Docker stream has an invalid frame header');
     }
-    const length = bytes.readUInt32BE(offset + 4);
     const start = offset + 8;
-    const end = start + length;
-    if (end > bytes.length) throw new TypeError('Docker exec stream has a truncated frame payload');
-    (stream === 1 ? stdout : stderr).push(bytes.subarray(start, end));
+    const end = start + bytes.readUInt32BE(offset + 4);
+    if (end > bytes.length) throw new TypeError('Docker stream has a truncated frame payload');
+    frames.push({ stream, content: bytes.subarray(start, end) });
     offset = end;
   }
-  return { stdout: Buffer.concat(stdout), stderr: Buffer.concat(stderr) };
+  return frames;
 }
 
 function parseJson(bytes: Buffer): unknown {

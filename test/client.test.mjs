@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
+import { createServer as createTlsServer } from 'node:https';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import test from 'node:test';
 
+import { generate } from 'selfsigned';
 import { DockerApiError, DockerClient } from 'docker-typescript';
 import { DockerClient as DockerClientSubpath } from 'docker-typescript/client';
 
@@ -91,7 +93,7 @@ test('typed Docker client covers version, container lifecycle, logs and exec', a
   assert.equal(requests.find((request) => request.method === 'POST' && request.path.includes('/containers/create'))?.body,
     JSON.stringify({ Image: 'alpine', Cmd: ['echo', 'hello'] }));
   assert.equal(requests.find((request) => request.path === '/v1.57/containers/container-1/exec')?.body,
-    JSON.stringify({ Cmd: ['echo', 'hello'] }));
+    JSON.stringify({ AttachStdout: true, AttachStderr: true, Cmd: ['echo', 'hello'] }));
 
   await assert.rejects(docker.containers.get('missing').inspect(), (error) =>
     error instanceof DockerApiError && error.statusCode === 404 && error.message === 'container not found');
@@ -117,6 +119,89 @@ test('typed Docker client connects through a Unix socket and validates settings'
   assert.throws(() => new DockerClient({ apiVersion: '1.39' }), /Unsupported Engine API version/);
   assert.throws(() => new DockerClient({ host: 'ftp://localhost:2375' }), /HTTP\(S\) endpoint/);
   assert.throws(() => new DockerClient({ timeoutMs: 0 }), /timeoutMs/);
+});
+
+test('typed Docker client removes stream framing from container logs', async (t) => {
+  const framed = Buffer.concat([frame(1, 'out\n'), frame(2, 'err\n'), frame(1, 'more\n')]);
+  const containers = {
+    current: { type: 'application/vnd.docker.multiplexed-stream', body: framed },
+    older: { type: 'application/vnd.docker.raw-stream', body: framed, tty: false },
+    terminal: { type: 'application/vnd.docker.raw-stream', body: Buffer.from('raw\r\n'), tty: true },
+    truncated: { type: 'application/vnd.docker.multiplexed-stream', body: framed.subarray(0, 10) },
+  };
+  const server = createServer((request, response) => {
+    const [, id, action] = /\/containers\/([^/]+)\/(logs|json)/.exec(request.url);
+    if (action === 'json') {sendJson(response, 200, { Id: id, Config: { Tty: containers[id].tty } }); return;}
+    response.setHeader('content-type', containers[id].type);
+    response.end(containers[id].body);
+  });
+  const { port } = await listen(server);
+  t.after(() => close(server));
+  const docker = new DockerClient({ host: `http://127.0.0.1:${port}` });
+  const logs = async (id) => (await docker.containers.get(id).logs()).toString();
+  assert.equal(await logs('current'), 'out\nerr\nmore\n');
+  assert.equal(await logs('older'), 'out\nerr\nmore\n');
+  assert.equal(await logs('terminal'), 'raw\r\n');
+  await assert.rejects(logs('truncated'), /truncated frame payload/);
+});
+
+test('typed Docker client waits longer than its request timeout for container processes', { timeout: 20000 }, async (t) => {
+  const execBodies = [];
+  const server = createServer(async (request, response) => {
+    let body = '';
+    for await (const chunk of request) body += chunk;
+    if (request.url.endsWith('/exec')) {execBodies.push(JSON.parse(body)); sendJson(response, 201, { Id: 'exec-1' }); return;}
+    const reply = () => {
+      if (request.url.includes('/wait')) {sendJson(response, 200, { StatusCode: 3 });}
+      else if (request.url.includes('/stop')) {response.statusCode = 204; response.end();}
+      else if (request.url.endsWith('/start')) {response.end(frame(1, 'late'));}
+      else {sendJson(response, 200, {});}
+    };
+    const timer = setTimeout(reply, 400);
+    response.once('close', () => clearTimeout(timer));
+  });
+  const { port } = await listen(server);
+  t.after(() => {server.closeAllConnections(); return close(server);});
+  const docker = new DockerClient({ host: `http://127.0.0.1:${port}`, timeoutMs: 100 });
+  const container = docker.containers.get('container-1');
+  await assert.rejects(container.inspect(), /timed out after 100 ms/);
+  await assert.rejects(container.stop({ timeoutSeconds: 0 }), /timed out after 100 ms/);
+  await container.stop({ timeoutSeconds: 2 });
+  assert.deepEqual(await container.wait(), { StatusCode: 3 });
+  const exec = await container.exec({ Cmd: ['printf', '%s', ''], AttachStderr: false });
+  assert.equal((await exec.start()).stdout.toString(), 'late');
+  assert.deepEqual(execBodies, [{ AttachStdout: true, AttachStderr: false, Cmd: ['printf', '%s', ''] }]);
+  await assert.rejects(container.wait('not-running', { signal: AbortSignal.timeout(50) }), { name: 'AbortError' });
+  await assert.rejects(exec.start({ signal: AbortSignal.abort() }), { name: 'AbortError' });
+  await assert.rejects(container.exec({ Cmd: [] }), TypeError);
+  await assert.rejects(container.exec({ Cmd: ['', 'argument'] }), TypeError);
+});
+
+test('typed Docker client connects with mutual TLS', async (t) => {
+  const { cert, private: key } = await generate([{ name: 'commonName', value: 'localhost' }], {
+    keyType: 'ec', curve: 'P-256', algorithm: 'sha256',
+    extensions: [
+      { name: 'basicConstraints', cA: true },
+      { name: 'keyUsage', digitalSignature: true, keyCertSign: true },
+      { name: 'extKeyUsage', serverAuth: true, clientAuth: true },
+      { name: 'subjectAltName', altNames: [{ type: 7, ip: '127.0.0.1' }] },
+    ],
+  });
+  const server = createTlsServer({ ca: cert, cert, key, requestCert: true, rejectUnauthorized: true }, (request, response) => {
+    if (request.url.includes('/wait')) {setTimeout(() => sendJson(response, 200, { StatusCode: 0 }), 1500);}
+    else {sendJson(response, 200, { ApiVersion: '1.57' });}
+  });
+  const { port } = await listen(server);
+  t.after(() => {server.closeAllConnections(); return close(server);});
+  const tls = { ca: cert, cert, key };
+  const docker = new DockerClient({ host: `tcp://127.0.0.1:${port}`, tls, timeoutMs: 1000 });
+  assert.equal((await docker.version()).ApiVersion, '1.57');
+  assert.deepEqual(await docker.containers.get('container-1').wait(), { StatusCode: 0 });
+  await assert.rejects(new DockerClient({ host: `https://127.0.0.1:${port}`, tls: { ca: cert } }).version());
+  await assert.rejects(new DockerClient({ host: `https://127.0.0.1:${port}` }).version());
+  for (const host of ['unix:///var/run/docker.sock', 'http://127.0.0.1:2375']) {
+    assert.throws(() => new DockerClient({ host, tls }), /TLS options require/);
+  }
 });
 
 function frame(stream, text) {
@@ -147,3 +232,13 @@ function close(server) {
     server.close((error) => error ? reject(error) : resolve());
   });
 }
+
+test('exec.run preserves combined TTY output and nonzero exit status', async () => {
+  const { DockerExec } = await import('docker-typescript');
+  const exec = new DockerExec(async (method, path) => {
+    if (method === 'POST' && path === '/exec/demo/start') return Buffer.from('hello');
+    assert.equal(path, '/exec/demo/json');
+    return Buffer.from('{"ID":"demo","Running":false,"ExitCode":7}');
+  }, 'demo', true);
+  assert.deepEqual(await exec.run(), { stdout: Buffer.from('hello'), stderr: Buffer.alloc(0), exitCode: 7 });
+});

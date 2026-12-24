@@ -77,7 +77,7 @@ export async function scanSbom(context: { images: ImageStore; containers: Contai
     const created = await context.containers.create({ Image: scanner.id, Entrypoint: args, Cmd: [], Env: env,
       WorkingDir: typeof config.WorkingDir === 'string' ? config.WorkingDir : '/',
       User: typeof config.User === 'string' ? config.User : '',
-      HostConfig: { NetworkMode: 'bridge', Tmpfs: { '/tmp': '' }, Mounts: [
+      HostConfig: { NetworkMode: 'bridge', Tmpfs: { '/tmp': 'exec' }, Mounts: [
         { Type: 'bind', Source: root, Target: '/run/src/core/sbom', ReadOnly: true },
         { Type: 'bind', Source: directory, Target: '/run/out', ReadOnly: false },
       ] } }, 'sbom-' + randomUUID());

@@ -188,6 +188,8 @@ test('IPAM parsing handles malformed ranges, gateways and embedded IPv4 addresse
     { Subnet: '172.30.98.0/24', Gateway: '172.30.99.1' },
     { Subnet: '172.30.100.0/24', IPRange: '172.30.100.0/24/extra' },
     { Subnet: '172.30.101.0/24', IPRange: '172.30.101.0/33' },
+    { Subnet: '172.30.107.5/24' },
+    { Subnet: 'fd42:95::5/64' },
     { Subnet: 'fd42:96::/64/extra' },
     { Subnet: 'fd42:97::/128' },
     { Subnet: 'fd42:98::/64', Gateway: 'invalid' },
@@ -207,7 +209,7 @@ test('IPAM parsing handles malformed ranges, gateways and embedded IPv4 addresse
     } }] } }), { statusCode: 400 });
 
   const mapped = await networks.createNetwork({ Name: 'mapped-v6', ConfigOnly: true, EnableIPv4: false, EnableIPv6: true,
-    IPAM: { Config: [{ Subnet: '::ffff:192.0.2.1/120' }] } });
+    IPAM: { Config: [{ Subnet: '::ffff:192.0.2.0/120' }] } });
   const uncompressed = await networks.createNetwork({ Name: 'uncompressed-v6', ConfigOnly: true, EnableIPv4: false, EnableIPv6: true,
     IPAM: { Config: [{ Subnet: '2001:db8:1:2:3:4:5:6/127' }] } });
   assert.ok((await networks.inspectNetwork(mapped.Id)).IPAM.Config[0].Subnet.startsWith('::ffff:'));

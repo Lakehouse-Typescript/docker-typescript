@@ -36,7 +36,7 @@ test('Volumes copy image data and combine explicit mounts, tmpfs and inherited m
   assert.equal(mounts.find((mount) => mount.destination === '/host').propagation, 'shared');
   assert.equal(mounts.find((mount) => mount.destination === '/image').imageId, 'other-id');
   assert.deepEqual(mounts.find((mount) => mount.destination === '/scratch').tmpfsOptions, { size: 65536, mode: 0o1777, noexec: true });
-  assert.deepEqual(mounts.find((mount) => mount.destination === '/unparsed-size').tmpfsOptions, { size: 'large' });
+  assert.deepEqual(mounts.find((mount) => mount.destination === '/unparsed-size').tmpfsOptions, { size: 'large', mode: 0o1777 });
   assert.equal(mounts.filter((mount) => mount.anonymous).length, 2);
   sources.set('source', { mounts });
   const inherited = await attach({ VolumesFrom: ['source:ro'], Mounts: [{ Type: 'volume', Source: 'override', Target: '/cache' }] });
@@ -68,6 +68,32 @@ test('Volume options and mount specifications are validated', async (t) => {
   ]) {await assert.rejects(attach(host), undefined, JSON.stringify(host));}
   await assert.rejects(attach({}, { Volumes: { relative: {} } }), { statusCode: 502 });
   await assert.rejects(attach({}, {}, { Volumes: { relative: {} } }), { statusCode: 400 });
+});
+
+test('Bind modes and tmpfs options are applied or rejected', async (t) => {
+  const { root, attach } = await fixture(t);
+  const hostPath = join(root, 'host');
+  await mkdir(hostPath);
+  for (const mode of ['readonly', 'ro,rw', 'ro,', 'nocopy', 'shared,private']) {
+    await assert.rejects(attach({ Binds: [hostPath + ':/host:' + mode] }), { statusCode: 400, message: 'invalid mode: ' + mode });
+  }
+  for (const destination of ['/', '//', '/a/..']) {
+    await assert.rejects(attach({ Binds: ['data:' + destination] }), { statusCode: 400 }, destination);
+    await assert.rejects(attach({ Mounts: [{ Type: 'volume', Source: 'data', Target: destination }] }), { statusCode: 400 }, destination);
+  }
+  const [uncopied] = await attach({ Binds: ['uncopied:/cache:ro,nocopy'] });
+  assert.equal(uncopied.readWrite, false);
+  await assert.rejects(readFile(join(uncopied.source, 'seed')), { code: 'ENOENT' });
+
+  const tmpfs = async (TmpfsOptions) => (await attach({ Mounts: [{ Type: 'tmpfs', Target: '/memory', TmpfsOptions }] }))[0].tmpfsOptions;
+  assert.deepEqual(await tmpfs({ SizeBytes: 4096, Mode: 0o700, Options: [['exec'], ['uid', '5']] }), { size: 4096, mode: 0o700, exec: true, uid: '5' });
+  for (const options of [{ SizeBytes: -1 }, { SizeBytes: '1m' }, { Mode: 0o10000 }, { Options: ['exec'] }, { Options: [['unknown']] }]) {
+    await assert.rejects(tmpfs(options), { statusCode: 400 }, JSON.stringify(options));
+  }
+  const short = async (options) => (await attach({ Tmpfs: { '/memory': options } }))[0];
+  assert.deepEqual((await short('ro,noexec,exec,nr_inodes=10')).tmpfsOptions, { ro: true, exec: true, nr_inodes: '10' });
+  assert.equal((await short('ro')).readWrite, false);
+  for (const options of ['sizes=1m', 'mode=999', 'unknown']) {await assert.rejects(short(options), { statusCode: 400 }, options);}
 });
 
 test('Volume creation rolls back local records and plugin failures', async (t) => {

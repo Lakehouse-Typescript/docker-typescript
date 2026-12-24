@@ -6,6 +6,7 @@ export {
   DockerContainersClient,
   DockerExec,
   type DockerClientOptions,
+  type DockerClientTlsOptions,
   type DockerContainerCreateOptions,
   type DockerContainerExecOptions,
   type DockerContainerInspect,
@@ -18,6 +19,7 @@ export {
   type DockerExecInspection,
   type DockerExecOutput,
   type DockerInfo,
+  type DockerLongRequestOptions,
   type DockerVersion,
 } from './client.js';
 export { defaultEngineConfig, parseListenTarget, type EngineConfig, type ListenTarget } from './daemon/config.js';

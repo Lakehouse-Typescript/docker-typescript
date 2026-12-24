@@ -46,12 +46,23 @@ test('Failed build commands report output and release intermediate resources', a
     const expected = failure === 'exit' ? /exit code 42/ : failure === 'start' ? /start failed/ : /aborted/;
     await assert.rejects(buildImage(images, containers, defaultEngineConfig(), createReadStream(archive), {
       ...options, signal: controller.signal, onProgress(event) {progress.push(event);},
-    }), expected);
+    }), (error) => {
+      assert.match(String(error), expected);
+      assert.equal(error.exitCode, failure === 'exit' ? 42 : undefined);
+      return true;
+    });
     assert.equal(calls.at(-1), 'remove');
     assert.equal((await images.list()).length, 0);
     if (failure === 'exit') {
       assert.deepEqual(calls, ['create', 'start', 'wait', 'logs', 'kill', 'wait', 'remove']);
-      assert.ok(progress.some((event) => event.stream === 'command output\n'));
+      assert.deepEqual(progress.map((event) => event.stream),
+        ['Step 1/2 : FROM scratch\n', 'Step 2/2 : RUN echo failed\n', 'command output\n']);
+      // Even a quiet build has to show why it failed.
+      const quiet = [];
+      await assert.rejects(buildImage(images, containers, defaultEngineConfig(), createReadStream(archive), {
+        ...options, quiet: true, onProgress(event) {quiet.push(event.stream);},
+      }), expected);
+      assert.deepEqual(quiet, ['command output\n']);
     }
     if (failure === 'start') {assert.deepEqual(calls, ['create', 'start', 'kill', 'remove']);}
     if (failure === 'cancel') {assert.deepEqual(calls, ['create', 'remove']);}

@@ -546,5 +546,5 @@ test('Swarm tasks pull missing images from the configured registry', async (t) =
   assert.equal(result, undefined);
   assert.ok(requests.includes('/v2/missing/manifests/latest'));
   assert.deepEqual(reports.map((status) => status.state), ['preparing', 'rejected']);
-  assert.match(reports.at(-1).error, /404/);
+  assert.match(reports.at(-1).error, /^manifest for 127\.0\.0\.1:\d+\/missing:latest not found/);
 });

@@ -92,6 +92,10 @@ test('Swarm API manages resources, nodes, task status and service logs', { timeo
       if (!states.has(id)) {throw new ImageEngineError(404, 'container missing');}
       return { State: states.get(id) };
     },
+    async hasTerminal(id) {
+      if (!states.has(id)) {throw new ImageEngineError(404, 'container missing');}
+      return false;
+    },
     async logs(id) {
       if (!states.has(id)) {throw new ImageEngineError(404, 'container missing');}
       return Buffer.from(id + '\n');

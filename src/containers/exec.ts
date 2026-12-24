@@ -4,12 +4,15 @@ import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/p
 import { type IncomingMessage, type ServerResponse } from 'node:http';
 import { join } from 'node:path';
 import { type Socket } from 'node:net';
-import { type Writable } from 'node:stream';
+import { type Readable, type Writable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { ImageEngineError } from '../images/errors.js';
 import { ContainerStore, isJsonObject } from './store.js';
 import { settleBeforeTimeout } from './timeout.js';
-import { DEFAULT_CONTAINER_PATH, mergeEnvironment } from './environment.js';
+import { linuxCapabilities } from './capabilities.js';
+import { commandStartFailure, runtimeErrorText } from './command-errors.js';
+import { StartupOutput } from './startup-output.js';
+import { defaultEnvironment, mergeEnvironment } from './environment.js';
 import { type JsonObject, type StoredContainer } from './types.js';
 import {
   consoleBridgePaths,
@@ -50,6 +53,8 @@ type ExecChild = Readonly<{
 }>;
 type Creation = { pending: number; cancelled: boolean };
 
+const MAX_RUNTIME_OUTPUT_LENGTH = 8_192;
+
 export class ExecManager {
   private readonly recordsDirectory: string;
   private readonly processDirectory: string;
@@ -69,6 +74,7 @@ export class ExecManager {
     private readonly containers: ContainerStore,
     options: ExecRuntimeOptions = {},
     private readonly refreshContainer: (reference: string) => Promise<StoredContainer> = (reference) => containers.get(reference),
+    private readonly onEvent: (action: string, containerId: string, attributes: Readonly<Record<string, string>>) => void = () => undefined,
   ) {
     const execRoot = join(containers.dataRoot, 'exec');
     this.recordsDirectory = join(execRoot, 'records');
@@ -140,9 +146,6 @@ export class ExecManager {
     const command = stringArray(body, 'Cmd');
     if (command.length === 0) {throw new ImageEngineError(400, 'Exec configuration requires a non-empty Cmd');}
     const environment = stringArray(body, 'Env');
-    if (environment.some((entry) => !/^[^=]+=/.test(entry))) {
-      throw new ImageEngineError(400, 'Exec Env values must use KEY=value form');
-    }
     const config = { ...body };
     for (const key of ['AttachStdin', 'AttachStdout', 'AttachStderr', 'Tty', 'Privileged'] as const) {
       if (config[key] !== undefined && typeof config[key] !== 'boolean') {throw new ImageEngineError(400, key + ' must be a boolean');}
@@ -155,7 +158,9 @@ export class ExecManager {
     const pidPath = join(this.pidDirectory, id + '.pid');
     const imageConfig = asObject(container.imageConfig.config);
     const user = stringValue(config, 'User') || stringValue(container.config, 'User') || stringValue(imageConfig, 'User') || '';
-    const execEnv = mergeEnvironment(['PATH=' + DEFAULT_CONTAINER_PATH], [
+    const execEnv = mergeEnvironment(defaultEnvironment(
+      stringValue(container.config, 'Hostname') || container.id.slice(0, 12), booleanValue(config, 'Tty', false),
+    ), [
       ...stringArray(imageConfig, 'Env'), ...stringArray(container.config, 'Env'), ...environment,
     ]);
     const runtimeSpecValue: unknown = JSON.parse(await readFile(join(container.bundlePath, 'config.json'), 'utf8')) as unknown;
@@ -170,6 +175,8 @@ export class ExecManager {
       args: command,
       env: execEnv,
       cwd: workingDirectory,
+      ...(config.Privileged === true ? { capabilities: { bounding: linuxCapabilities, effective: linuxCapabilities,
+        inheritable: [], permitted: linuxCapabilities, ambient: [] } } : {}),
     };
     const record: ExecRecord = {
       id,
@@ -193,7 +200,14 @@ export class ExecManager {
       await rm(processPath, { force: true });
       throw error;
     }
+    this.emit('exec_create', record);
     return { Id: id, Warnings: [] };
+  }
+
+  private emit(action: 'exec_create' | 'exec_start' | 'exec_die', record: ExecRecord, exitCode?: number): void {
+    const command = stringArray(record.config, 'Cmd').join(' ');
+    this.onEvent(action === 'exec_die' ? action : action + ': ' + command, record.containerId,
+      { execID: record.id, ...(exitCode === undefined ? {} : { exitCode: String(exitCode) }) });
   }
 
   async startHttp(reference: string, config: unknown, request: IncomingMessage, response: ServerResponse): Promise<void> {
@@ -324,7 +338,10 @@ export class ExecManager {
       await this.resetAfterStartFailure(claimed);
       throw new ImageEngineError(500, 'Could not start exec process: ' + errorMessage(error), { cause: error });
     }
-    if (tty) {child.stderr?.resume();}
+    let runtimeOutput = '';
+    child.stderr?.on('data', (chunk: Buffer) => {
+      if (runtimeOutput.length < MAX_RUNTIME_OUTPUT_LENGTH) {runtimeOutput += chunk.toString('utf8');}
+    });
     const childRun: ExecChild = {
       process: child,
       stdin: tty ? consoleBridge?.stdin ?? undefined : child.stdin ?? undefined,
@@ -342,6 +359,7 @@ export class ExecManager {
       throw new ImageEngineError(500, 'Could not execute OCI runtime: ' + errorMessage(error), { cause: error });
     }
     child.once('error', (error) => {void this.resetAfterStartFailure(claimed, error);});
+    this.emit('exec_start', claimed);
 
     if (hijacked) {
       const tty = booleanValue(claimed.config, 'Tty', false);
@@ -356,21 +374,33 @@ export class ExecManager {
 
     const attachStdout = booleanValue(claimed.config, 'AttachStdout', true);
     const attachStderr = booleanValue(claimed.config, 'AttachStderr', true);
-    const output = (stream: NodeJS.ReadableStream | null, index: 1 | 2, enabled: boolean): void => {
-      if (!stream) {return;}
+    const writeOutput = (index: 1 | 2, chunk: Buffer): boolean => {
+      if (destination.destroyed || ('writableEnded' in destination && destination.writableEnded)) {return true;}
+      return destination.write(tty ? chunk : multiplex(index, chunk));
+    };
+    const output = (stream: Readable, index: 1 | 2, enabled: boolean): void => {
       if (!enabled) {stream.resume(); return;}
       stream.on('data', (chunk: Buffer) => {
-        if (destination.destroyed || ('writableEnded' in destination && destination.writableEnded)) {return;}
-        const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-        const frame = tty ? bytes : multiplex(index, bytes);
-        if (!destination.write(frame)) {
-          stream.pause();
-          destination.once('drain', () => stream.resume());
-        }
+        if (writeOutput(index, Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))) {return;}
+        stream.pause();
+        const resume = (): void => {
+          destination.off('drain', resume);
+          destination.off('close', resume);
+          stream.resume();
+        };
+        destination.once('drain', resume);
+        destination.once('close', resume);
       });
     };
-    output(tty ? consoleBridge?.stdout ?? null : child.stdout, 1, tty ? attachStdout || attachStderr : attachStdout);
-    if (!tty) {output(child.stderr, 2, attachStderr);}
+    const startupOutput = new StartupOutput();
+    if (tty) {
+      if (consoleBridge?.stdout) {output(consoleBridge.stdout, 1, attachStdout || attachStderr);}
+    } else {
+      for (const [stream, index, enabled] of [[child.stdout, 1, attachStdout], [child.stderr, 2, attachStderr]] as const) {
+        if (!stream) {continue;}
+        startupOutput.add(stream, (chunk) => {if (enabled) {writeOutput(index, chunk);}}, () => output(stream, index, enabled));
+      }
+    }
 
     const stdinAttached = booleanValue(claimed.config, 'AttachStdin', false);
     if (stdinAttached && hijacked && destination instanceof Object && 'on' in destination) {
@@ -394,6 +424,7 @@ export class ExecManager {
     }
 
     void this.waitForPid(claimed.pidPath, exitPromise).then(async (pid) => {
+      if (pid > 0) {startupOutput.release();}
       const current = await this.get(claimed.id).catch(() => undefined);
       if (current?.status === 'running' && this.children.get(claimed.id) === childRun) {
         await this.save({ ...current, pid });
@@ -402,6 +433,16 @@ export class ExecManager {
 
     void exitPromise.then(async ({ code, signal }) => {
       this.children.delete(claimed.id);
+      // Without a PID file the runtime never started the command, so its output is a runtime error.
+      const started = await stat(claimed.pidPath).then(() => true, () => false);
+      let failedExitCode: number | undefined;
+      if (started || !code) {startupOutput.release();}
+      else {
+        startupOutput.discard();
+        const failure = execFailure(runtimeOutput);
+        failedExitCode = failure.exitCode;
+        if (attachStdout || attachStderr) {writeOutput(attachStdout ? 1 : 2, Buffer.from(failure.message + '\r\n'));}
+      }
       if (consoleBridge) {
         await settleBeforeTimeout(waitForChild(consoleBridge), 1_000);
         if (consoleBridge.exitCode === null && consoleBridge.signalCode === null) {consoleBridge.kill('SIGTERM');}
@@ -414,10 +455,11 @@ export class ExecManager {
           status: 'exited',
           running: false,
           pid: 0,
-          exitCode: code ?? signalExitCode(signal),
+          exitCode: failedExitCode ?? code ?? signalExitCode(signal),
           finishedAt: new Date().toISOString(),
         });
       }
+      this.emit('exec_die', claimed, failedExitCode ?? code ?? signalExitCode(signal));
       if (destination instanceof Object && 'end' in destination && !destination.destroyed) {destination.end();}
     }).catch(() => undefined);
 
@@ -462,10 +504,20 @@ export class ExecManager {
         }
         await new Promise((resolve) => setTimeout(resolve, 20));
       }
-      if (status.state === 'failed') {throw new ImageEngineError(500, status.message);}
+      if (status.state === 'failed') {
+        const failure = commandStartFailure(status.message);
+        if (!failure) {throw new ImageEngineError(500, execFailure(status.message).message);}
+        started = true;
+        if (consolePaths) {await stopConsoleBridge(consoleBridge, consolePaths).catch(() => undefined);}
+        await rm(statusPath, { force: true });
+        await this.save({ ...claimed, status: 'exited', running: false, pid: 0, exitCode: failure.exitCode, finishedAt: new Date().toISOString() });
+        throw new ImageEngineError(400, 'OCI runtime exec failed: exec failed: ' + failure.message);
+      }
       started = true;
       await this.save(status.state === 'running' ? { ...claimed, pid: status.pid, running: true }
         : { ...claimed, status: 'exited', running: false, pid: 0, exitCode: status.exitCode, finishedAt: new Date().toISOString() });
+      this.emit('exec_start', claimed);
+      void this.reportDetachedExit(claimed, statusPath).catch(() => undefined);
     } catch (error) {
       if (!started) {
         if (consolePaths) {await stopConsoleBridge(consoleBridge, consolePaths).catch(() => undefined);}
@@ -473,6 +525,17 @@ export class ExecManager {
         await rm(statusPath, { force: true }).catch(() => undefined);
       }
       throw error instanceof ImageEngineError ? error : new ImageEngineError(500, 'Could not start exec process: ' + errorMessage(error), { cause: error });
+    }
+  }
+
+  private async reportDetachedExit(record: ExecRecord, statusPath: string): Promise<void> {
+    for (let supervised = true; ;) {
+      const status = await readDetachedStatus(statusPath);
+      if (status?.state === 'exited') {this.emit('exec_die', record, status.exitCode); return;}
+      if (status?.state !== 'running' || !supervised) {return;}
+      // The supervisor writes the exit code just before it ends, so read the status once more after that.
+      supervised = processIsAlive(status.supervisorPid);
+      await new Promise((resolve) => {setTimeout(resolve, 200).unref();});
     }
   }
 
@@ -723,4 +786,12 @@ function isMissingFile(error: unknown): boolean {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+function execFailure(output: string): Readonly<{ exitCode: 126 | 127; message: string }> {
+  const text = runtimeErrorText(output) || 'the OCI runtime did not report a reason';
+  return {
+    exitCode: commandStartFailure(output)?.exitCode ?? (/executable file not found|no such file or directory/.test(text) ? 127 : 126),
+    message: 'OCI runtime exec failed: ' + (text.startsWith('exec failed') ? '' : 'exec failed: ') + text,
+  };
 }

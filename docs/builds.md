@@ -48,7 +48,8 @@ references and inherited `ONBUILD` instructions. Contexts can come from local fi
 HTTP downloads, and Git repositories with branch, subdirectory, and checksum
 options. Named build contexts support local directories, images, HTTP sources,
 and Git repositories through `--build-context`. Use `docker buildx build --load -t example .` to load
-an image or `docker buildx build --call=targets .` to list its stages.
+an image or `docker buildx build --call=targets .` to list its stages. `docker buildx du` lists the build cache, and
+`docker buildx prune` removes entries from it.
 OCI frontend images can be selected with a Dockerfile `# syntax=example/frontend:tag`
 directive or the `BUILDKIT_SYNTAX` build argument. The gateway also accepts
 `gateway.v0` requests and resolves named frontend contexts and registry credentials.

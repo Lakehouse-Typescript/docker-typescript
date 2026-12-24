@@ -38,6 +38,7 @@
   `GET /system/df?type=build-cache&verbose=1` lists cached build states, and
   `POST /build/prune` supports ID, parent, type, description, age, and usage
   filters, along with reserved, maximum-used, and minimum-free byte targets.
+  Buildx reads and prunes the same cache through the BuildKit `DiskUsage` and `Prune` calls.
 - Export images as Docker-compatible tar archives with an OCI image layout, and
   load Docker or OCI archives into the local content store. OCI imports verify
   content digests and support multi-platform indexes and platform selection.
@@ -87,7 +88,7 @@
   a new OCI layer. Mounted paths and runtime-managed files are excluded.
 - Run commands inside active containers through the Engine API exec endpoints,
   with Docker stream framing, upgraded interactive connections, TTY sessions,
-  and terminal resizing.
+  terminal resizing, privileged commands, and creation, start, and exit events.
 - Map host character and block devices into containers with cgroup access rules,
   and inject CDI devices from JSON or YAML specs with device nodes, mounts,
   hooks, environment, supplementary groups, and network interfaces. Privileged
@@ -99,6 +100,9 @@
 - Set per-device block I/O weights and read/write rate limits.
 - Share host or container PID and IPC namespaces, and select host UTS and cgroup
   namespaces.
+- Confine containers with a default seccomp profile that follows the granted capabilities, custom Docker or OCI
+  seccomp profiles, AppArmor profiles, `no-new-privileges`, and optional writable cgroups through
+  `HostConfig.SecurityOpt`.
 - Set network and IPC namespace-scoped kernel parameters for containers.
 - Configure the `/dev/shm` size, disable its mount with `IpcMode=none`, and set
   container paths that are masked or read-only.

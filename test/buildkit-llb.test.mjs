@@ -1266,7 +1266,7 @@ test('BuildKit execution validates mounts and releases failed execution resource
   context.containers = {
     containers: { async get(id) {return records.get(id);} },
     async create(config) {
-      assert.deepEqual(config.HostConfig.Tmpfs, { '/tmp': 'size=4096' });
+      assert.deepEqual(config.HostConfig.Tmpfs, { '/tmp': 'exec,size=4096' });
       assert.equal(config.Hostname, 'build');
       assert.equal(config.HostConfig.CgroupParent, 'builds');
       const rootfsPath = await mkdtemp(join(root, 'execution-'));

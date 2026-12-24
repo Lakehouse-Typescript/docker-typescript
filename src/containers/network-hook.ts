@@ -6,7 +6,7 @@ import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { defaultGatewayAttachment, networkAttachments, overlayVxlanInterfaceName, type ContainerNetwork, type ContainerNetworkEndpoint } from './types.js';
-import { hasEmbeddedDns, startContainerNetworkDns, stopContainerNetworkDns } from './network-dns.js';
+import { hasEmbeddedDns, requestNetworkDns, startContainerNetworkDns, stopContainerNetworkDns } from './network-dns.js';
 import { callPluginSocket } from '../plugins/client.js';
 import { networkNamespaceArgs } from './namespace-command.js';
 
@@ -58,6 +58,7 @@ export async function configureContainerNetwork(state: HookState, plan: NetworkP
     if (endpoints[0] && Object.keys(endpoints[0].ports).length > 0) {
       await configureSharedPortBindings(endpoints[0], plan.rootlessNamespace, plan.slirpPidPath);
     }
+    if (hasEmbeddedDns(plan, plan.containerId)) {await requestNetworkDns(dnsPidPath(plan));}
     return;
   }
   if (plan.mode === 'none') {

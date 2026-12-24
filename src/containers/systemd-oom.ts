@@ -171,8 +171,10 @@ export class SystemdOomTracker {
       const bus = uid === 0 ? systemBus() : sessionBus({
         busAddress: process.env.DBUS_SESSION_BUS_ADDRESS ?? 'unix:path=/run/user/' + uid + '/bus',
       });
-      bus.on('error', () => {if (this.connection === connection) {this.connection = undefined;}});
-      bus.connection.on('close', () => {if (this.connection === connection) {this.connection = undefined;}});
+      const discard = () => {if (this.connection === connection) {this.connection = undefined;}};
+      bus.on('error', discard);
+      bus.connection.on('error', discard);
+      bus.connection.on('close', discard);
       return bus;
     });
     this.connection = connection;

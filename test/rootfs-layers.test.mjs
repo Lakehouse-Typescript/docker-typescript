@@ -80,15 +80,108 @@ test('Mount destinations replace incompatible files and links', async (t) => {
   const root = await fixture(t);
   await writeFile(join(root, 'file'), 'old');
   await mkdir(join(root, 'directory'));
-  await symlink('directory', join(root, 'alias'));
   await ensureRootfsDestination(root, '/file/child', true);
   await ensureRootfsDestination(root, '/directory', false);
-  await ensureRootfsDestination(root, '/alias/child', false);
   assert.equal((await lstat(join(root, 'file'))).isDirectory(), true);
   assert.equal((await lstat(join(root, 'directory'))).isFile(), true);
-  assert.equal((await lstat(join(root, 'alias'))).isDirectory(), true);
-  assert.equal((await lstat(join(root, 'alias', 'child'))).isFile(), true);
   await assert.rejects(ensureRootfsDestination(root, 'relative', true), { statusCode: 400 });
+});
+
+test('Mount destinations follow links inside the root filesystem and never leave it', async (t) => {
+  const outer = await fixture(t);
+  const root = join(outer, 'rootfs');
+  const outside = join(outer, 'outside');
+  await mkdir(join(root, 'usr', 'lib'), { recursive: true });
+  await mkdir(outside);
+  await writeFile(join(root, 'usr', 'lib', 'libc.so'), 'libc');
+  await symlink('usr/lib', join(root, 'lib'));
+  await symlink('/run', join(root, 'var-run'));
+  await symlink(outside, join(root, 'absolute'));
+  await symlink('../../../../outside', join(root, 'relative'));
+  await symlink('loop-b', join(root, 'loop-a'));
+  await symlink('loop-a', join(root, 'loop-b'));
+
+  assert.equal(await ensureRootfsDestination(root, '/lib/modules/kernel', true), join(root, 'usr', 'lib', 'modules', 'kernel'));
+  assert.equal(await readlink(join(root, 'lib')), 'usr/lib');
+  assert.equal(await readFile(join(root, 'lib', 'libc.so'), 'utf8'), 'libc');
+  assert.equal(await ensureRootfsDestination(root, '/var-run/docker.sock', false), join(root, 'run', 'docker.sock'));
+  assert.equal((await lstat(join(root, 'run', 'docker.sock'))).isFile(), true);
+  assert.equal(await ensureRootfsDestination(root, '/lib', true), join(root, 'usr', 'lib'));
+
+  assert.equal(await ensureRootfsDestination(root, '/absolute/file', false), join(root, outside, 'file'));
+  assert.equal(await ensureRootfsDestination(root, '/relative/file', false), join(root, 'outside', 'file'));
+  assert.deepEqual(await readdir(outside), []);
+  await assert.rejects(ensureRootfsDestination(root, '/loop-a/file', false), /too many symbolic links/);
+
+  await symlink('usr/lib/libc.so', join(root, 'config'));
+  assert.equal(await ensureRootfsDestination(root, '/config', false, false), join(root, 'config'));
+  assert.equal((await lstat(join(root, 'config'))).isFile(), true);
+  assert.equal(await readFile(join(root, 'usr', 'lib', 'libc.so'), 'utf8'), 'libc');
+});
+
+test('Layer entries without a parent directory entry follow links from lower layers', async (t) => {
+  const root = await fixture(t);
+  const source = join(root, 'source');
+  await mkdir(join(source, 'usr', 'lib'), { recursive: true });
+  await mkdir(join(source, 'usr', 'kept'), { mode: 0o711 });
+  await chmod(join(source, 'usr', 'kept'), 0o711);
+  await writeFile(join(source, 'usr', 'lib', 'libc.so'), 'libc');
+  await writeFile(join(source, 'usr', 'lib', 'stale'), 'stale');
+  await symlink('usr/lib', join(source, 'lib'));
+  await symlink('usr/lib', join(source, 'replaced'));
+  const images = new ImageStore(join(root, 'store'));
+  await images.initialize();
+  const image = await saveFilesystemImage(images, { rootfsPath: source,
+    platform: { os: 'linux', architecture: process.arch === 'x64' ? 'amd64' : process.arch },
+    config: {}, tags: [], history: [], createdBy: 'base' });
+
+  const layer = join(root, 'layer');
+  await mkdir(join(layer, 'lib', 'nested'), { recursive: true });
+  await mkdir(join(layer, 'replaced'));
+  await mkdir(join(layer, 'usr', 'kept'), { recursive: true });
+  await mkdir(join(layer, 'new'));
+  await writeFile(join(layer, 'lib', 'implicit\n\u00e9'), 'implicit');
+  await writeFile(join(layer, 'lib', 'nested', 'deep'), 'deep');
+  await writeFile(join(layer, 'lib', '.wh.stale'), '');
+  await writeFile(join(layer, 'usr', 'kept', 'file'), 'file');
+  await writeFile(join(layer, 'new', 'file'), 'file');
+  const archive = join(root, 'layer.tar');
+  execFileSync('tar', ['--create', '--no-recursion', '--owner=7', '--group=8', '--file', archive, '--directory', layer,
+    'lib/implicit\n\u00e9', 'lib/nested/deep', 'lib/.wh.stale', 'usr/kept/file', 'new/file', 'replaced']);
+  const content = await readFile(archive);
+  const digest = 'sha256:' + createHash('sha256').update(content).digest('hex');
+  const descriptor = { mediaType: 'application/vnd.oci.image.layer.v1.tar', digest, size: content.length };
+  await writeFile(images.blobPath(digest), content);
+
+  const check = async (output) => {
+    assert.equal(await readlink(join(output, 'lib')), 'usr/lib');
+    assert.equal(await readFile(join(output, 'usr', 'lib', 'implicit\n\u00e9'), 'utf8'), 'implicit');
+    assert.equal(await readFile(join(output, 'lib', 'nested', 'deep'), 'utf8'), 'deep');
+    assert.equal(await readFile(join(output, 'lib', 'libc.so'), 'utf8'), 'libc');
+    await assert.rejects(lstat(join(output, 'usr', 'lib', 'stale')), { code: 'ENOENT' });
+    assert.equal((await lstat(join(output, 'usr', 'kept'))).mode & 0o777, 0o711);
+    assert.equal((await lstat(join(output, 'new'))).mode & 0o777, 0o755);
+    assert.equal((await lstat(join(output, 'replaced'))).isDirectory(), true);
+    if (process.getuid() !== 0) {
+      const owners = await readOwnership(output);
+      assert.deepEqual(owners.get('usr/lib/nested/deep'), { uid: 7, gid: 8 });
+      assert.equal(owners.has('lib/nested/deep'), false);
+      assert.equal(owners.has('usr/kept'), false);
+    }
+  };
+  const output = join(root, 'output');
+  await prepareContainerRootfs(images, { ...image, manifestDigest: 'sha256:' + 'e'.repeat(64),
+    manifest: { ...image.manifest, layers: [...image.manifest.layers, descriptor] } }, output);
+  await check(output);
+
+  const unpacked = join(root, 'unpacked');
+  await unpackImageLayer(images, descriptor, unpacked);
+  for (const name of ['first', 'second']) {
+    const target = join(root, name);
+    await prepareContainerRootfs(images, image, target);
+    await applyImageLayerContents(unpacked, target);
+    await check(target);
+  }
 });
 
 test('Snapshotter root filesystems copy their root and materialize declared volumes', async (t) => {
@@ -150,7 +243,7 @@ test('Missing image layers clean up the unpack directory and retained caches sta
   assert.deepEqual(await readdir(dataRoot), []);
 
   const cacheName = image.manifestDigest.replace(':', '-');
-  const cacheDirectory = join(dataRoot, 'image-rootfs-v2', cacheName);
+  const cacheDirectory = join(dataRoot, 'image-rootfs-v3', cacheName);
   const legacyDirectory = join(dataRoot, 'image-rootfs', cacheName);
   await mkdir(cacheDirectory, { recursive: true });
   await mkdir(legacyDirectory, { recursive: true });

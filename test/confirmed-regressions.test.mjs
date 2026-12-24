@@ -186,6 +186,12 @@ test('Batch log encoders match individual records', () => {
     const batch = (type === 'json-file' ? encodeJsonLogBatch : encodeLocalLogBatch)(2, Buffer.concat(lines), time, attributes);
     assert.deepEqual(batch, expected);
   }
+  for (const text of ['\n', 'one\n\nthree\n', 'tab\tquote"slash\\\r\n', 'control\u0000\n']) {
+    const attrs = { tag: '$& $1' };
+    const records = text.slice(0, -1).split('\n').map((line) =>
+      encodeDriverLog({ type: 'json-file' }, 1, Buffer.from(line + '\n'), time, attrs));
+    assert.deepEqual(encodeJsonLogBatch(1, Buffer.from(text), time, attrs), Buffer.concat(records));
+  }
   assert.equal(encodeJsonLogBatch(1, Buffer.from([0xff, 0x0a]), time, {}), undefined);
   assert.equal(encodeLocalLogBatch(1, Buffer.from('partial'), time, {}), undefined);
   assert.equal(encodeLocalLogBatch(1, Buffer.from('x'.repeat(16384) + '\n'), time, {}), undefined);

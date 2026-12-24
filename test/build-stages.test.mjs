@@ -368,7 +368,7 @@ test('Build cache imports match the requested build and recover from invalid loc
     tags: ['cache-imported:latest'], quiet: false, onProgress(event) {progress.push(event);} });
   assert.equal(imported.id, original.id);
   assert.equal((await images.find('cache-imported:latest')).id, original.id);
-  assert.ok(progress.some((event) => event.stream === 'Using cache\n'));
+  assert.ok(progress.some((event) => event.stream === ' ---> Using cache\n'));
   await rm(cacheRoot, { recursive: true, force: true });
   let requestedKey;
   const remote = await build({ pruneStages: false, tags: ['cache-remote:latest'], async remoteCache(candidate) {
@@ -378,4 +378,37 @@ test('Build cache imports match the requested build and recover from invalid loc
   assert.equal(requestedKey, key);
   assert.equal(remote.id, original.id);
   assert.equal((await images.find('cache-remote:latest')).id, original.id);
+});
+
+test('COPY cache distinguishes directory sticky bits', async (t) => {
+  const { root, archive, build } = await fixture(t, 'FROM scratch\nCOPY folder /folder\n');
+  const context = join(root, 'context');
+  await mkdir(join(context, 'folder'));
+  await writeFile(join(context, 'folder', 'value'), 'same');
+  const instructionKey = async (mode) => {
+    await chmod(join(context, 'folder'), mode);
+    execFileSync('tar', ['-cf', archive, '-C', context, '.']);
+    const keys = [];
+    await build({ onInstructionCache: (key) => keys.push(key) });
+    assert.equal(keys.length, 1);
+    return keys[0];
+  };
+  const key = await instructionKey(0o755);
+  assert.equal(await instructionKey(0o755), key);
+  assert.notEqual(await instructionKey(0o1755), key);
+});
+
+test('ENV and ARG expand once and preserve quoted and escaped dollars', async (t) => {
+  const { build } = await fixture(t, [
+    'FROM scratch',
+    'ENV HOME=/foo',
+    "ARG RAW='$HOME'",
+    'ARG TEXT="two words"',
+    "ENV C='$HOME' D=\\$HOME E=$HOME F=$RAW G=$TEXT HOME=/bar H=$HOME",
+    '',
+  ].join('\n'));
+  const image = await build({});
+  assert.deepEqual(image.config.config.Env, [
+    'HOME=/bar', 'C=$HOME', 'D=$HOME', 'E=/foo', 'F=$HOME', 'G=two words', 'H=/foo',
+  ]);
 });

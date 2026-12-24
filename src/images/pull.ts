@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process';
 import { arch as hostArchitecture, platform as hostPlatform } from 'node:os';
 import { createGunzip } from 'node:zlib';
 import { pipeline } from 'node:stream/promises';
-import { ImageEngineError } from './errors.js';
+import { ImageEngineError, RegistryRequestError } from './errors.js';
 import { matchesOciPlatform, normalizeOciPlatform } from './platform.js';
 import { getRegistryOrigin, imageReferenceDigest, imageReferenceTag, normalizeDigest, parseImageReference, type ParsedImageReference } from './reference.js';
 import { RegistryClient } from './registry-client.js';
@@ -51,11 +51,13 @@ async function pullImageTransaction(
   const targetPlatform = parsePlatform(options.platform);
 
   if (reference.digest !== undefined || reference.tag !== undefined) {
-    return [await pullSingle(store, client, reference, targetPlatform, options)];
+    try {return [await pullSingle(store, client, reference, targetPlatform, options)];}
+    catch (error) {throw pullFailure(error, reference);}
   }
 
   await report(options, { status: 'Pulling all tags from ' + reference.familiarName });
-  const tags = await client.listTags(reference.repository, options.signal);
+  const tags = await client.listTags(reference.repository, options.signal)
+    .catch((error: unknown) => {throw pullFailure(error, reference);});
   if (tags.length === 0) {
     throw new ImageEngineError(404, 'No tags found for repository ' + reference.familiarName);
   }
@@ -66,6 +68,19 @@ async function pullImageTransaction(
     results.push(await pullSingle(store, client, taggedReference, targetPlatform, options));
   }
   return results;
+}
+
+/** Words the common registry refusals like Docker. Registries answer 401 for repositories that do not exist. */
+function pullFailure(error: unknown, reference: ParsedImageReference): unknown {
+  if (!(error instanceof RegistryRequestError)) {return error;}
+  const reason = error.detail ? ': ' + error.detail : '';
+  if (error.registryStatus === 401 || error.registryStatus === 403) {
+    return new ImageEngineError(404, 'pull access denied for ' + reference.familiarName
+      + ", repository does not exist or may require 'docker login'" + reason, { cause: error });
+  }
+  if (error.registryStatus !== 404) {return error;}
+  const name = reference.digest ? reference.familiarName + '@' + reference.digest : imageReferenceTag(reference);
+  return new ImageEngineError(404, 'manifest for ' + name + ' not found' + reason, { cause: error });
 }
 
 async function pullSingle(

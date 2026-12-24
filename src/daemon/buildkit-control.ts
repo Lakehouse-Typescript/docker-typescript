@@ -9,8 +9,9 @@ import { join, posix, sep } from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import type { ContainerEngine } from '../containers/engine.js';
-import { buildImage, dockerfileBuildWarnings, dockerfileLint, dockerfileOutline, dockerfileTargets, extractBuildContext } from '../images/build.js';
-import { ImageEngineError } from '../images/errors.js';
+import { buildCacheUsage, buildImage, dockerfileBuildWarnings, dockerfileLint, dockerfileOutline, dockerfileTargets, extractBuildContext,
+  matchingBuildCacheRecords, pruneBuildCache } from '../images/build.js';
+import { BuildCommandError, ImageEngineError } from '../images/errors.js';
 import { createImageIndex, saveFilesystemImage, withImageConfiguration } from '../images/create.js';
 import type { ImageStore } from '../images/store.js';
 import type { EngineConfig } from './config.js';
@@ -157,9 +158,7 @@ export class BuildkitControl {
   private dispatch(stream: ServerHttp2Stream, path: string, buildId: string): void {
     stream.on('error', () => undefined);
     void this.handle(stream, path, buildId).catch((error: unknown) => {
-      finishGrpc(stream, error instanceof BuildkitRpcError || error instanceof LlbError || error instanceof SourcePolicyError
-        || error instanceof ProvenanceError ? error.status : error instanceof ImageEngineError && error.statusCode === 400 ? 3 : 13,
-      error instanceof Error ? error.message : String(error));
+      finishGrpc(stream, grpcStatus(error), error instanceof Error ? error.message : String(error));
     });
   }
 
@@ -226,6 +225,28 @@ export class BuildkitControl {
           stream.once('close', () => {state.listeners.delete(listener); resolve();});
         });
       }
+    } else if (name === 'DiskUsage') {
+      const matching = await matchingBuildCacheRecords(this.images.dataRoot, { filters: cacheFilters((request as CacheRequest).filter) });
+      const usage = await buildCacheUsage(this.images.dataRoot);
+      writeGrpc(stream, method.responseSerialize({ record: usage.Items.filter((item) => matching.has(String(item.ID))).map((item) => ({
+        ID: item.ID, InUse: item.InUse, Size: item.Size, UsageCount: item.UsageCount, Description: item.Description,
+        RecordType: item.Type, Shared: item.Shared, Parents: item.Parents,
+        CreatedAt: protoTimestamp(Date.parse(String(item.CreatedAt))), LastUsedAt: protoTimestamp(Date.parse(String(item.LastUsedAt))),
+      })) }));
+    } else if (name === 'Prune') {
+      const { filter, all, keepDuration, reservedSpace, maxUsedSpace, minFreeSpace } = request as CacheRequest;
+      await pruneBuildCache(this.images.dataRoot, {
+        all: all === true,
+        filters: cacheFilters(filter),
+        ...(keepDuration ? { until: [Date.now() / 1000 - keepDuration / 1e9] } : {}),
+        ...(reservedSpace ? { reservedSpace } : {}),
+        ...(maxUsedSpace ? { maxUsedSpace } : {}),
+        ...(minFreeSpace ? { minFreeSpace } : {}),
+        onDeleted: (record) => writeGrpc(stream, method.responseSerialize({
+          ID: record.id, Size: record.size, Description: record.description, RecordType: record.type, Shared: record.shared,
+          Parents: record.parents, CreatedAt: protoTimestamp(record.createdAt * 1000), LastUsedAt: protoTimestamp(record.lastUsedAt * 1000),
+        })),
+      });
     } else if (name === 'Solve') {
       const solveRequest = request as SolveRequest;
       cacheEntries(solveRequest.cache);
@@ -1212,6 +1233,44 @@ export class BuildkitControl {
   }
 }
 
+type CacheRequest = Readonly<{
+  filter?: readonly string[]; all?: boolean; keepDuration?: number;
+  reservedSpace?: number; maxUsedSpace?: number; minFreeSpace?: number;
+}>;
+
+/** Reads containerd filters such as `id~=abc,type==regular` into the filters of the Engine API. */
+function cacheFilters(filters: readonly string[] = []): Record<string, string[]> {
+  const result: Record<string, string[]> = {};
+  for (const selector of filters.flatMap((filter) => filter.split(','))) {
+    if (!selector) {continue;}
+    const match = /^([a-z]+)(?:(==|~=)(.*))?$/.exec(selector);
+    const name = match?.[1] === 'parents' ? 'parent' : match?.[1] ?? '';
+    const flag = ['inuse', 'shared', 'private'].includes(name);
+    const pattern = match?.[2] === '~=';
+    if (!match || !(flag || ['id', 'parent', 'type', 'description'].includes(name)) || (!flag && !match[2])
+      || (pattern && !['id', 'parent', 'description'].includes(name))) {
+      throw new BuildkitRpcError(3, 'Unsupported build cache filter: ' + selector);
+    }
+    const value = (match[3] ?? 'true').replace(/^"(.*)"$/, '$1');
+    (result[name] ??= []).push(pattern ? value.replace(/^\^/, '') : value);
+  }
+  return result;
+}
+
+// Buildx reports status 13 (Internal) as a fault of the builder and exits with 100, so errors in the build itself need another one.
+function grpcStatus(error: unknown): number {
+  if (error instanceof BuildkitRpcError || error instanceof LlbError || error instanceof SourcePolicyError
+    || error instanceof ProvenanceError) {return error.status;}
+  if (error instanceof BuildCommandError) {return 2;}
+  if (!(error instanceof ImageEngineError)) {return 13;}
+  return ({ 400: 3, 401: 16, 403: 7, 404: 5, 409: 9, 501: 12 } as Record<number, number>)[error.statusCode] ?? 13;
+}
+
+function protoTimestamp(milliseconds: number): Readonly<{ seconds: number; nanos: number }> {
+  const seconds = Math.floor(milliseconds / 1000);
+  return { seconds, nanos: Math.floor((milliseconds - seconds * 1000) * 1e6) };
+}
+
 function writeGrpc(stream: ServerHttp2Stream, message: Buffer): void {
   if (!stream.destroyed && !stream.writableEnded) {stream.write(grpcFrame(message));}
 }
@@ -1219,7 +1278,8 @@ function writeGrpc(stream: ServerHttp2Stream, message: Buffer): void {
 function finishGrpc(stream: ServerHttp2Stream, status: number, message = ''): void {
   if (stream.destroyed || stream.writableEnded) {return;}
   const trailers = { 'grpc-status': String(status), ...(message ? { 'grpc-message': encodeURIComponent(message) } : {}) };
-  if (!stream.headersSent) {stream.respond({ ':status': 200, 'content-type': 'application/grpc', ...trailers }); stream.end(); return;}
+  // Without a message the status belongs in the only header block, which then has to end the stream.
+  if (!stream.headersSent) {stream.respond({ ':status': 200, 'content-type': 'application/grpc', ...trailers }, { endStream: true }); return;}
   stream.once('wantTrailers', () => {if (!stream.destroyed) {stream.sendTrailers(trailers);}});
   stream.end();
 }

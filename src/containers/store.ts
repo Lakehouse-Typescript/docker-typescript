@@ -83,9 +83,8 @@ export class ContainerStore {
       throw new ImageEngineError(400, 'Invalid container name: ' + name);
     }
     const normalized = name.replace(/^\//, '');
-    if ((await this.containerView()).names.has(normalized)) {
-      throw new ImageEngineError(409, 'Conflict. The container name ' + normalized + ' is already in use');
-    }
+    const owner = (await this.containerView()).names.get(normalized)?.[0];
+    if (owner) {throw nameConflict(normalized, owner.id);}
   }
 
   createId(): string {
@@ -110,9 +109,8 @@ export class ContainerStore {
 
   async create(container: Omit<StoredContainer, 'id'> & Readonly<{ id?: string }>): Promise<StoredContainer> {
     return this.withWriteLock(async () => {
-      if ((await this.containerView()).names.has(container.name)) {
-        throw new ImageEngineError(409, 'Conflict. The container name ' + container.name + ' is already in use');
-      }
+      const owner = (await this.containerView()).names.get(container.name)?.[0];
+      if (owner) {throw nameConflict(container.name, owner.id);}
       const record: StoredContainer = { ...container, id: container.id ?? this.createId() };
       await this.writeRecord(record);
       return record;
@@ -153,9 +151,11 @@ export class ContainerStore {
     const normalized = name.replace(/^\//, '');
     return this.withWriteLock(async () => {
       const current = await this.get(reference);
-      if ((await this.containerView()).names.get(normalized)?.some((container) => container.id !== current.id)) {
-        throw new ImageEngineError(409, 'Conflict. The container name ' + normalized + ' is already in use');
+      if (current.name === normalized) {
+        throw new ImageEngineError(400, 'Renaming a container with the same name as its current name');
       }
+      const owner = (await this.containerView()).names.get(normalized)?.find((container) => container.id !== current.id);
+      if (owner) {throw nameConflict(normalized, owner.id);}
       const updated = { ...current, name: normalized };
       await this.writeRecord(updated);
       return updated;
@@ -280,4 +280,9 @@ function errorMessage(error: unknown): string {
 async function syncDirectory(path: string): Promise<void> {
   const directory = await open(path, 'r');
   try {await directory.sync();} finally {await directory.close();}
+}
+
+function nameConflict(name: string, ownerId: string): ImageEngineError {
+  return new ImageEngineError(409, 'Conflict. The container name "/' + name + '" is already in use by container "' + ownerId
+    + '". You have to remove (or rename) that container to be able to reuse that name.');
 }

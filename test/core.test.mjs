@@ -172,7 +172,7 @@ test('CLI starts a Unix listener and shuts down on SIGTERM', { timeout: 30000 },
     child.once('error', reject);
     child.once('exit', (code) => reject(new Error('CLI exited before listening: ' + code)));
   });
-  assert.match(output, /Listening on/);
+  assert.match(output, /Listening on unix:\/\/\//);
   child.kill('SIGTERM');
   assert.deepEqual(await exit, [0, null]);
 });

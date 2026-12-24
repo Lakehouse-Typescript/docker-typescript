@@ -69,5 +69,5 @@ test('Image pull, push and build report failures after streaming progress', { ti
   const build = await call(socketPath, '/build', archive);
   assert.equal(build.status, 200);
   assert.ok(build.events.some(({ stream }) => stream?.includes('Step ')));
-  assert.ok(build.events.at(-1).errorDetail.code >= 400);
+  assert.deepEqual(build.events.at(-1).errorDetail, { message: build.events.at(-1).error });
 });

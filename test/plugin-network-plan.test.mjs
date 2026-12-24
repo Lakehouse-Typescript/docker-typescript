@@ -52,7 +52,7 @@ test('Starting a container synchronizes plugin interface and gateway details fro
 
 test('Starting a container refreshes DNS after a runtime failure', async () => {
   const calls = [];
-  const container = { id: 'container', links: [], mounts: [], network: { mode: 'none' } };
+  const container = { id: 'container', links: [], mounts: [], network: { mode: 'none' }, hostConfig: {} };
   const engine = Object.assign(Object.create(ContainerEngine.prototype), {
     containers: { async get() {return container;} },
     runtime: { async start() {throw new Error('runtime failed');} },

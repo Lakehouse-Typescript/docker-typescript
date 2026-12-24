@@ -144,7 +144,7 @@ RUN --network=none --mount=type=bind,source=value,target=/source --mount=type=ca
       assert.ok(body.Env.includes('TOKEN=secret-value'));
       assert.equal(await readFile(mounts.find((mount) => mount.Target === '/source').Source, 'utf8'), 'context');
       assert.equal(await readFile(mounts.find((mount) => mount.Target === '/run/token').Source, 'utf8'), 'secret-value');
-      assert.equal(mounts.find((mount) => mount.Target === '/tmp').TmpfsOptions.size, 2097152);
+      assert.deepEqual(mounts.find((mount) => mount.Target === '/tmp').TmpfsOptions, { SizeBytes: 2097152, Options: [['exec']] });
       await writeFile(join(mounts.find((mount) => mount.Target === '/cache').Source, 'cached'), 'cache');
       await writeFile(join(records.get(id).rootfsPath, 'result'), 'done');
     },
@@ -339,4 +339,92 @@ test('Dockerfile copies multiple heredocs and follows image destination links', 
   assert.equal(await readFile(join(output, 'target', 'two'), 'utf8'), 'value');
   await assert.rejects(build({ dockerfileContent: 'FROM scratch\nCOPY links/ /\nCOPY value /loop-a/file\n' }),
     /too many symbolic links/);
+});
+
+test('WORKDIR and COPY follow linked directories in the image without replacing them', async (t) => {
+  const { root, context, images, pack, build } = await fixture(t, [
+    'FROM scratch AS base',
+    'COPY base/ /',
+    'WORKDIR /lib/work',
+    'COPY value relative',
+    'COPY value /lib/direct/',
+    'FROM scratch',
+    'COPY --from=base /lib/one.jar /lib/latest.jar /exact/',
+    'COPY --from=base /lib/*.jar /pattern/',
+    'COPY --from=base /lib /tree',
+    'COPY --from=base --parents /lib/on?.jar /parents/',
+    '',
+  ].join('\n'));
+  await mkdir(join(context, 'base', 'usr', 'lib', 'nested'), { recursive: true });
+  await writeFile(join(context, 'base', 'usr', 'lib', 'one.jar'), 'one');
+  await writeFile(join(context, 'base', 'usr', 'lib', 'two.jar'), 'two');
+  await writeFile(join(context, 'base', 'usr', 'lib', 'nested', 'three.jar'), 'three');
+  await symlink('one.jar', join(context, 'base', 'usr', 'lib', 'latest.jar'));
+  await symlink('usr/lib', join(context, 'base', 'lib'));
+  await writeFile(join(context, 'value'), 'value');
+  pack();
+  const output = join(root, 'output');
+  await prepareContainerRootfs(images, await build({ target: 'base' }), output);
+  assert.ok((await lstat(join(output, 'lib'))).isSymbolicLink());
+  assert.equal(await readFile(join(output, 'usr', 'lib', 'work', 'relative'), 'utf8'), 'value');
+  assert.equal(await readFile(join(output, 'usr', 'lib', 'direct', 'value'), 'utf8'), 'value');
+
+  await prepareContainerRootfs(images, await build(), output);
+  assert.deepEqual((await readdir(join(output, 'exact'))).sort(), ['latest.jar', 'one.jar']);
+  assert.ok((await lstat(join(output, 'exact', 'latest.jar'))).isFile());
+  assert.equal(await readFile(join(output, 'exact', 'latest.jar'), 'utf8'), 'one');
+  assert.deepEqual((await readdir(join(output, 'pattern'))).sort(), ['latest.jar', 'one.jar', 'two.jar']);
+  assert.deepEqual((await readdir(join(output, 'tree'))).sort(), ['direct', 'latest.jar', 'nested', 'one.jar', 'two.jar', 'work']);
+  assert.ok((await lstat(join(output, 'tree', 'latest.jar'))).isSymbolicLink());
+  assert.equal(await readFile(join(output, 'parents', 'lib', 'one.jar'), 'utf8'), 'one');
+  await assert.rejects(build({ dockerfileContent: 'FROM scratch AS base\nCOPY value /value\nFROM scratch\nCOPY --from=base /*.jar /\n' }),
+    /COPY source does not exist: \/\*\.jar/);
+});
+
+test('COPY copies the target of a linked context source and tracks changes to it', async (t) => {
+  const { root, context, images, pack, build } = await fixture(t, [
+    'FROM scratch',
+    'COPY latest /renamed',
+    'COPY latest linked/inside /files/',
+    'COPY linked /directory/',
+    '',
+  ].join('\n'));
+  await mkdir(join(context, 'real'));
+  await writeFile(join(context, 'real', 'inside'), 'first');
+  await writeFile(join(context, 'hidden'), 'hidden');
+  await writeFile(join(context, '.dockerignore'), 'hidden\n');
+  await symlink('real/inside', join(context, 'latest'));
+  await symlink('real', join(context, 'linked'));
+  await symlink('hidden', join(context, 'to-hidden'));
+  await symlink('/etc/hostname', join(context, 'escape'));
+  const output = join(root, 'output');
+  for (const content of ['first', 'second']) {
+    await writeFile(join(context, 'real', 'inside'), content);
+    pack();
+    await prepareContainerRootfs(images, await build({ noCache: false }), output);
+    for (const path of ['renamed', 'files/latest', 'files/inside', 'directory/inside']) {
+      assert.ok((await lstat(join(output, path))).isFile(), path);
+      assert.equal(await readFile(join(output, path), 'utf8'), content, path);
+    }
+  }
+  for (const source of ['to-hidden', 'escape', 'hidden']) {
+    await assert.rejects(build({ dockerfileContent: 'FROM scratch\nCOPY ' + source + ' /\n' }), /did not match any files/, source);
+  }
+});
+
+test('Build contexts without tar padding or an end marker are accepted', async (t) => {
+  const { root, images, pack, build } = await fixture(t, 'FROM scratch\nCOPY Dockerfile /copy\n');
+  pack();
+  const archive = join(root, 'context.tar');
+  const entries = execFileSync('tar', ['-tvf', archive]).toString().trim().split('\n').length;
+  const { size } = await stat(archive);
+  assert.equal(entries, 2);
+  assert.ok(size > 1536);
+  const content = await readFile(archive);
+  const end = content.lastIndexOf('COPY Dockerfile /copy\n') + 'COPY Dockerfile /copy\n'.length;
+  assert.notEqual(end % 512, 0);
+  await writeFile(archive, content.subarray(0, end));
+  const output = join(root, 'output');
+  await prepareContainerRootfs(images, await build(), output);
+  assert.match(await readFile(join(output, 'copy'), 'utf8'), /^FROM scratch/);
 });

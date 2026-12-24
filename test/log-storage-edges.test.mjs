@@ -8,6 +8,7 @@ import test from 'node:test';
 import { gzipSync } from 'node:zlib';
 import { containerLogEventsPath, logCursors, logSegment, logSegmentsDirectory, readLogBatch } from '../dist/containers/log-storage.js';
 import { readLogIndex } from '../dist/containers/log-index.js';
+import { ContainerLogWriter } from '../dist/containers/log-writer.js';
 
 async function fixture(t) {
   const root = await mkdtemp(join(tmpdir(), 'docker-ts-log-storage-'));
@@ -134,4 +135,28 @@ test('Log replay tolerates short indexed files and reports unreadable rotated fi
   await rm(paths.stdoutPath);
   await mkdir(paths.stdoutPath + '.gz');
   await assert.rejects(readLogBatch(paths, [1], new Map([[0, 0]]), false), { code: 'EISDIR' });
+});
+
+test('A client that is attached while a container starts keeps its first output', async (t) => {
+  const paths = await fixture(t);
+  const journal = containerLogEventsPath(paths.stdoutPath);
+  // The journal has no format when the reader looks for it, but has one right afterwards.
+  const original = fs.promises.open;
+  let writer;
+  let raced = false;
+  fs.promises.open = async (path, ...args) => {
+    if (path !== journal || raced || args[0] !== 'r') {return original(path, ...args);}
+    raced = true;
+    writer = await ContainerLogWriter.open(paths.stdoutPath, paths.stderrPath);
+    throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+  };
+  syncBuiltinESMExports();
+  t.after(() => {fs.promises.open = original; syncBuiltinESMExports();});
+  const cursors = new Map();
+  assert.deepEqual(await readLogBatch(paths, [1, 2], cursors), []);
+  assert.equal(raced, true);
+  writer.stdout.write('first output\n');
+  await writer.close();
+  assert.equal(Buffer.concat((await readLogBatch(paths, [1, 2], cursors)).map(({ content }) => content)).toString(), 'first output\n');
+  assert.deepEqual(await readLogBatch(paths, [1, 2], cursors), []);
 });

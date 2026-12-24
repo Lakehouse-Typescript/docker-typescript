@@ -30,7 +30,7 @@ test('Container creation writes runtime configuration and cleans up rejected req
   const host = { NetworkMode: 'none', ExtraHosts: ['service:192.0.2.4', 'ipv6:2001:db8::4'],
     Dns: ['192.0.2.53'], DnsSearch: ['example.test'], DnsOptions: ['ndots:2'] };
   const { Id } = await engine.create({ Image: 'fixture', Hostname: 'app', Domainname: 'example.test',
-    WorkingDir: '/app/nested', Env: ['REMOVE', 'KEEP=overridden', 'PRESERVE=', '', '=ignored'], HostConfig: host },
+    WorkingDir: '/app/nested', Env: ['REMOVE', 'KEEP=overridden', 'PRESERVE='], HostConfig: host },
   'valid', 'linux/x86_64/v1');
   const container = await store.get(Id);
   assert.deepEqual(container.config.Env, ['KEEP=overridden', 'PRESERVE=']);
@@ -44,6 +44,10 @@ test('Container creation writes runtime configuration and cleans up rejected req
   assert.equal(await readFile(join(container.rootfsPath, 'etc', 'resolv.conf'), 'utf8'),
     'nameserver 192.0.2.53\nsearch example.test\noptions ndots:2\n');
 
+  for (const entry of ['', '=value']) {
+    await assert.rejects(engine.create({ Image: 'fixture', Env: [entry], HostConfig: host }, 'bad-environment'),
+      { statusCode: 400, message: 'invalid environment variable: ' + entry });
+  }
   await assert.rejects(engine.create(null), { statusCode: 400 });
   await assert.rejects(engine.create({}), /requires an Image/);
   await assert.rejects(engine.create({ Image: 'missing' }), /No such image/);
@@ -96,7 +100,7 @@ test('Container creation writes runtime configuration and cleans up rejected req
     [{ WorkingDir: 'relative' }, /absolute path/],
     [{ WorkingDir: '/../../outside' }, /escapes the container root filesystem/],
     [{ WorkingDir: '/file/nested' }, /non-directory/],
-    [{ Hostname: 'invalid name' }, /RFC 1123/],
+    [{ Hostname: 'invalid name' }, /Hostname must contain only letters/],
     [{ HostConfig: { NetworkMode: 'none', ExtraHosts: ['invalid'] } }, /hostname:ip-address/],
     [{ HostConfig: { NetworkMode: 'none', ExtraHosts: ['bad host:192.0.2.3'] } }, /hostname:ip-address/],
     [{ Healthcheck: { Test: ['CMD', 1] } }, /Healthcheck.Test must be an array of strings/],

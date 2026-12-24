@@ -152,7 +152,8 @@ test('Pruning and filters preserve resources still used by containers', { timeou
   assert.deepEqual(used.map((item) => item.Id), [network]);
   await expect('GET', '/networks' + filter({ type: ['invalid'] }), 400);
   await expect('GET', '/networks' + filter({ dangling: ['invalid'] }), 400);
-  assert.ok((await expect('POST', '/networks/prune', 200)).NetworksDeleted.includes(other));
+  const otherName = custom.find((item) => item.Id === other).Name;
+  assert.ok((await expect('POST', '/networks/prune', 200)).NetworksDeleted.includes(otherName));
   assert.ok((await expect('GET', '/networks/' + network, 200)).Id);
 
   const disposable = (await expect('POST', '/containers/create?name=disposable', 201, { Image: 'fixture',

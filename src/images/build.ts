@@ -1,21 +1,21 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { createReadStream, createWriteStream } from 'node:fs';
-import { chmod, chown, copyFile, lchown, lstat, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rename, rm, rmdir, statfs, symlink, utimes, writeFile } from 'node:fs/promises';
+import { appendFile, chmod, chown, copyFile, lchown, lstat, mkdir, mkdtemp, open, readFile, readdir, readlink, realpath, rename, rm, rmdir, stat, statfs, symlink, utimes, writeFile } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from 'node:path';
 import { PassThrough, Readable, Transform, type TransformCallback } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { tmpdir } from 'node:os';
 import { ContainerEngine } from '../containers/engine.js';
 import { type EngineConfig } from '../daemon/config.js';
-import { ImageEngineError } from './errors.js';
+import { BuildCommandError, ImageEngineError } from './errors.js';
 import { normalizeOciPlatform } from './platform.js';
 import { parseHealthcheckInstruction } from './healthcheck.js';
 import { dockerfileLintError, dockerfileWarnings, lintDockerfile, type DockerfileWarning } from './dockerfile-lint.js';
 import { exposedPortKeys } from './ports.js';
 import { pullImage } from './pull.js';
 import { decodeRegistryAuthHeader } from './registry-auth.js';
-import { parseImageReference } from './reference.js';
+import { imageReferenceTag, parseImageReference } from './reference.js';
 import { saveFilesystemImage, saveLayeredBuildImage, type BuildImageLayer } from './create.js';
 import { saveFilesystemDiff } from './layer-diff.js';
 import { applyArchiveOwnership, applyLayerOwnership, copyOwnership, ownedTar, readOwnership, removeOwnershipFile,
@@ -27,6 +27,7 @@ import { type OciImageConfiguration, type OciPlatform, type RegistryAuth, type S
 import { buildkitOperationCacheMap } from '../daemon/buildkit-cache-keys.js';
 import { buildkitImageSourceNodes, buildkitOperationNode, type NativeCacheBlob, type NativeCacheNode } from '../daemon/buildkit-native-cache.js';
 import { applyImageLayerContents, unpackImageLayer } from '../containers/rootfs.js';
+import { lstatOrUndefined, resolveRootfsPath, rootfsRelative } from '../containers/rootfs-path.js';
 import { applyCopyMode, parseCopyMode, type CopyMode } from './copy-mode.js';
 import { buildEmulatorTarget, nativeBuildArchitecture, prepareBuildEmulator } from '../containers/build-platform.js';
 
@@ -159,6 +160,11 @@ export type BuildCachePruneOptions = Readonly<{
   minFreeSpace?: number;
   until?: readonly number[];
   filters?: Readonly<Record<string, readonly string[]>>;
+  onDeleted?: (record: DeletedBuildCacheRecord) => void;
+}>;
+export type DeletedBuildCacheRecord = Readonly<{
+  id: string; type: string; description: string; parents: readonly string[]; shared: boolean;
+  size: number; createdAt: number; lastUsedAt: number;
 }>;
 type BuildCachePruneRecord = {
   key: string;
@@ -279,9 +285,8 @@ async function buildImageWithStages(
         for (const tag of options.tags) {await images.tag(cached.id, tag);}
         await writeBuildCache(images.dataRoot, cacheKey, cached.id);
         const result = await images.find(cached.id);
-        if (!options.quiet) {await options.onProgress({ stream: 'Using cache\n' });}
-        await options.onProgress({ stream: 'Successfully built ' + result.id.replace(/^sha256:/, '').slice(0, 12) + '\n' });
-        await options.onProgress({ aux: { ID: result.id } });
+        if (!options.quiet) {await options.onProgress({ stream: ' ---> Using cache\n' });}
+        await reportBuiltImage(options, result.id);
         return result;
       }
     }
@@ -322,12 +327,13 @@ async function buildImageWithStages(
       if (!current && instruction.name === 'ARG') {
         const [name, defaultValue] = splitAssignment(instruction.value);
         if (!validEnvName(name)) {throw dockerfileError(instruction, 'ARG requires a valid variable name');}
-        if (!globalArgs.has(name) && defaultValue !== undefined) {globalArgs.set(name, expand(defaultValue, globalArgs));}
+        if (!globalArgs.has(name) && defaultValue !== undefined) {globalArgs.set(name, expandArgument(defaultValue, instruction, globalArgs));}
         buildArgs.set(name, globalArgs.get(name) ?? '');
         continue;
       }
       if (instruction.name === 'FROM') {
         const from = parseFrom(expand(instruction.value, globalArgs), instruction.line);
+        if (!options.quiet) {await options.onProgress({ stream: 'Step ' + currentInstruction + '/' + instructions.length + ' : FROM ' + from.image + '\n' });}
         const nextStageIndex = stageIndices.get(instruction)!;
         const rootfs = join(rootDirectory, 'stage-' + nextStageIndex);
         stageRoots.push(rootfs);
@@ -370,7 +376,6 @@ async function buildImageWithStages(
           buildArgs: [...globalArgs].sort(([left], [right]) => left.localeCompare(right)),
           config: current.config,
         });
-        if (!options.quiet) {await options.onProgress({ stream: 'Step ' + currentInstruction + '/' + instructions.length + ' : FROM ' + from.image + '\n' });}
         const onBuild = override ? [] : stringArray(current.config, 'OnBuild');
         if (onBuild.length && options.pruneStages) {
           const sources = onBuild.flatMap((trigger) => {
@@ -403,13 +408,13 @@ async function buildImageWithStages(
         const replanned = replanForSources(buildStageSources({ ...instruction, value }), current.index);
         if (replanned) {return await replanned;}
       }
+      if (!options.quiet) {
+        await options.onProgress({ stream: 'Step ' + currentInstruction + '/' + instructions.length + ' : ' + instruction.name + ' ' + instruction.value + '\n' });
+      }
       await applyBuildInstructionWithCache(
         images, containers, engineConfig, context, current, instruction, buildArgs, [...namedStages, ...completedStages],
         options, temporaryImages, intermediateContainers,
       );
-      if (!options.quiet) {
-        await options.onProgress({ stream: 'Step ' + currentInstruction + '/' + instructions.length + ' : ' + instruction.name + ' ' + instruction.value + '\n' });
-      }
     }
     if (current) {completedStages.push(current);}
     if (options.target && !completedStages.some((stage) => matchesBuildStage(stage, options.target))) {
@@ -436,8 +441,7 @@ async function buildImageWithStages(
       ...(cacheKey ? { annotations: { [BUILD_CACHE_ANNOTATION]: cacheKey } } : {}),
     });
     if (cacheKey) {await writeBuildCache(images.dataRoot, cacheKey, final.id);}
-    await options.onProgress({ stream: 'Successfully built ' + final.id.replace(/^sha256:/, '').slice(0, 12) + '\n' });
-    await options.onProgress({ aux: { ID: final.id } });
+    await reportBuiltImage(options, final.id);
     buildSucceeded = true;
     return final;
   } finally {
@@ -468,6 +472,18 @@ async function buildImageWithStages(
     for (const path of stageRoots) {await rm(path, { recursive: true, force: true }).catch(() => undefined);}
     await context.cleanup();
   }
+}
+
+// A quiet build prints only the image ID, which clients pass on as the result of the command.
+async function reportBuiltImage(options: BuildImageOptions, id: string): Promise<void> {
+  if (options.quiet) {await options.onProgress({ stream: id + '\n' });}
+  else {
+    await options.onProgress({ stream: 'Successfully built ' + id.replace(/^sha256:/, '').slice(0, 12) + '\n' });
+    for (const tag of options.tags) {
+      await options.onProgress({ stream: 'Successfully tagged ' + imageReferenceTag(parseImageReference(tag)) + '\n' });
+    }
+  }
+  await options.onProgress({ aux: { ID: id } });
 }
 
 export async function pruneBuildCache(
@@ -535,8 +551,18 @@ async function pruneBuildCacheUnlocked(
       }
     }
     freeSpace += record.recordSize;
+    options.onDeleted?.({ id: record.key, type: record.type, description: record.description, parents: record.parents,
+      shared: record.shared, size: recordBytes, createdAt: record.createdAt, lastUsedAt: record.lastUsedAt });
   }
   return { CachesDeleted: deleted, SpaceReclaimed: spaceReclaimed };
+}
+
+/** Returns the IDs of the build cache records that match the filters. */
+export async function matchingBuildCacheRecords(dataRoot: string, options: Pick<BuildCachePruneOptions, 'filters' | 'until'>):
+  Promise<ReadonlySet<string>> {
+  const records = await readBuildCachePruneRecords(dataRoot);
+  return new Set(records.filter((record) => buildCacheRecordMatches(record, options.filters ?? {}, options.until ?? []))
+    .map((record) => record.key));
 }
 
 async function readBuildCachePruneRecords(dataRoot: string): Promise<BuildCachePruneRecord[]> {
@@ -946,7 +972,7 @@ async function applyInstruction(
       if (!stage.buildArgs.has(name)) {
         const userValue = options.buildArgs[name];
         const inheritedValue = buildArgs.get(name);
-        const selected = userValue ?? inheritedValue ?? (defaultValue === undefined ? '' : expand(defaultValue, environment));
+        const selected = userValue ?? inheritedValue ?? (defaultValue === undefined ? '' : expandArgument(defaultValue, instruction, environment));
         stage.buildArgs.set(name, selected);
       }
       return;
@@ -962,8 +988,8 @@ async function applyInstruction(
       return;
     }
     case 'ENV': {
-      const pairs = parseAssignments(value, instruction);
-      for (const [name, item] of pairs) {stage.environment.set(name, expand(item, environment));}
+      const pairs = parseAssignments(value, instruction, environment);
+      for (const [name, item] of pairs) {stage.environment.set(name, item);}
       writeEnvironment(stage);
       return;
     }
@@ -1063,7 +1089,7 @@ async function applyBuildInstructionWithCache(
         delete stage.snapshotDigest;
         delete stage.cacheRecordKey;
         stage.cacheKey = hashBuildState({ parent: stage.cacheKey ?? '', instruction: [instruction.name, instruction.value] });
-        if (!options.quiet) {await options.onProgress({ stream: 'Using cache\n' });}
+        if (!options.quiet) {await options.onProgress({ stream: ' ---> Using cache\n' });}
       } else {
         await applyBuildInstructionWithCacheInternal(images, containers, engineConfig, context, stage, instruction, buildArgs,
           completedStages, options, temporaryImages, intermediateContainers);
@@ -1305,7 +1331,7 @@ async function applyBuildInstructionWithCacheInternal(
     });
     if (restored) {
       options.onInstructionCache?.(key);
-      if (!options.quiet) {await options.onProgress({ stream: 'Using cache\n' });}
+      if (!options.quiet) {await options.onProgress({ stream: ' ---> Using cache\n' });}
       return;
     }
   }
@@ -1336,7 +1362,7 @@ async function applyBuildInstructionWithCacheInternal(
 }
 
 function expandsInstructionValue(name: string): boolean {
-  return name !== 'RUN' && name !== 'CMD' && name !== 'ENTRYPOINT' && name !== 'HEALTHCHECK';
+  return name !== 'ENV' && name !== 'ARG' && name !== 'RUN' && name !== 'CMD' && name !== 'ENTRYPOINT' && name !== 'HEALTHCHECK';
 }
 
 async function buildInstructionCacheKey(
@@ -1439,7 +1465,7 @@ function instructionChangesRootfs(name: string): boolean {
 }
 
 function hashBuildState(value: unknown): string {
-  return createHash('sha256').update(JSON.stringify(['layered-build-v2', value])).digest('hex');
+  return createHash('sha256').update(JSON.stringify(['layered-build-v3', value])).digest('hex');
 }
 
 async function withBuildCacheLock<T>(dataRoot: string, operation: () => Promise<T>): Promise<T> {
@@ -1473,9 +1499,8 @@ async function fingerprintBuildCopySources(
   const hash = createHash('sha256');
   for (const source of sources) {
     hash.update(JSON.stringify(['source', source]));
-    const matches = await expandContextPattern(context.root, source, context.ignored);
-    for (const path of matches) {
-      const contextPath = relative(context.root, path).split(sep).join('/');
+    for (const { path, contextPath, requestedPath } of await contextCopySources(context, source)) {
+      if (requestedPath !== contextPath) {hash.update(JSON.stringify(['link', requestedPath]));}
       await fingerprintContextCopyEntry(path, contextPath, context.ignored, hash);
     }
   }
@@ -1497,17 +1522,17 @@ async function fingerprintContextCopyEntry(
       if (await fingerprintContextCopyEntry(join(path, name), childPath, ignored, hash)) {includedChild = true;}
     }
     if (excluded && !includedChild) {return false;}
-    hash.update(JSON.stringify([contextPath, 'directory', info.mode & 0o777]));
+    hash.update(JSON.stringify([contextPath, 'directory', info.mode & 0o7777]));
     return true;
   }
   if (excluded) {return false;}
   if (info.isSymbolicLink()) {
-    hash.update(JSON.stringify([contextPath, 'symlink', info.mode & 0o777, await readlink(path)]));
+    hash.update(JSON.stringify([contextPath, 'symlink', info.mode & 0o7777, await readlink(path)]));
   } else if (info.isFile()) {
-    hash.update(JSON.stringify([contextPath, 'file', info.mode & 0o777, info.size]));
+    hash.update(JSON.stringify([contextPath, 'file', info.mode & 0o7777, info.size]));
     for await (const chunk of createReadStream(path)) {hash.update(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));}
   } else {
-    hash.update(JSON.stringify([contextPath, 'special', info.mode & 0o777, info.rdev]));
+    hash.update(JSON.stringify([contextPath, 'special', info.mode & 0o7777, info.rdev]));
   }
   return true;
 }
@@ -1833,9 +1858,9 @@ async function runBuildCommand(
       started = true;
       const result = await containers.wait(created.Id);
       const logs = await containers.logs(created.Id, new URLSearchParams('stdout=1&stderr=1'), true);
-      if (!options.quiet && logs.length > 0) {await options.onProgress({ stream: logs.toString('utf8') });}
+      if ((!options.quiet || result.StatusCode !== 0) && logs.length > 0) {await options.onProgress({ stream: logs.toString('utf8') });}
       if (result.StatusCode !== 0) {
-        throw new ImageEngineError(500, 'RUN failed at Dockerfile line ' + line + ' with exit code ' + result.StatusCode);
+        throw new BuildCommandError(result.StatusCode, 'RUN failed at Dockerfile line ' + line + ' with exit code ' + result.StatusCode);
       }
       const record = await containers.containers.get(created.Id);
       const previousRoot = stage.rootfs + '.previous-' + randomUUID();
@@ -1995,8 +2020,10 @@ async function prepareRunMounts(
           Target: mount.target,
           ReadOnly: mount.readOnly,
           TmpfsOptions: {
-            ...(mount.size !== undefined ? { size: mount.size } : {}),
-            ...(mount.mode !== undefined ? { mode: mount.mode } : {}),
+            ...(mount.size !== undefined ? { SizeBytes: mount.size } : {}),
+            ...(mount.mode !== undefined ? { Mode: mount.mode } : {}),
+            // Builds can run files from a tmpfs mount, unlike containers, which default to noexec.
+            Options: [['exec']],
           },
         });
         continue;
@@ -2296,31 +2323,27 @@ async function copyInstruction(
         continue;
       }
       if (fromImageSource) {
-        const candidate = sourcePath(sourceRoot, source);
-        await ensureNoSymlinkParents(sourceRoot, candidate);
-        if (!await fileExists(candidate)) {throw dockerfileError(instruction, 'COPY source does not exist: ' + source);}
-        sourcePaths.push({
-          path: candidate,
-          name: basename(candidate),
+        const matches = await expandImagePattern(sourceRoot, source);
+        if (matches.length === 0) {throw dockerfileError(instruction, 'COPY source does not exist: ' + source);}
+        sourcePaths.push(...matches.map(({ path, relativePath }) => ({
+          path,
+          name: basename(relativePath) || basename(path),
           remote: false,
-          sourceRelativePath: relative(sourceRoot, candidate).split(sep).join('/'),
+          sourceRelativePath: relativePath,
           sourcePattern: source,
-        });
+        })));
       } else {
         await options.authorizeBuildContext?.();
-        const matches = await expandContextPattern(context.root, source, context.ignored);
+        const matches = await contextCopySources(context, source);
         if (matches.length === 0) {throw dockerfileError(instruction, 'COPY source did not match any files: ' + source);}
-        sourcePaths.push(...matches.map((path) => {
-          const contextPath = relative(context.root, path).split(sep).join('/');
-          return {
-            path,
-            name: contextPath.split('/').at(-1) || '.',
-            remote: false,
-            contextPath,
-            sourceRelativePath: contextPath,
-            sourcePattern: source,
-          };
-        }));
+        sourcePaths.push(...matches.map(({ path, contextPath, requestedPath }) => ({
+          path,
+          name: requestedPath.split('/').at(-1) || '.',
+          remote: false,
+          contextPath,
+          sourceRelativePath: requestedPath,
+          sourcePattern: source,
+        })));
       }
     }
     if (heredocIndex !== heredocs.length) {throw dockerfileError(instruction, 'COPY heredoc sources do not match their delimiters');}
@@ -2412,7 +2435,7 @@ async function buildImageCacheKey(
   for (const instruction of instructions) {
     if (!hasFrom && instruction.name === 'ARG') {
       const [name, defaultValue] = splitAssignment(instruction.value);
-      if (!globalArgs.has(name) && defaultValue !== undefined) {globalArgs.set(name, expand(defaultValue, globalArgs));}
+      if (!globalArgs.has(name) && defaultValue !== undefined) {globalArgs.set(name, expandArgument(defaultValue, instruction, globalArgs));}
       continue;
     }
     if (instruction.name === 'FROM') {
@@ -2456,7 +2479,7 @@ async function buildImageCacheKey(
     }
   }
   const input = {
-    format: 'layered-build-v2',
+    format: 'layered-build-v3',
     instructions: instructions.map(({ name, value, heredocs }) => [name, value, heredocs ?? []]),
     contextFingerprint,
     baseImages,
@@ -2590,6 +2613,7 @@ async function readBuildContext(images: ImageStore, source: NodeJS.ReadableStrea
   await mkdir(root, { recursive: true, mode: 0o700 });
   try {
     await pipeline(Readable.from(source), createWriteStream(archive, { flags: 'wx', mode: 0o600 }), signal ? { signal } : {});
+    await completeTarArchive(archive);
     const entries = await extractBuildContext(archive, root, signal);
     const dockerfileName = safeContextName(dockerfile);
     if (!externalDockerfile && !entries.has(dockerfileName)) {throw new ImageEngineError(400, 'Build context is missing Dockerfile: ' + dockerfileName);}
@@ -2607,6 +2631,23 @@ async function readBuildContext(images: ImageStore, source: NodeJS.ReadableStrea
     await rm(transfer, { recursive: true, force: true });
     throw error;
   }
+}
+
+// Docker CLI contexts with an external Dockerfile end without the padding and end marker that GNU tar expects.
+async function completeTarArchive(archive: string): Promise<void> {
+  const { size } = await stat(archive);
+  const missing = (512 - size % 512) % 512;
+  if (size === 0 || missing === 0 || !await isUncompressedTar(archive)) {return;}
+  await appendFile(archive, Buffer.alloc(missing + 1024));
+}
+
+async function isUncompressedTar(archive: string): Promise<boolean> {
+  const file = await open(archive, 'r');
+  try {
+    const magic = Buffer.alloc(5);
+    await file.read(magic, 0, magic.length, 257);
+    return magic.toString('latin1') === 'ustar';
+  } finally {await file.close();}
 }
 
 export async function extractBuildContext(archive: string, root: string, signal?: AbortSignal): Promise<Set<string>> {
@@ -2743,7 +2784,7 @@ export function dockerfileOutline(source: string, target: string | undefined,
       const [name, fallback] = splitAssignment(instruction.value);
       if (!validEnvName(name)) {throw dockerfileError(instruction, 'ARG requires a valid variable name');}
       const environment = stage?.environment ?? globalValues;
-      const value = overrides[name] ?? (fallback === undefined ? environment.get(name) ?? globalValues.get(name) ?? '' : expand(fallback, environment));
+      const value = overrides[name] ?? (fallback === undefined ? environment.get(name) ?? globalValues.get(name) ?? '' : expandArgument(fallback, instruction, environment));
       const comment = description(name, instruction.line);
       const arg: Argument = { name, value, line: instruction.line, dependencies: references(fallback ?? ''),
         ...(comment ? { description: comment } : {}) };
@@ -2764,8 +2805,8 @@ export function dockerfileOutline(source: string, target: string | undefined,
     }
     if (!stage) {continue;}
     if (instruction.name === 'ENV') {
-      for (const [name, value] of parseAssignments(instruction.value, instruction)) {
-        stage.environment.set(name, expand(value, stage.environment));
+      for (const [name, value] of parseAssignments(instruction.value, instruction, stage.environment)) {
+        stage.environment.set(name, value);
       }
     }
     if (instruction.name === 'COPY' || instruction.name === 'ADD') {
@@ -2982,7 +3023,7 @@ function planBuildStages(instructions: readonly DockerInstruction[], suppliedArg
         stages.push({ from, instruction, instructions: [] });
       } else if (!stages.length && instruction.name === 'ARG') {
         const [name, fallback] = splitAssignment(instruction.value);
-        if (!globalArgs.has(name) && fallback !== undefined) {globalArgs.set(name, expand(fallback, globalArgs));}
+        if (!globalArgs.has(name) && fallback !== undefined) {globalArgs.set(name, expandArgument(fallback, instruction, globalArgs));}
       } else {stages.at(-1)?.instructions.push(instruction);}
     }
     const selected = target ? names.get(target.toLowerCase()) ?? (/^\d+$/.test(target) ? Number(target) : -1) : stages.length - 1;
@@ -3479,8 +3520,8 @@ function copyPathPatternMatches(pattern: readonly string[], value: readonly stri
     && copyPathPatternMatches(pattern.slice(1), value.slice(1));
 }
 
-function parseAssignments(value: string, instruction: DockerInstruction): Array<[string, string]> {
-  const words = parseWords(value, instruction);
+function parseAssignments(value: string, instruction: DockerInstruction, environment?: ReadonlyMap<string, string>): Array<[string, string]> {
+  const words = parseWords(value, instruction, environment);
   if (words.length === 0) {throw dockerfileError(instruction, instruction.name + ' requires a value');}
   if (words.some((word) => word.includes('='))) {
     return words.map((word) => {
@@ -3511,27 +3552,42 @@ function parseJsonArray(value: string, instruction: DockerInstruction): readonly
   return parsed;
 }
 
-function parseWords(value: string, instruction: DockerInstruction): string[] {
+function expandArgument(value: string, instruction: DockerInstruction, environment: ReadonlyMap<string, string>): string {
+  return parseWords(value, instruction, environment, false)[0] ?? '';
+}
+
+function parseWords(value: string, instruction: DockerInstruction, environment?: ReadonlyMap<string, string>, split = true): string[] {
   const words: string[] = [];
   let current = '';
+  let pending = '';
   let quote = '';
   let escaped = false;
-  for (const character of value.trim()) {
+  let started = false;
+  // Expand source text once. Literal characters and substituted values stay in their word.
+  const flush = () => {
+    current += environment && quote !== "'" ? expand(pending, environment) : pending;
+    pending = '';
+  };
+  for (const character of split ? value.trim() : value) {
     if (escaped) {current += character; escaped = false; continue;}
-    if (character === '\\' && quote !== "'") {escaped = true; continue;}
-    if (quote) {
-      if (character === quote) {quote = '';}
-      else {current += character;}
+    if (split && !quote && /\s/.test(character)) {
+      flush();
+      if (current || (environment && started)) {words.push(current); current = ''; started = false;}
       continue;
     }
-    if (character === '"' || character === "'") {quote = character; continue;}
-    if (/\s/.test(character)) {
-      if (current) {words.push(current); current = '';}
-    } else {current += character;}
+    started = true;
+    if (character === '\\' && quote !== "'") {flush(); escaped = true; continue;}
+    if (quote ? character === quote : character === '"' || character === "'") {
+      flush();
+      quote = quote ? '' : character;
+      continue;
+    }
+    pending += character;
   }
-  if (escaped) {current += '\\';}
   if (quote) {throw dockerfileError(instruction, 'Unterminated quoted value');}
-  if (current) {words.push(current);}
+  flush();
+  if (escaped) {current += '\\';}
+  if (current || (environment && started)) {words.push(current);}
   return words;
 }
 
@@ -3578,36 +3634,10 @@ async function resolveCopyDestination(root: string, containerPath: string, link:
     await ensureLinkedDirectory(root, dirname(containerPath));
     return rootPath(root, containerPath);
   }
-  const pending = containerPath.split('/').filter(Boolean);
-  const resolved: string[] = [];
-  let symlinkCount = 0;
-  while (pending.length > 0) {
-    const part = pending.shift()!;
-    if (!part || part === '.') {continue;}
-    if (part === '..') {
-      if (resolved.length === 0) {throw new ImageEngineError(400, 'Dockerfile path escapes the image root: ' + containerPath);}
-      resolved.pop();
-      continue;
-    }
-    resolved.push(part);
-    const candidatePath = rootPath(root, '/' + resolved.join('/'));
-    const info = await lstatOrUndefined(candidatePath);
-    if (info?.isSymbolicLink()) {
-      symlinkCount += 1;
-      if (symlinkCount > 40) {throw new ImageEngineError(400, 'Dockerfile destination contains too many symbolic links: ' + containerPath);}
-      const target = await readlink(candidatePath);
-      resolved.pop();
-      if (target.startsWith('/')) {resolved.length = 0;}
-      pending.unshift(...target.split('/').filter(Boolean));
-      continue;
-    }
-    if (info && pending.length > 0 && !info.isDirectory()) {
-      throw new ImageEngineError(400, 'Dockerfile destination traverses a non-directory image entry: ' + containerPath);
-    }
-  }
-  const resolvedContainerPath = '/' + resolved.join('/');
-  await ensureSafeParents(root, dirname(resolvedContainerPath));
-  return rootPath(root, resolvedContainerPath);
+  rootPath(root, containerPath);
+  const destination = await resolveRootfsPath(root, containerPath);
+  await ensureSafeParents(root, dirname('/' + rootfsRelative(root, destination)));
+  return destination;
 }
 
 function sourcePath(root: string, value: string): string {
@@ -3618,14 +3648,7 @@ function sourcePath(root: string, value: string): string {
 }
 
 async function ensureDirectory(rootfs: string, containerPath: string): Promise<void> {
-  const relativePath = containerPath.replace(/^\/+/, '');
-  let current = rootfs;
-  for (const part of relativePath.split('/').filter(Boolean)) {
-    current = join(current, part);
-    const existing = await lstatOrUndefined(current);
-    if (existing && (!existing.isDirectory() || existing.isSymbolicLink())) {throw new ImageEngineError(400, 'Dockerfile path traverses a non-directory image entry: ' + containerPath);}
-    if (!existing) {await mkdir(current, { mode: 0o755 });}
-  }
+  await ensureSafeParents(rootfs, '/' + rootfsRelative(rootfs, await resolveRootfsPath(rootfs, containerPath)));
 }
 
 async function ensureLinkedDirectory(rootfs: string, containerPath: string): Promise<void> {
@@ -3667,6 +3690,26 @@ async function ensureNoSymlinkParents(root: string, path: string): Promise<void>
       throw new ImageEngineError(400, 'Dockerfile source traverses a symlink or non-directory path');
     }
   }
+}
+
+type ContextCopySource = Readonly<{ path: string; contextPath: string; requestedPath: string }>;
+
+/** Finds COPY sources in the build context. A source that is a link stands for its target, links below it are kept. */
+async function contextCopySources(context: BuildContext, source: string): Promise<readonly ContextCopySource[]> {
+  let requested = (await expandContextPattern(context.root, source, context.ignored)).map((path) => rootfsRelative(context.root, path));
+  // The path may still pass through a linked directory, which the pattern search does not enter.
+  const throughLink = requested.length === 0 && !/[*?[\\]/.test(source);
+  if (throughLink) {requested = [normalize(source).replace(/^\/+|\/+$/g, '')];}
+  const sources: ContextCopySource[] = [];
+  for (const requestedPath of requested) {
+    const path = await resolveRootfsPath(context.root, requestedPath);
+    const contextPath = rootfsRelative(context.root, path);
+    const info = await lstatOrUndefined(path);
+    if (!info || (throughLink && requestedPath === contextPath)) {continue;}
+    if (!info.isDirectory() && isIgnored(contextPath, context.ignored)) {continue;}
+    sources.push({ path, contextPath, requestedPath });
+  }
+  return sources;
 }
 
 async function expandContextPattern(root: string, source: string, ignored: readonly BuildIgnorePattern[]): Promise<string[]> {
@@ -3751,6 +3794,31 @@ async function copyContextEntry(
   recordCopyOwner(owners, destinationRoot, destination, owner, true);
   await utimes(destination, info.atime, info.mtime);
   return true;
+}
+
+/** Finds COPY sources in another stage or image. Links are followed inside that root filesystem. */
+async function expandImagePattern(root: string, source: string): Promise<readonly Readonly<{ path: string; relativePath: string }>[]> {
+  const pattern = relative(root, sourcePath(root, source)).split(sep).join('/');
+  const components = pattern.split('/');
+  const firstPattern = components.findIndex((component) => /[*?[\\]/.test(component));
+  const literal = (firstPattern < 0 ? components : components.slice(0, firstPattern)).join('/');
+  const base = await resolveRootfsPath(root, literal);
+  if (firstPattern < 0) {return await lstatOrUndefined(base) ? [{ path: base, relativePath: literal }] : [];}
+  if (!(await lstatOrUndefined(base))?.isDirectory()) {return [];}
+  const matcher = globRegex(components.slice(firstPattern).join('/'));
+  const matches: string[] = [];
+  const recursive = pattern.includes('**');
+  const depth = components.length - firstPattern;
+  const visit = async (directory: string): Promise<void> => {
+    for (const entry of await readdir(join(base, directory), { withFileTypes: true })) {
+      const path = directory ? directory + '/' + entry.name : entry.name;
+      if (matcher.test(path)) {matches.push(path); continue;}
+      if (entry.isDirectory() && (recursive || path.split('/').length < depth)) {await visit(path);}
+    }
+  };
+  await visit('');
+  return matches.sort((left, right) => left.localeCompare(right))
+    .map((path) => ({ path: join(base, path), relativePath: literal ? literal + '/' + path : path }));
 }
 
 async function walk(root: string, visit: (path: string, relativePath: string, directory: boolean) => Promise<void>, current = ''): Promise<void> {
@@ -4039,13 +4107,6 @@ function validEnvName(value: string): boolean {return /^[A-Za-z_][A-Za-z0-9_]*$/
 
 function dockerfileError(instruction: DockerInstruction, message: string): ImageEngineError {
   return new ImageEngineError(400, message + ' (line ' + instruction.line + ')');
-}
-
-async function fileExists(path: string): Promise<boolean> {return lstatOrUndefined(path).then(Boolean);}
-
-async function lstatOrUndefined(path: string) {
-  try {return await lstat(path);}
-  catch (error) {if (isMissing(error)) {return undefined;} throw error;}
 }
 
 function waitForChild(child: ReturnType<typeof spawn>): Promise<number> {

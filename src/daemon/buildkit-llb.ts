@@ -21,7 +21,7 @@ import { applyImageLayerContents, unpackImageLayer } from '../containers/rootfs.
 import { saveFilesystemImage, saveLayeredBuildImage, type BuildImageLayer } from '../images/create.js';
 import { saveFilesystemDiff } from '../images/layer-diff.js';
 import { acquireRunCacheMountLock, activateRunCacheMount, globRegex, isRunCacheMountActive } from '../images/build.js';
-import { ImageEngineError } from '../images/errors.js';
+import { BuildCommandError, ImageEngineError } from '../images/errors.js';
 import { applyArchiveOwnership, copyOwnership, readOwnership, removeOwnership, removeOwnershipFile, rootlessOwnership, setOwnership,
   writeOwnership, type Ownership } from '../images/root-ownership.js';
 import { pullImage } from '../images/pull.js';
@@ -644,7 +644,8 @@ async function executeOp(context: Context, op: Op, inputs: string[], destination
         hostMounts.push({ Type: 'bind', Source: path, Target: mount.dest, ReadOnly: false });
       } else if (mount.mountType === 4) {
         const size = mount.tmpfsOpt?.size ?? 0;
-        tmpfs[mount.dest] = size ? 'size=' + size : '';
+        // Builds can run files from a tmpfs mount, unlike containers, which default to noexec.
+        tmpfs[mount.dest] = size ? 'exec,size=' + size : 'exec';
       } else if (!mount.mountType) {
         const input = mount.input ?? 0;
         const source = inputRoot(input);
@@ -683,7 +684,7 @@ async function executeOp(context: Context, op: Op, inputs: string[], destination
       await context.containers.start(containerId);
       const result = await context.containers.wait(containerId, 'not-running', context.signal);
       if (!(meta.validExitCodes?.length ? meta.validExitCodes : [0]).includes(result.StatusCode)) {
-        throw new Error('BuildKit execution failed with exit code ' + result.StatusCode);
+        throw new BuildCommandError(result.StatusCode, 'BuildKit execution failed with exit code ' + result.StatusCode);
       }
       const record = await context.containers.containers.get(containerId);
       if ((root.output ?? 0) !== -1) {

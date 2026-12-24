@@ -7,6 +7,8 @@ service Control {
   rpc ListWorkers(ListWorkersRequest) returns (ListWorkersResponse);
   rpc Solve(SolveRequest) returns (SolveResponse);
   rpc Status(StatusRequest) returns (stream StatusResponse);
+  rpc DiskUsage(DiskUsageRequest) returns (DiskUsageResponse);
+  rpc Prune(PruneRequest) returns (stream UsageRecord);
 }
 
 message Empty {}
@@ -49,6 +51,17 @@ message SolveRequest {
   repeated Exporter exporters = 13;
 }
 message SolveResponse { map<string, string> exporterResponse = 1; }
+message DiskUsageRequest { repeated string filter = 1; }
+message DiskUsageResponse { repeated UsageRecord record = 1; }
+message PruneRequest {
+  repeated string filter = 1; bool all = 2; int64 keepDuration = 3;
+  int64 reservedSpace = 4; int64 maxUsedSpace = 5; int64 minFreeSpace = 6;
+}
+message UsageRecord {
+  string ID = 1; bool Mutable = 2; bool InUse = 3; int64 Size = 4; string Parent = 5;
+  Timestamp CreatedAt = 6; Timestamp LastUsedAt = 7; int64 UsageCount = 8; string Description = 9;
+  string RecordType = 10; bool Shared = 11; repeated string Parents = 12;
+}
 message StatusRequest { string ref = 1; }
 message Timestamp { int64 seconds = 1; int32 nanos = 2; }
 message Vertex { string digest = 1; repeated string inputs = 2; string name = 3; bool cached = 4; Timestamp started = 5; Timestamp completed = 6; string error = 7; }

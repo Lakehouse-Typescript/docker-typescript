@@ -149,6 +149,9 @@ export class NetworkManager {
     if (!isJsonObject(value)) {throw new ImageEngineError(400, 'Network configuration must be a JSON object');}
     const name = stringValue(value, 'Name');
     if (!name || !/^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(name)) {throw new ImageEngineError(400, 'Network Name must be a valid network name');}
+    if (['bridge', 'host', 'none', 'default'].includes(name)) {
+      throw new ImageEngineError(403, 'operation is not permitted on predefined ' + name + ' network');
+    }
     if (value.ConfigOnly != null && typeof value.ConfigOnly !== 'boolean') {
       throw new ImageEngineError(400, 'Network ConfigOnly must be a boolean');
     }
@@ -186,6 +189,8 @@ export class NetworkManager {
     let gwAllocChecker = false;
     if (configOnly) {
       driver = 'null';
+    } else if (driver === 'host' || driver === 'null') {
+      throw new ImageEngineError(403, 'only one instance of "' + driver + '" network is allowed');
     } else if (driver === 'bridge') {
       driverScope = 'local';
     } else if (driver === 'overlay') {
@@ -264,7 +269,7 @@ export class NetworkManager {
       if (configFromName && !configFrom) {
         throw new ImageEngineError(404, 'Configuration network "' + configFromName + '" does not exist');
       }
-      if (networks.some((network) => network.name === name)) {throw new ImageEngineError(409, 'Network name is already in use: ' + name);}
+      if (networks.some((network) => network.name === name)) {throw new ImageEngineError(409, 'network with name ' + name + ' already exists');}
       if (ingress && networks.some((network) => network.ingress)) {
         throw new ImageEngineError(409, 'An ingress network already exists in this swarm');
       }
@@ -665,7 +670,7 @@ export class NetworkManager {
       }
       if ((await this.containers.list()).some((container) =>
         networkAttachments(container.network, container.id).some((endpoint) => endpoint.networkId === network.id))) {
-        throw new ImageEngineError(409, 'Network is in use: ' + network.name);
+        throw new ImageEngineError(409, 'network ' + network.name + ' has active endpoints');
       }
       if (!network.configOnly && network.driver !== 'bridge' && network.driver !== 'overlay') {
         await this.requirePluginClient().callForCapability(network.driver, 'networkdriver', 'NetworkDriver.DeleteNetwork', {
@@ -1101,7 +1106,7 @@ export class NetworkManager {
       || network.id.startsWith(reference));
     if (matches.length === 1) {return matches[0]!;}
     if (matches.length > 1) {throw new ImageEngineError(409, 'Network identifier is ambiguous: ' + reference);}
-    throw new ImageEngineError(404, 'Network not found: ' + reference);
+    throw new ImageEngineError(404, 'network ' + reference + ' not found');
   }
 
   private requirePluginClient(): NetworkPluginClient {
@@ -1300,6 +1305,10 @@ function parseIPAMPool(value: JsonObject, configOnly: boolean): NetworkIPAMPool 
   const gatewayValue = stringValue(value, 'Gateway') || undefined;
   const parsed = family === 4 ? parseSubnet(subnetValue, gatewayValue) : parseSubnet6(subnetValue, gatewayValue);
   const subnet = parsed.subnet;
+  const requestedAddress = subnetValue.split('/')[0]!;
+  if (normalizeIPAMAddress(requestedAddress) !== normalizeIPAMAddress(parsed.networkAddress)) {
+    throw new ImageEngineError(400, 'invalid subnet ' + subnetValue + ': it should be ' + subnet);
+  }
   const ipRangeValue = stringValue(value, 'IPRange');
   let ipRange: string | undefined;
   let ipRangePrefixLength: number | undefined;
@@ -1589,9 +1598,12 @@ function numberToIp(value: number): string {
   return [24, 16, 8, 0].map((shift) => (value >>> shift) & 255).join('.');
 }
 
+/** Address of the host side of the default bridge, which `host-gateway` stands for. */
+export const DEFAULT_BRIDGE_GATEWAY = '172.31.0.1';
+
 function builtinNetworks(ipv6Enabled: boolean): readonly NetworkRecord[] {
   const createdAt = '0001-01-01T00:00:00Z';
-  const bridgeSubnet = parseSubnet('172.31.0.0/16', '172.31.0.1');
+  const bridgeSubnet = parseSubnet('172.31.0.0/16', DEFAULT_BRIDGE_GATEWAY);
   const bridgeSubnet6 = ipv6Enabled
     ? parseSubnet6('fd00:dead:beef::/64')
     : undefined;

@@ -273,7 +273,7 @@ test('Native Dockerfile copy falls back for glob, link and missing stage sources
   assert.ok(image.id);
 
   await assert.rejects(build({ dockerfileContent: 'FROM scratch\nCOPY --from=missing /value /value\n',
-    nativeCache: { exportMode: 'max' } }), /Registry manifest request failed/);
+    nativeCache: { exportMode: 'max' } }), /pull access denied for missing, repository does not exist/);
   for (const owner of ['nobody', '4294967296']) {
     await assert.rejects(build({ dockerfileContent: 'FROM scratch\nCOPY --chown=' + owner + ' missing /file\n',
       nativeCache: {} }), /COPY --chown user and group must exist/);
@@ -392,9 +392,9 @@ test('Dockerfile COPY resolves destination links and rejects unsafe parent paths
   execFileSync('tar', ['-cf', archive, '-C', context, '.']);
 
   await assert.rejects(build({ dockerfileContent: 'FROM copy-path-base\nCOPY value /file/child\n' }),
-    /destination traverses a non-directory/);
+    /path traverses a non-directory image entry/);
   await assert.rejects(build({ dockerfileContent: 'FROM copy-path-base\nCOPY value /loop-0/child\n' }),
-    /destination contains too many symbolic links/);
+    /path contains too many symbolic links/);
 });
 
 test('Dockerfile ADD --chown applies ownership to extracted files and symbolic links', async (t) => {
