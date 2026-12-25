@@ -3,6 +3,8 @@ import test from 'node:test';
 import { dockerfileLint, dockerfileOutline, dockerfileTargets } from '../dist/images/build.js';
 import { describeDockerfileSubrequests, unsupportedDockerfileCapability } from '../dist/daemon/buildkit-subrequests.js';
 
+const checkOptions = { buildArgs: {}, dockerignore: async () => '', baseImage: async () => undefined };
+
 test('Dockerfile subrequest discovery describes supported requests and capabilities', () => {
   const metadata = describeDockerfileSubrequests();
   const requests = JSON.parse(metadata['result.json']);
@@ -41,15 +43,15 @@ test('Dockerfile inspection reports selected stages, arguments and mounts', () =
   assert.throws(() => dockerfileOutline(source, 'missing', {}), /Build target not found/);
 });
 
-test('Dockerfile checks report locations and honor skipped rules', () => {
+test('Dockerfile checks report locations and honor skipped rules', async () => {
   const source = '# check=skip=JSONArgsRecommended\nFROM scratch AS Build\nARG API_KEY\nWORKDIR app\nCMD echo hi\n';
-  const metadata = dockerfileLint(source, 'Dockerfile', {});
+  const metadata = await dockerfileLint(source, 'Dockerfile', checkOptions);
   const result = JSON.parse(metadata['result.json']);
   assert.deepEqual(result.warnings.map(({ ruleName }) => ruleName), ['StageNameCasing', 'SecretsUsedInArgOrEnv', 'WorkdirRelativePath']);
   assert.equal(result.warnings[1].location.ranges[0].start.line, 3);
   assert.equal(metadata['result.statuscode'].toString(), '1');
   assert.equal(Buffer.from(result.sources[0].data, 'base64').toString(), source);
-  const invalid = dockerfileLint('RUN true\n', 'Dockerfile', {});
-  assert.match(JSON.parse(invalid['result.json']).buildError.message, /FROM/);
+  const invalid = await dockerfileLint('RUN true\n', 'Dockerfile', checkOptions);
+  assert.equal(JSON.parse(invalid['result.json']).buildError.message, 'no build stage in current context');
   assert.equal(invalid['result.statuscode'].toString(), '1');
 });

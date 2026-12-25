@@ -10,6 +10,7 @@ import { prepareContainerRootfs } from '../dist/containers/rootfs.js';
 import { buildImage } from '../dist/images/build.js';
 import { saveFilesystemImage } from '../dist/images/create.js';
 import { ImageStore } from '../dist/images/store.js';
+import { buildContainers } from './fixtures/build-containers.mjs';
 
 test('Failed build commands report output and release intermediate resources', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'docker-ts-build-run-'));
@@ -24,26 +25,20 @@ test('Failed build commands report output and release intermediate resources', a
   const options = { dockerfile: 'Dockerfile', tags: [], quiet: false, buildArgs: {}, labels: {}, pull: false,
     noCache: true, forceRemoveIntermediateContainers: true };
   for (const failure of ['exit', 'start', 'cancel']) {
-    const calls = [];
     const progress = [];
     const controller = new AbortController();
-    const containers = {
-      async create(config) {
-        calls.push('create');
-        assert.ok(await images.find(config.Image));
-        if (failure === 'cancel') {controller.abort();}
-        return { Id: 'runner' };
-      },
-      async start() {
-        calls.push('start');
-        if (failure === 'start') {throw new Error('start failed');}
-      },
-      async wait() {calls.push('wait'); return { StatusCode: 42 };},
-      async logs() {calls.push('logs'); return Buffer.from('command output\n');},
-      async kill() {calls.push('kill');},
-      async remove(id, force, volumes) {calls.push('remove'); assert.deepEqual([id, force, volumes], ['runner', true, true]);},
+    const containers = buildContainers(() => {
+      if (failure === 'start') {throw new Error('start failed');}
+      return { code: 42, stdout: 'command output\n', stderr: 'command failed\n' };
+    });
+    const create = containers.create;
+    containers.create = async (...request) => {
+      const created = await create(...request);
+      if (failure === 'cancel') {controller.abort();}
+      return created;
     };
-    const expected = failure === 'exit' ? /exit code 42/ : failure === 'start' ? /start failed/ : /aborted/;
+    const { calls } = containers;
+    const expected = failure === 'exit' ? /returned a non-zero code: 42/ : failure === 'start' ? /start failed/ : /aborted/;
     await assert.rejects(buildImage(images, containers, defaultEngineConfig(), createReadStream(archive), {
       ...options, signal: controller.signal, onProgress(event) {progress.push(event);},
     }), (error) => {
@@ -52,17 +47,18 @@ test('Failed build commands report output and release intermediate resources', a
       return true;
     });
     assert.equal(calls.at(-1), 'remove');
+    assert.deepEqual(containers.removals, [{ force: true, volumes: true }]);
     assert.equal((await images.list()).length, 0);
     if (failure === 'exit') {
-      assert.deepEqual(calls, ['create', 'start', 'wait', 'logs', 'kill', 'wait', 'remove']);
-      assert.deepEqual(progress.map((event) => event.stream),
-        ['Step 1/2 : FROM scratch\n', 'Step 2/2 : RUN echo failed\n', 'command output\n']);
+      assert.deepEqual(calls, ['create', 'start', 'logs', 'wait', 'kill', 'wait', 'remove']);
+      assert.deepEqual(progress.map((event) => event.stream.replace(/ in [0-9a-f]{12}\n/, ' in ID\n')), ['Step 1/2 : FROM scratch\n', ' ---> \n',
+        'Step 2/2 : RUN echo failed\n', ' ---> Running in ID\n', 'command output\n', '\u001B[91mcommand failed\n\u001B[0m']);
       // Even a quiet build has to show why it failed.
       const quiet = [];
       await assert.rejects(buildImage(images, containers, defaultEngineConfig(), createReadStream(archive), {
         ...options, quiet: true, onProgress(event) {quiet.push(event.stream);},
       }), expected);
-      assert.deepEqual(quiet, ['command output\n']);
+      assert.deepEqual(quiet, ['command output\n', '\u001B[91mcommand failed\n\u001B[0m']);
     }
     if (failure === 'start') {assert.deepEqual(calls, ['create', 'start', 'kill', 'remove']);}
     if (failure === 'cancel') {assert.deepEqual(calls, ['create', 'remove']);}
@@ -85,18 +81,10 @@ test('RUN restores files supplied by the original image after container executio
   await writeFile(join(baseRoot, 'etc', 'hosts'), 'original host mapping\n');
   await saveFilesystemImage(images, { rootfsPath: baseRoot, platform: { os: 'linux', architecture: 'amd64' },
     config: {}, tags: ['runtime-path-base:latest'], history: [], createdBy: 'runtime path base' });
-  const runnerRoot = join(root, 'runner');
-  await mkdir(join(runnerRoot, 'etc'), { recursive: true });
-  await writeFile(join(runnerRoot, 'etc', 'hosts'), 'runner host mapping\n');
-  const containers = {
-    containers: { async get() {return { rootfsPath: runnerRoot };} },
-    async create() {return { Id: 'runner' };},
-    async start() {},
-    async wait() {return { StatusCode: 0 };},
-    async logs() {return Buffer.alloc(0);},
-    async kill() {},
-    async remove() {},
-  };
+  // The runtime puts its own file there while a container runs.
+  const containers = buildContainers(async ({ rootfs }) => {
+    await writeFile(join(rootfs, 'etc', 'hosts'), 'runner host mapping\n');
+  });
   const image = await buildImage(images, containers, defaultEngineConfig(), createReadStream(archive), {
     dockerfile: 'Dockerfile', dockerfileContent: 'FROM runtime-path-base\nRUN true\n',
     tags: [], quiet: true, buildArgs: {}, labels: {}, pull: false, noCache: true, forceRemoveIntermediateContainers: true,
@@ -111,33 +99,22 @@ test('Build resource limits apply to every RUN container', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'docker-ts-build-ulimits-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const context = join(root, 'context');
-  const runnerRootfs = join(root, 'runner');
   await mkdir(context);
-  await mkdir(runnerRootfs);
   await writeFile(join(context, 'Dockerfile'), 'FROM scratch\n');
   const archive = join(root, 'context.tar');
   execFileSync('tar', ['-cf', archive, '-C', context, '.']);
   const images = new ImageStore(join(root, 'data'));
   await images.initialize();
   const limits = [{ Name: 'nofile', Soft: 1024, Hard: 2048 }];
-  const configurations = [];
-  const containers = {
-    containers: { async get() {return { rootfsPath: runnerRootfs };} },
-    async create(config) {configurations.push(config); return { Id: 'runner-' + configurations.length };},
-    async start() {},
-    async wait() {return { StatusCode: 0 };},
-    async logs() {return Buffer.alloc(0);},
-    async kill() {},
-    async remove() {},
-  };
+  const containers = buildContainers();
   const image = await buildImage(images, containers, defaultEngineConfig(), createReadStream(archive), {
     dockerfile: 'Dockerfile', dockerfileContent: 'FROM scratch\nRUN true\nRUN echo done\n',
     tags: [], quiet: true, buildArgs: {}, labels: {}, pull: false, noCache: true,
     runHostConfig: { Ulimits: limits }, onProgress() {},
   });
   assert.ok(image.id);
-  assert.equal(configurations.length, 2);
-  for (const config of configurations) assert.deepEqual(config.HostConfig.Ulimits, limits);
+  assert.equal(containers.requests.length, 2);
+  for (const config of containers.requests) assert.deepEqual(config.HostConfig.Ulimits, limits);
   assert.equal(image.config?.Ulimits, undefined);
 });
 
@@ -151,17 +128,7 @@ test('RUN completes when an optional SSH cleanup reports an error', async (t) =>
   execFileSync('tar', ['-cf', archive, '-C', context, '.']);
   const images = new ImageStore(join(root, 'data'));
   await images.initialize();
-  const runnerRootfs = join(root, 'runner-rootfs');
-  await mkdir(runnerRootfs);
-  const containers = {
-    containers: { async get() {return { rootfsPath: runnerRootfs };} },
-    async create() {return { Id: 'runner' };},
-    async start() {},
-    async wait() {return { StatusCode: 0 };},
-    async logs() {return Buffer.alloc(0);},
-    async kill() {},
-    async remove() {},
-  };
+  const containers = buildContainers();
   const buildSession = { async listenSshAgent() {return async () => {throw new Error('SSH cleanup failed');};} };
 
   const image = await buildImage(images, containers, defaultEngineConfig(), createReadStream(archive), {

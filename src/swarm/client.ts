@@ -15,20 +15,24 @@ type JoinedIdentity = Readonly<{
   privateKey: string;
 }>;
 
+export const MANAGER_JOIN_REFUSED = 'Manager node joins are unavailable until multi-manager consensus is supported';
+type NodeAvailability = 'active' | 'pause' | 'drain';
+
 export async function requestJoinCertificate(
   remoteAddresses: readonly string[],
   token: string,
+  availability: NodeAvailability = 'active',
 ): Promise<JoinedIdentity> {
   if (remoteAddresses.length === 0) {throw new ImageEngineError(400, 'RemoteAddrs must contain at least one manager address');}
   let lastError: unknown;
   for (const remoteAddress of remoteAddresses) {
-    try {return await requestJoinCertificateFromAddress(remoteAddress, token);}
+    try {return await requestJoinCertificateFromAddress(remoteAddress, token, availability);}
     catch (error) {lastError = error;}
   }
   throw lastError ?? new ImageEngineError(503, 'No remote manager accepted the join request');
 }
 
-async function requestJoinCertificateFromAddress(remoteAddress: string, token: string): Promise<JoinedIdentity> {
+async function requestJoinCertificateFromAddress(remoteAddress: string, token: string, availability: NodeAvailability): Promise<JoinedIdentity> {
   const caService = (swarmKitApi.docker.swarmkit.v1 as unknown as Record<string, unknown>).CA as unknown as new (
     address: string,
     credentials: ChannelCredentials,
@@ -58,7 +62,7 @@ async function requestJoinCertificateFromAddress(remoteAddress: string, token: s
     const issued = await invoke<RpcObject>(nodeCAClient, 'issueNodeCertificate', {
       csr: request.csr,
       token,
-      availability: 0,
+      availability: ['active', 'pause', 'drain'].indexOf(availability),
     });
     nodeId = typeof issued.nodeId === 'string' ? issued.nodeId : '';
     if (!nodeId || issued.nodeMembership !== 1) {throw new ImageEngineError(503, 'The manager did not accept this node into the swarm');}
@@ -84,7 +88,7 @@ async function requestJoinCertificateFromAddress(remoteAddress: string, token: s
     throw new ImageEngineError(503, 'The manager returned a certificate for a different private key');
   }
   const role = certificateField(certificate.subject, 'OU');
-  if (role !== 'swarm-worker') {throw new ImageEngineError(400, 'Manager node joins are unavailable until multi-manager consensus is supported');}
+  if (role !== 'swarm-worker') {throw new ImageEngineError(400, MANAGER_JOIN_REFUSED);}
   const certificateClusterId = certificateField(certificate.subject, 'O');
   if (!certificateClusterId || certificateField(certificate.subject, 'CN') !== nodeId) {
     throw new ImageEngineError(503, 'The manager returned a node certificate with an invalid identity');
@@ -188,7 +192,7 @@ function invoke<T>(client: DynamicClient, methodName: string, request: RpcObject
       if (settled) {return;}
       settled = true;
       clearTimeout(timeout);
-      if (error) {reject(new ImageEngineError(503, error.message)); return;}
+      if (error) {reject(new ImageEngineError(503, error.message.replace(/^\d+ [A-Z_]+: /, ''))); return;}
       resolve(response);
     });
   });

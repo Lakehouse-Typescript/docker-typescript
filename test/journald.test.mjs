@@ -39,7 +39,7 @@ test('Journald validates options and encodes native journal fields', () => {
     { MESSAGE: 'one\ntwo', PRIORITY: '6' });
   assert.deepEqual(decodeJournalEntry(JSON.stringify({
     MESSAGE: [104, 105], PRIORITY: '3', __REALTIME_TIMESTAMP: '1234567890',
-  })), { stream: 2, time: 1234567, content: Buffer.from('hi\n') });
+  })), { stream: 2, time: 1234567.89, content: Buffer.from('hi\n') });
   assert.equal(decodeJournalEntry(JSON.stringify({
     MESSAGE: 'part', PRIORITY: '6', __REALTIME_TIMESTAMP: '1000', CONTAINER_PARTIAL_MESSAGE: 'true',
   })).content.toString(), 'part');
@@ -146,7 +146,7 @@ test('Journal logs are available through the engine and attach replay', { timeou
   const container = { id: 'abc', config: {}, hostConfig: { LogConfig: { Type: 'journald' } },
     state: { running: true, startedAt: 'first' } };
   const runtime = { refreshState: async () => container };
-  const engine = Object.assign(Object.create(ContainerEngine.prototype), { containers: { get: async () => container }, runtime });
+  const engine = Object.assign(Object.create(ContainerEngine.prototype), { containers: { get: async () => container }, runtime, logReaders: new Map() });
   const query = new URLSearchParams('stdout=1');
   assert.equal((await engine.logs(container.id, query, true)).toString(), 'hello\n');
   const controller = new AbortController();

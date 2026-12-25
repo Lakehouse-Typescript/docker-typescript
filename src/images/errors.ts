@@ -19,8 +19,21 @@ export class RegistryRequestError extends ImageEngineError {
 
 export class ImageNotFoundError extends ImageEngineError {
   constructor(reference: string) {
-    super(404, 'No such image: ' + reference);
+    super(404, 'No such image: ' + withDefaultTag(reference));
     this.name = 'ImageNotFoundError';
+  }
+}
+
+function withDefaultTag(reference: string): string {
+  const name = reference.slice(reference.lastIndexOf('/') + 1);
+  return reference === '' || /[@:,]/.test(name) || /^[a-f0-9]{64}$/.test(reference) ? reference : reference + ':latest';
+}
+
+/** A fault in the Dockerfile or in the files that it refers to, not in the builder. */
+export class DockerfileError extends ImageEngineError {
+  constructor(message: string, options?: ErrorOptions) {
+    super(400, message, options);
+    this.name = 'DockerfileError';
   }
 }
 

@@ -1,7 +1,9 @@
 import type { MessageBus } from 'dbus-native';
 import { access, readFile } from 'node:fs/promises';
+import { createConnection, type Socket } from 'node:net';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { daemonHostUid } from '../engine/privileges.js';
 import { resolveCgroupPaths } from './stats.js';
 
 const destination = 'org.freedesktop.systemd1';
@@ -167,10 +169,10 @@ export class SystemdOomTracker {
     if (this.closed) {return Promise.reject(new Error('Systemd monitor is closed'));}
     if (this.connection) {return this.connection;}
     const connection = import('dbus-native').then(({ sessionBus, systemBus }) => {
-      const uid = process.getuid?.() ?? 0;
-      const bus = uid === 0 ? systemBus() : sessionBus({
-        busAddress: process.env.DBUS_SESSION_BUS_ADDRESS ?? 'unix:path=/run/user/' + uid + '/bus',
-      });
+      const uid = daemonHostUid();
+      const busAddress = process.env.DBUS_SESSION_BUS_ADDRESS ?? 'unix:path=/run/user/' + uid + '/bus';
+      const stream = uid === process.getuid?.() ? undefined : connectAsHostUser(busAddress, uid);
+      const bus = uid === 0 ? systemBus() : sessionBus({ busAddress, ...(stream ? { stream } : {}) });
       const discard = () => {if (this.connection === connection) {this.connection = undefined;}};
       bus.on('error', discard);
       bus.connection.on('error', discard);
@@ -181,4 +183,19 @@ export class SystemdOomTracker {
     void connection.catch(() => {if (this.connection === connection) {this.connection = undefined;}});
     return connection;
   }
+}
+
+/**
+ * Connects to a message bus from inside a user namespace. The bus compares the login name with the host UID of
+ * the connection, but the client library sends the UID that the namespace shows.
+ */
+function connectAsHostUser(busAddress: string, uid: number): Socket | undefined {
+  const path = /(?:^|;)unix:(?:[^;]*,)?path=([^,;]+)/.exec(busAddress)?.[1];
+  if (!path) {return undefined;}
+  const socket = createConnection(decodeURIComponent(path));
+  const write = socket.write.bind(socket) as (data: unknown, ...rest: unknown[]) => boolean;
+  const visible = 'AUTH EXTERNAL ' + Buffer.from(String(process.getuid?.() ?? 0)).toString('hex') + '\r\n';
+  socket.write = ((data: unknown, ...rest: unknown[]) =>
+    write(data === visible ? 'AUTH EXTERNAL ' + Buffer.from(String(uid)).toString('hex') + '\r\n' : data, ...rest)) as Socket['write'];
+  return socket;
 }

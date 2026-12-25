@@ -4,6 +4,7 @@ import { constants as osConstants } from 'node:os';
 import { type Writable } from 'node:stream';
 import { mkdir, open, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { containerLogEventsPath, ContainerLogWriter } from './log-writer.js';
@@ -12,14 +13,21 @@ import { type LogPluginClient, pluginCanRead, readPluginLogs, type PluginReadOpt
 import { driverLogPath, logAttributes } from './log-format.js';
 import { logSegmentsDirectory } from './log-storage.js';
 import { resolveCdiDeviceRequests } from './cdi.js';
+import { runsSystemd } from './cgroup-capabilities.js';
+import { hasOwnUserNamespace, isRootless } from '../engine/privileges.js';
+import { configureBundleNetwork } from './network-hook.js';
+import { answerNetworkRequest, clearNetworkRequest, networkRequestHook } from './network-request.js';
 import { ImageEngineError } from '../images/errors.js';
-import { commandStartFailure } from './command-errors.js';
+import { commandStartFailure, RuntimeStartError } from './command-errors.js';
 import { removeOwnershipFile } from '../images/root-ownership.js';
-import { networkAttachments, type ContainerNetwork, type ContainerLink, type StoredContainer } from './types.js';
+import { networkAttachments, type ContainerNetwork, type StoredContainer } from './types.js';
+import { resolveContainerUser } from './user.js';
+import { lstatOrUndefined } from './rootfs-path.js';
+import { readRuntimeState, watchProcess, type RuntimeState } from './runtime-state.js';
+import { hasSharedMemory, joinNamespaces, mountSharedMemory, networkFileMounts, sharedMemoryPath, unmountSharedMemory, type JoinedNamespaces } from './shared-namespaces.js';
 import { ContainerStore } from './store.js';
 import { StartupOutput } from './startup-output.js';
 import { settleBeforeTimeout } from './timeout.js';
-import { answerNetworkDnsRequest, hasEmbeddedDns } from './network-dns.js';
 import { RootlessNamespaceManager } from './rootless-namespace.js';
 import { RootlessPortProxies } from './rootless-port-proxy.js';
 import { defaultEnvironment, mergeEnvironment } from './environment.js';
@@ -30,6 +38,7 @@ import { linuxCapabilities, normalizeCapability } from './capabilities.js';
 import { buildSeccomp, parseSecurityOptions } from './security-options.js';
 import { resolveInitBinary } from './init-binary.js';
 import { PublishedPorts } from './published-ports.js';
+import { containerNotRunning } from './state-errors.js';
 import {
   consoleBridgePaths,
   resizeConsoleBridge,
@@ -37,8 +46,23 @@ import {
   stopConsoleBridge,
   type ConsoleBridgePaths,
 } from './console-bridge.js';
+import { linuxDeviceNumbers } from './device-numbers.js';
 
 type OciSpec = Record<string, unknown>;
+
+/**
+ * A daemon that does not run in a user namespace of its own, such as one that a program starts with startEngine(), cannot
+ * enter the namespaces of a starting container from a hook outside of it. The container asks for its network instead.
+ */
+function asksForNetwork(container: StoredContainer): boolean {
+  const { mode, rootlessNamespace } = container.network;
+  return (mode === 'bridge' || mode === 'none') && rootlessNamespace !== undefined && !hasOwnUserNamespace();
+}
+
+function networkRequestPath(container: StoredContainer): string {
+  return join(dirname(container.pidPath), 'network-request');
+}
+
 const OCI_RLIMIT_INFINITY_TOKEN = '__oci_rlimit_infinity__';
 const OCI_RLIMIT_INFINITY_VALUE = '18446744073709551615';
 export const DEFAULT_SHM_SIZE = 64 * 1024 * 1024;
@@ -199,8 +223,8 @@ export class RuncRuntime {
   constructor(
     private readonly containers: ContainerStore,
     options: RuntimeOptions = {},
-    private readonly onContainerExit?: (id: string) => Promise<void>,
-    private readonly onContainerStart?: (id: string, automatic: boolean) => Promise<void>,
+    private readonly onContainerExit?: (id: string, started: boolean) => Promise<void>,
+    private readonly onContainerStart?: (id: string) => Promise<void>,
     private readonly onContainerSignal?: (container: StoredContainer, signal: number) => void,
     private readonly onContainerOom?: (container: StoredContainer) => void,
   ) {
@@ -211,13 +235,13 @@ export class RuncRuntime {
     this.initPath = options.initPath;
   }
 
-  async createBundle(container: StoredContainer): Promise<void> {
+  async createBundle(container: StoredContainer, joined: JoinedNamespaces = {}): Promise<void> {
     const config = container.config;
     const imageConfig = getObject(container.imageConfig as unknown as Record<string, unknown>, 'config');
     const hostConfig = container.hostConfig;
     const initBinary = hostConfig.Init === true ? await resolveInitBinary(this.initPath) : undefined;
     const deviceConfig = await buildDeviceConfiguration(hostConfig, this.cdiSpecDirs);
-    const namespaceConfig = await buildNamespaceConfiguration(hostConfig, container.network, this.containers);
+    const namespaceConfig = buildNamespaceConfiguration(container, joined);
     const sysctls = buildSysctls(hostConfig, container.network);
     const cgroupsPath = await buildCgroupsPath(hostConfig, container.id);
     const annotations = buildAnnotations(hostConfig);
@@ -227,7 +251,7 @@ export class RuncRuntime {
     const seccomp = buildSeccomp(security, privileged, capabilities.bounding ?? []);
     const hostname = stringValue(config, 'Hostname') || container.id.slice(0, 12);
     const terminal = booleanValue(config, 'Tty', false);
-    const resolvedUser = await resolveUser(
+    const resolvedUser = await resolveContainerUser(
       stringValue(config, 'User') ?? stringValue(imageConfig, 'User') ?? '',
       container.rootfsPath,
       hostConfig.GroupAdd,
@@ -251,7 +275,7 @@ export class RuncRuntime {
       capabilities,
       noNewPrivileges: security.noNewPrivileges ?? !privileged,
       ...(security.appArmorProfile && security.appArmorProfile !== 'unconfined' ? { apparmorProfile: security.appArmorProfile } : {}),
-      ...((process.getuid?.() ?? 0) !== 0 && numberValue(hostConfig, 'OomScoreAdj') === 0
+      ...(isRootless() && numberValue(hostConfig, 'OomScoreAdj') === 0
         ? {} : { oomScoreAdj: numberValue(hostConfig, 'OomScoreAdj') }),
       rlimits: buildRlimits(hostConfig),
     };
@@ -289,7 +313,7 @@ export class RuncRuntime {
       root: { path: container.snapshotter === 'containerd-native' ? await realpath(container.rootfsPath) : container.rootfsPath,
         readonly: booleanValue(hostConfig, 'ReadonlyRootfs', false) },
       ...(!namespaceConfig.useHostUts ? { hostname } : {}),
-      mounts: mergeCdiMounts(buildMounts(container, namespaceConfig.shmSource, security.writableCgroups), [...deviceConfig.mounts,
+      mounts: mergeCdiMounts([...buildMounts(container, namespaceConfig.shmSource, security.writableCgroups), ...networkFileMounts(container)], [...deviceConfig.mounts,
         ...(initBinary ? [{ destination: '/dev/init', type: 'bind', source: initBinary, options: ['bind', 'ro', 'nosuid', 'nodev'] }] : [])]),
       linux,
     };
@@ -302,10 +326,14 @@ export class RuncRuntime {
       const dnsPidPath = join(runtimeFilesPath, 'network-dns.pid');
       const networkPlanPath = join(container.bundlePath, 'network-plan.json');
       await writeFile(networkPlanPath, JSON.stringify({ ...container.network, containerId: container.id, slirpPidPath, dnsStatePath, dnsPidPath }), { mode: 0o600 });
-      const hookPath = fileURLToPath(new URL('./network-hook.js', import.meta.url));
       const path = process.env.PATH ?? '/usr/sbin:/usr/bin:/sbin:/bin';
-      const hookPhase = container.network.rootlessNamespace ? 'createContainer' : 'createRuntime';
-      hooks[hookPhase] = [...(hooks[hookPhase] ?? []), { path: process.execPath, args: [process.execPath, hookPath], env: ['PATH=' + path] }];
+      if (asksForNetwork(container)) {
+        hooks.createContainer = [...(hooks.createContainer ?? []), networkRequestHook(networkRequestPath(container), path)];
+      } else {
+        // Runtime hooks run outside the container, so their memory does not count against its limit.
+        const hookPath = fileURLToPath(new URL('./network-hook.js', import.meta.url));
+        hooks.createRuntime = [...(hooks.createRuntime ?? []), { path: process.execPath, args: [process.execPath, hookPath], env: ['PATH=' + path] }];
+      }
     }
     if (cgroupsPath.includes(':')) {
       const hookPath = fileURLToPath(new URL('./oom-hook.js', import.meta.url));
@@ -371,7 +399,7 @@ export class RuncRuntime {
       this.stopRequested.delete(container.id);
       this.restartTimeouts.delete(container.id);
     }
-    if ((process.getuid?.() ?? 0) !== 0 && (container.network.mode === 'none'
+    if (isRootless() && (container.network.mode === 'none'
       || (container.network.mode === 'bridge' && container.network.rootless && container.network.bridgeName))) {
       const namespace = await this.rootlessNamespaces.ensure(
         networkAttachments(container.network, container.id).some((endpoint) => Boolean(endpoint.ipv6Address)),
@@ -383,8 +411,16 @@ export class RuncRuntime {
         await this.createBundle(container);
       }
     }
+    const joined = await joinNamespaces(container, this.containers);
+    if (joined) {
+      ({ container } = joined);
+      await this.containers.save(container);
+      await this.createBundle(container, joined.namespaces);
+    }
+    if (hasSharedMemory(container)) {await mountSharedMemory(container, numberValue(container.hostConfig, 'ShmSize', DEFAULT_SHM_SIZE));}
     await mkdir(this.runtimeRoot, { recursive: true, mode: 0o700 });
     await rm(container.pidPath, { force: true });
+    await clearNetworkRequest(networkRequestPath(container));
     await Promise.all([OOM_HOOK_PID, OOM_HOOK_READY].map((name) => rm(join(container.bundlePath, name), { force: true })));
     await this.deleteRuntimeState(container.id).catch(() => undefined);
 
@@ -439,7 +475,7 @@ export class RuncRuntime {
         for (const name of ['stdout', 'stderr'] as const) {
           const source = child[name];
           const sink = logWriter[name];
-          if (source) {startupOutput?.add(source, (chunk) => {sink.write(chunk);}, () => {source.pipe(sink);});}
+          if (source) {startupOutput?.add(source, (chunk) => sink.write(chunk), () => {source.pipe(sink);});}
         }
       }
     } catch (error) {
@@ -467,16 +503,19 @@ export class RuncRuntime {
     let publishStart = (): void => undefined;
     const startPublished = new Promise<void>((resolve) => {publishStart = resolve;});
     const startupHooks = new AbortController();
-    if (container.network.rootlessNamespace && hasEmbeddedDns(container.network, container.id)) {
-      const runtimeFilesPath = dirname(container.pidPath);
-      void answerNetworkDnsRequest(join(runtimeFilesPath, 'network-dns.json'), join(runtimeFilesPath, 'network-dns.pid'), startupHooks.signal)
-        .catch((error: unknown) => {console.error('Container DNS service failed:', container.id, errorMessage(error));});
-    }
     void waitForOomHook(container.bundlePath, (pid) => this.monitorContainerOom(container, pid, startedAt, startPublished), startupHooks.signal)
       .catch(() => undefined);
+    if (asksForNetwork(container)) {
+      void answerNetworkRequest(networkRequestPath(container),
+        (pid) => configureBundleNetwork({ id: container.id, pid, bundle: container.bundlePath }), startupHooks.signal)
+        .catch((error: unknown) => {console.error('Container network setup failed:', container.id, errorMessage(error));});
+    }
+    let startFailed = false;
     const handled = exited.then(async ({ code, signal }) => {
       await startPublished;
-      await this.onExit(container.id, code, signal, startedAt);
+      // A container that did not start has no exit to record or to restart after. Only its networks are left.
+      if (startFailed) {await this.onContainerExit?.(container.id, false).catch(() => undefined);}
+      else {await this.onExit(container.id, code, signal, startedAt);}
     }, () => undefined);
     const running: ChildRun = {
       child,
@@ -492,10 +531,12 @@ export class RuncRuntime {
     let pid: number;
     try {
       pid = await this.waitForPid(container.pidPath, childExited);
+      logWriter.watchContainer(watchProcess(pid));
       startupOutput?.release();
     } catch (error) {
       // The runtime error is part of the start failure, so it does not belong in the container log.
       startupOutput?.discard();
+      startFailed = true;
       publishStart();
       const monitor = await this.oomMonitors.get(container.id);
       this.oomMonitors.delete(container.id);
@@ -508,14 +549,14 @@ export class RuncRuntime {
       if (consolePaths) {await stopConsoleBridge(consoleBridge, consolePaths).catch(() => undefined);}
       const details = await runtimeFailureMessage(container.runtimeLogPath);
       const failure = commandStartFailure(details ?? '');
+      if (!details) {throw error;}
+      const startError = new RuntimeStartError(failure ? 400 : 500, details, { cause: error });
       if (failure) {
         await this.containers.update(container.id, (saved) => ({
-          ...saved, state: { ...saved.state, exitCode: failure.exitCode, error: details! },
+          ...saved, state: { ...saved.state, exitCode: failure.exitCode, error: startError.message },
         }));
-        throw new ImageEngineError(400, details!, { cause: error });
       }
-      if (details) {throw new ImageEngineError(500, details, { cause: error });}
-      throw error;
+      throw startError;
     } finally {startupHooks.abort();}
     await this.monitorContainerOom(container, pid, startedAt, startPublished);
     try {
@@ -541,7 +582,7 @@ export class RuncRuntime {
         };
       });
       if (updated.state.running && this.onContainerStart) {
-        await this.onContainerStart(container.id, automatic).catch(() => undefined);
+        await this.onContainerStart(container.id).catch(() => undefined);
       }
       return updated;
     } finally {
@@ -638,7 +679,7 @@ export class RuncRuntime {
       await exiting;
       container = await this.containers.get(container.id);
     }
-    if (!container.state.running && !container.state.restarting) {throw new ImageEngineError(409, 'Container is not running');}
+    if (!container.state.running && !container.state.restarting) {throw containerNotRunning(container.id);}
     const configured = stringValue(container.config, 'StopSignal');
     const cancelRestart = signalNumber(normalized) === osConstants.signals.SIGKILL || !configured
       || signalNumber(normalized) === signalNumber(normalizeSignal(configured));
@@ -723,19 +764,20 @@ export class RuncRuntime {
 
   async resize(container: StoredContainer, height: number, width: number): Promise<void> {
     if (!booleanValue(container.config, 'Tty', false)) {throw new ImageEngineError(409, 'Container does not have a TTY');}
-    if (!container.state.running) {throw new ImageEngineError(409, 'Container is not running');}
+    if (!container.state.running) {throw containerNotRunning(container.id);}
     await resizeConsoleBridge(consoleBridgePaths(this.containers.dataRoot, container.id), { height, width });
   }
 
   async pause(container: StoredContainer): Promise<StoredContainer> {
-    if (!container.state.running) {throw new ImageEngineError(409, 'Container is not running');}
+    if (!container.state.running) {throw containerNotRunning(container.id);}
+    if (container.state.paused) {throw new ImageEngineError(409, 'container ' + container.id + ' is already paused');}
     await this.runRunc(['pause', container.id]);
     return this.containers.update(container.id, (current) => current.state.running
       ? { ...current, state: { ...current.state, status: 'paused' as const, paused: true } } : current);
   }
 
   async resume(container: StoredContainer): Promise<StoredContainer> {
-    if (!container.state.paused) {throw new ImageEngineError(409, 'Container is not paused');}
+    if (!container.state.paused) {throw new ImageEngineError(500, 'Container ' + container.id + ' is not paused');}
     await this.runRunc(['resume', container.id]);
     return this.containers.update(container.id, (current) => current.state.running
       ? { ...current, state: { ...current.state, status: 'running' as const, paused: false } } : current);
@@ -823,6 +865,7 @@ export class RuncRuntime {
     observed: StoredContainer,
     update: (state: StoredContainer['state']) => StoredContainer['state'],
   ): Promise<StoredContainer> {
+    if (isDeepStrictEqual(update(observed.state), observed.state)) {return observed;}
     return this.containers.update(observed.id, (current) => {
       if (current.state.startedAt !== observed.state.startedAt || current.state.pid !== observed.state.pid
         || current.state.status !== observed.state.status) {return current;}
@@ -831,6 +874,8 @@ export class RuncRuntime {
   }
 
   async deleteRuntimeState(id: string): Promise<void> {
+    // A start and a removal both clean up first, and usually nothing is left.
+    if (await lstatOrUndefined(this.runtimeRoot) && !await lstatOrUndefined(join(this.runtimeRoot, id))) {return;}
     await this.runRunc(['delete', '--force', id]);
   }
 
@@ -986,7 +1031,8 @@ export class RuncRuntime {
           error: '',
         },
       }));
-      if (this.onContainerExit) {await this.onContainerExit(id).catch(() => undefined);}
+      await unmountSharedMemory(container).catch(() => undefined);
+      if (this.onContainerExit) {await this.onContainerExit(id, true).catch(() => undefined);}
       if (shouldRestart && !this.shuttingDown && !this.stopRequested.has(id)) {
         const previousTimeout = this.restartTimeouts.get(id) ?? 0;
         const timeout = Math.min(previousTimeout === 0 ? 100 : previousTimeout * 2, 60_000);
@@ -1079,7 +1125,11 @@ function runtimeErrorMessage(message: string): string {
   return message;
 }
 
-async function runtimeState(binary: string, root: string, id: string): Promise<Readonly<{ status: 'created' | 'running' | 'paused' | 'stopped'; pid: number }>> {
+async function runtimeState(binary: string, root: string, id: string): Promise<RuntimeState> {
+  const known = await readRuntimeState(root, id);
+  if (known) {return known;}
+  // The runtime keeps a directory for each container, so a missing one needs no question.
+  if (await lstatOrUndefined(root) && !await lstatOrUndefined(join(root, id))) {return { status: 'stopped', pid: 0 };}
   const output = await runCommand(binary, ['--root', root, 'state', id]);
   const parsed: unknown = JSON.parse(output);
   if (!isRecord(parsed) || typeof parsed.status !== 'string') {
@@ -1089,7 +1139,7 @@ async function runtimeState(binary: string, root: string, id: string): Promise<R
   if (!['created', 'running', 'paused', 'stopped'].includes(status)) {
     throw new ImageEngineError(500, 'OCI runtime returned an unknown state: ' + status);
   }
-  return { status: status as 'created' | 'running' | 'paused' | 'stopped', pid: typeof parsed.pid === 'number' ? parsed.pid : 0 };
+  return { status: status as RuntimeState['status'], pid: typeof parsed.pid === 'number' ? parsed.pid : 0 };
 }
 
 function runCommand(binary: string, args: readonly string[]): Promise<string> {
@@ -1113,11 +1163,10 @@ function waitForExit(child: ChildProcess): ChildRun['exited'] {
   });
 }
 
-async function buildNamespaceConfiguration(
-  hostConfig: Record<string, unknown>,
-  network: ContainerNetwork,
-  containers: ContainerStore,
-): Promise<Readonly<{ namespaces: readonly Record<string, unknown>[]; shmSource?: string; useHostUts: boolean }>> {
+/** Without the namespaces to join, the configuration is only good for checking the settings. */
+function buildNamespaceConfiguration(container: StoredContainer, joined: JoinedNamespaces):
+  Readonly<{ namespaces: readonly Record<string, unknown>[]; shmSource?: string; useHostUts: boolean }> {
+  const { hostConfig, network } = container;
   const pidMode = stringValue(hostConfig, 'PidMode') ?? '';
   const ipcMode = stringValue(hostConfig, 'IpcMode') ?? '';
   const utsMode = stringValue(hostConfig, 'UTSMode') ?? '';
@@ -1132,57 +1181,37 @@ async function buildNamespaceConfiguration(
   if (cgroupMode && cgroupMode !== 'host' && cgroupMode !== 'private') {
     throw new ImageEngineError(400, 'HostConfig.CgroupnsMode must be host or private');
   }
-  if (cgroupMode === 'host' && (process.getuid?.() ?? 0) !== 0) {
+  if (cgroupMode === 'host' && isRootless()) {
     throw new ImageEngineError(501, 'Host cgroup namespaces require a rootful daemon');
   }
 
   const namespaces: Record<string, unknown>[] = [];
   let shmSource: string | undefined;
   if (pidMode === 'host') {
-    if ((process.getuid?.() ?? 0) !== 0) {throw new ImageEngineError(501, 'Host PID namespaces require a rootful daemon');}
-  } else if (pidMode.startsWith('container:')) {
-    const target = await sharedNamespaceContainer(containers, pidMode.slice('container:'.length), 'PID');
-    namespaces.push({ type: 'pid', path: '/proc/' + target.state.pid + '/ns/pid' });
+    if (isRootless()) {throw new ImageEngineError(501, 'Host PID namespaces require a rootful daemon');}
   } else {
-    namespaces.push({ type: 'pid' });
+    namespaces.push({ type: 'pid', ...(joined.pid ? { path: joined.pid } : {}) });
   }
 
   if (ipcMode === 'host') {
-    if ((process.getuid?.() ?? 0) !== 0) {throw new ImageEngineError(501, 'Host IPC namespaces require a rootful daemon');}
+    if (isRootless()) {throw new ImageEngineError(501, 'Host IPC namespaces require a rootful daemon');}
     shmSource = '/dev/shm';
-  } else if (ipcMode.startsWith('container:')) {
-    const target = await sharedNamespaceContainer(containers, ipcMode.slice('container:'.length), 'IPC');
-    if (stringValue(target.hostConfig, 'IpcMode') !== 'shareable') {
-      throw new ImageEngineError(400, 'The target container must use shareable IPC mode');
-    }
-    namespaces.push({ type: 'ipc', path: '/proc/' + target.state.pid + '/ns/ipc' });
-    shmSource = '/proc/' + target.state.pid + '/root/dev/shm';
   } else {
-    namespaces.push({ type: 'ipc' });
+    namespaces.push({ type: 'ipc', ...(joined.ipc ? { path: joined.ipc } : {}) });
+    shmSource = joined.sharedMemory ?? (hasSharedMemory(container) ? sharedMemoryPath(container) : undefined);
   }
 
   if (utsMode !== 'host') {namespaces.push({ type: 'uts' });}
   if (cgroupMode !== 'host') {namespaces.push({ type: 'cgroup' });}
-  if (network.mode === 'container') {namespaces.push({ type: 'network', path: network.namespacePath });}
-  else if (network.mode !== 'host') {namespaces.push({ type: 'network' });}
+  if (network.mode !== 'host') {namespaces.push({ type: 'network', ...(joined.network ? { path: joined.network } : {}) });}
   namespaces.push({ type: 'mount' });
   return { namespaces, ...(shmSource ? { shmSource } : {}), useHostUts: utsMode === 'host' };
 }
 
-async function sharedNamespaceContainer(containers: ContainerStore, reference: string, namespace: string): Promise<StoredContainer> {
-  if (!reference) {throw new ImageEngineError(400, 'A container reference is required for shared ' + namespace + ' namespaces');}
-  const target = await containers.get(reference);
-  if (!target.state.running || target.state.pid < 1) {
-    throw new ImageEngineError(400, 'The target container must be running to share its ' + namespace + ' namespace');
-  }
-  return target;
-}
-
 async function buildCgroupsPath(hostConfig: Record<string, unknown>, id: string): Promise<string> {
   const parent = stringValue(hostConfig, 'CgroupParent') ?? '';
-  const systemd = await stat('/run/systemd/system').then((info) => info.isDirectory()).catch(() => false);
-  if (systemd) {
-    const defaultParent = (process.getuid?.() ?? 0) === 0 ? 'system.slice' : 'user.slice';
+  if (await runsSystemd()) {
+    const defaultParent = isRootless() ? 'user.slice' : 'system.slice';
     return (parent || defaultParent) + ':docker:' + id;
   }
   return parent ? join(parent, id) : 'docker-typescript/' + id;
@@ -1272,13 +1301,13 @@ function buildMounts(container: StoredContainer, ipcShmSource?: string, writable
       : { destination: '/dev', type: 'tmpfs', source: 'tmpfs', options: ['nosuid', 'strictatime', 'mode=755', 'size=65536k'] },
     { destination: '/dev/pts', type: 'devpts', source: 'devpts', options: ['nosuid', 'noexec', 'newinstance', 'ptmxmode=0666', 'mode=0620'] },
     ...(ipcMode === 'none' ? [] : [ipcShmSource
-      ? { destination: '/dev/shm', type: 'bind', source: ipcShmSource, options: ['rbind', 'rw'] }
+      ? { destination: '/dev/shm', type: 'bind', source: ipcShmSource, options: ['rbind', 'rprivate', 'nosuid', 'noexec', 'nodev', 'rw'] }
       : {
         destination: '/dev/shm', type: 'tmpfs', source: 'shm',
         options: ['nosuid', 'noexec', 'nodev', 'mode=1777', 'size=' + String(numberValue(container.hostConfig, 'ShmSize', DEFAULT_SHM_SIZE))],
       }]),
     // Rootless host networking shares the host sysfs mount.
-    (process.getuid?.() ?? 0) !== 0 && container.network.mode === 'host'
+    isRootless() && container.network.mode === 'host'
       ? { destination: '/sys', type: 'bind', source: '/sys', options: ['rbind', 'rprivate', 'nosuid', 'noexec', 'nodev', 'ro', 'rro'] }
       : { destination: '/sys', type: 'sysfs', source: 'sysfs', options: ['nosuid', 'noexec', 'nodev', ...(privileged ? [] : ['ro'])] },
     { destination: '/sys/fs/cgroup', type: 'cgroup', source: 'cgroup',
@@ -1578,14 +1607,6 @@ async function buildDeviceConfiguration(hostConfig: Record<string, unknown>, cdi
   };
 }
 
-function linuxDeviceNumbers(value: number): Readonly<{ major: number; minor: number }> {
-  const device = BigInt(value);
-  return {
-    major: Number(((device >> 8n) & 0xfffn) | ((device >> 32n) & 0xfffff000n)),
-    minor: Number((device & 0xffn) | ((device >> 12n) & 0xffffff00n)),
-  };
-}
-
 function canonicalDevicePermissions(value: string): string {
   return ['r', 'w', 'm'].filter((permission) => value.includes(permission)).join('');
 }
@@ -1619,53 +1640,6 @@ function defaultCapabilities(privileged: boolean, hostConfig: Record<string, unk
   const capabilities = [...new Set([...(dropAll ? [] : defaults), ...add])]
     .filter((capability) => capability !== 'CAP_ALL' && !drop.has(capability));
   return { bounding: capabilities, effective: capabilities, inheritable: [], permitted: capabilities, ambient: [] };
-}
-
-async function resolveUser(value: string, rootfs: string, rawGroupAdd: unknown): Promise<Readonly<{ uid: number; gid: number; additionalGids: readonly number[] }>> {
-  const [userName, groupName] = value.split(':', 2);
-  const passwd = await readFile(join(rootfs, 'etc', 'passwd'), 'utf8').catch(() => '');
-  const groups = await readFile(join(rootfs, 'etc', 'group'), 'utf8').catch(() => '');
-  const userEntry = passwd.split('\n').find((line) => line.split(':')[0] === userName || line.split(':')[2] === userName);
-  const userUid = userEntry ? Number(userEntry.split(':')[2]) : Number(userName);
-  const userGid = userEntry ? Number(userEntry.split(':')[3]) : Number(userName);
-  if (!Number.isSafeInteger(userUid) || userUid < 0 || !Number.isSafeInteger(userGid) || userGid < 0) {
-    throw new ImageEngineError(400, 'Container user could not be resolved in the image: ' + value);
-  }
-  let gid = userGid;
-  if (groupName) {
-    const groupEntry = groups.split('\n').find((line) => line.split(':')[0] === groupName || line.split(':')[2] === groupName);
-    gid = groupEntry ? Number(groupEntry.split(':')[2]) : Number(groupName);
-    if (!Number.isSafeInteger(gid) || gid < 0) {throw new ImageEngineError(400, 'Container group could not be resolved in the image: ' + groupName);}
-  }
-  const resolvedUserName = userEntry?.split(':')[0] || userName || 'root';
-  const additionalGids = resolveAdditionalGroups(rawGroupAdd, groups, resolvedUserName, gid);
-  return { uid: userUid, gid, additionalGids };
-}
-
-function resolveAdditionalGroups(rawGroupAdd: unknown, groupFile: string, userName: string, primaryGid: number): readonly number[] {
-  if (rawGroupAdd !== undefined && rawGroupAdd !== null
-    && (!Array.isArray(rawGroupAdd) || !rawGroupAdd.every((item) => typeof item === 'string'))) {
-    throw new ImageEngineError(400, 'HostConfig.GroupAdd must be an array of strings');
-  }
-  const entries = groupFile.split('\n').flatMap((line) => {
-    const [name, , rawGid, members = ''] = line.split(':');
-    const gid = Number(rawGid);
-    return name && Number.isSafeInteger(gid) && gid >= 0 && gid <= 0xffffffff
-      ? [{ name, gid, members: members.split(',').filter(Boolean) }]
-      : [];
-  });
-  const gids = new Set<number>(entries.filter((entry) => entry.members.includes(userName)).map((entry) => entry.gid));
-  for (const requested of Array.isArray(rawGroupAdd) ? rawGroupAdd as string[] : []) {
-    if (!requested) {throw new ImageEngineError(400, 'HostConfig.GroupAdd entries must not be empty');}
-    const entry = entries.find((candidate) => candidate.name === requested);
-    const gid = /^\d+$/.test(requested) ? Number(requested) : entry?.gid;
-    if (!Number.isSafeInteger(gid) || gid === undefined || gid < 0 || gid > 0xffffffff) {
-      throw new ImageEngineError(400, 'Container group could not be resolved in the image: ' + requested);
-    }
-    gids.add(gid);
-  }
-  gids.delete(primaryGid);
-  return [...gids];
 }
 
 export function buildRlimits(hostConfig: Record<string, unknown>): readonly Record<string, unknown>[] {
@@ -1790,21 +1764,21 @@ export function normalizeSignal(signal: string): string {
     const offset = realtime[3] === undefined ? 0 : Number(realtime[3]);
     if ((realtime[1] === 'RTMIN' && realtime[2] === '-' || realtime[1] === 'RTMAX' && realtime[2] === '+')
       || realtime[3] !== undefined && (offset < 1 || offset > (realtime[1] === 'RTMIN' ? 15 : 14))) {
-      throw new ImageEngineError(400, 'Invalid signal: ' + signal);
+      throw new ImageEngineError(400, 'invalid signal: ' + signal);
     }
     return String(realtime[1] === 'RTMIN' ? 34 + offset : 64 - offset);
   }
   if (/^[0-9]+$/.test(normalized)) {
     const number = Number(normalized);
     if (!Object.values(osConstants.signals).includes(number) && !(number >= 34 && number <= 64)) {
-      throw new ImageEngineError(400, 'Invalid signal: ' + signal);
+      throw new ImageEngineError(400, 'invalid signal: ' + signal);
     }
     return String(number);
   }
-  if (!/^[A-Z][A-Z0-9]*$/.test(normalized)) {throw new ImageEngineError(400, 'Invalid signal: ' + signal);}
+  if (!/^[A-Z][A-Z0-9]*$/.test(normalized)) {throw new ImageEngineError(400, 'invalid signal: ' + signal);}
   const aliases: Record<string, string> = { CLD: 'CHLD', IOT: 'ABRT', POLL: 'IO' };
   const name = 'SIG' + (aliases[normalized] ?? normalized);
-  if (!Object.hasOwn(osConstants.signals, name)) {throw new ImageEngineError(400, 'Invalid signal: ' + signal);}
+  if (!Object.hasOwn(osConstants.signals, name)) {throw new ImageEngineError(400, 'invalid signal: ' + signal);}
   return name;
 }
 

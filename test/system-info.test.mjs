@@ -2,7 +2,12 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import test from 'node:test';
-import { collectEngineSystemInfo } from '../dist/daemon/system-info.js';
+const { mkdtemp, rm, writeFile } = fs;
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { runtimeComponent, runtimeFeatures } from '../dist/daemon/components.js';
+import { defaultEngineConfig } from '../dist/daemon/config.js';
+import { collectEngineSystemInfo, engineInfo, engineVersion } from '../dist/daemon/system-info.js';
 import { normalizeMemoryResources } from '../dist/containers/memory-resources.js';
 
 function missing() {return Object.assign(new Error('missing'), { code: 'ENOENT' });}
@@ -149,7 +154,9 @@ test('System info reports legacy cgroup controllers and missing mounts', async (
     for (const field of ['MemoryLimit', 'SwapLimit', 'KernelMemory', 'KernelMemoryTCP', 'CpuCfsPeriod', 'CPUShares', 'CPUSet', 'PidsLimit', 'OomKillDisable']) {
       assert.equal(info[field], true, field);
     }
-    assert.equal(Object.hasOwn(info, 'CgroupVersion'), false);
+    assert.equal(info.CgroupVersion, '1');
+    assert.deepEqual(info.Warnings, ['read_bps', 'write_bps', 'read_iops', 'write_iops']
+      .map((name) => 'WARNING: No blkio throttle.' + name + '_device support'));
   });
   await withCgroups(t, {}, false, false, async () => {
     const info = await collectEngineSystemInfo('1.57', 0);
@@ -198,4 +205,70 @@ test('A hybrid hierarchy reports cgroup v1 when v2 is mounted under unified', as
     assert.equal(info.MemoryLimit, true);
     assert.equal(info.CpuCfsQuota, true);
   });
+});
+
+test('A rootless daemon reports what systemd gives to the containers of its user', async (t) => {
+  const user = '/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/';
+  const files = {
+    '/proc/self/mountinfo': '1 0 0:1 / /sys/fs/cgroup rw - cgroup2 cgroup rw\n',
+    '/proc/self/cgroup': '0::/user.slice/user-1000.slice/session-3.scope\n',
+    '/sys/fs/cgroup/user.slice/user-1000.slice/session-3.scope/cgroup.controllers': 'pids',
+    [user + 'cgroup.controllers']: 'cpu memory pids',
+    [user + 'memory.swap.max']: 'max',
+  };
+  await withCgroups(t, files, true, true, async () => {
+    const info = await collectEngineSystemInfo('1.57', 0);
+    assert.deepEqual([info.CgroupDriver, info.MemoryLimit, info.SwapLimit, info.CpuCfsQuota, info.CPUSet], ['systemd', true, true, true, false]);
+    assert.equal(info.IPv4Forwarding, true);
+    assert.ok(info.SecurityOptions.includes('name=rootless'));
+    assert.deepEqual(info.Warnings, ['cpuset', 'io.weight', 'io.weight (per device)', 'io.max (rbps)', 'io.max (wbps)', 'io.max (riops)', 'io.max (wiops)']
+      .map((name) => 'WARNING: No ' + name + ' support'));
+  });
+  await withCgroups(t, files, true, false, async () => {
+    assert.deepEqual((await collectEngineSystemInfo('1.57', 0)).Warnings,
+      ['WARNING: Running in rootless-mode without cgroups. Systemd is required to enable cgroups in rootless-mode.']);
+  });
+});
+
+test('Info and version follow the API version and list the installed programs', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'docker-ts-info-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const program = async (name, body) => {
+    await writeFile(join(root, name), '#!/bin/sh\n' + body + '\n', { mode: 0o755 });
+    return join(root, name);
+  };
+  const config = { ...defaultEngineConfig(), insecureRegistries: ['registry.test:5000', '10.0.0.0/8'], cdiSpecDirs: ['/etc/cdi'],
+    runcBinary: await program('runc', 'if [ "$1" = features ]; then echo "{ \\"ociVersionMin\\": \\"1.0.0\\" }"; else echo "runc version 1.2.3"; echo "commit: abc"; fi'),
+    initPath: await program('init', 'echo "tini version 0.19.0 - git.de40ad0"') };
+  const info = (apiVersion, containers = []) => engineInfo({ config, state: { id: 'id', dataRoot: root }, apiVersion, imageCount: 2, containers,
+    swarm: { swarm: { LocalNodeState: 'inactive' }, cluster: null }, plugins: { Network: ['bridge'], Authorization: [] }, eventListeners: 1, cdiDevices: [] });
+
+  const current = await info('1.57', [{ State: 'running' }, { State: 'paused' }, { State: 'created' }]);
+  assert.deepEqual([current.Containers, current.ContainersRunning, current.ContainersPaused, current.ContainersStopped], [3, 1, 1, 1]);
+  assert.deepEqual(current.RuncCommit, { ID: 'abc' });
+  assert.deepEqual(current.InitCommit, { ID: 'de40ad0' });
+  assert.deepEqual(current.ContainerdCommit, { ID: 'N/A' });
+  assert.deepEqual(current.Runtimes.runc, { path: config.runcBinary, status: { 'org.opencontainers.runtime-spec.features': '{"ociVersionMin":"1.0.0"}' } });
+  assert.deepEqual(current.RegistryConfig.InsecureRegistryCIDRs, ['10.0.0.0/8', '127.0.0.0/8', '::1/128']);
+  assert.deepEqual(current.RegistryConfig.IndexConfigs['registry.test:5000'], { Name: 'registry.test:5000', Mirrors: [], Secure: false, Official: false });
+  assert.deepEqual([current.Plugins.Authorization, current.Swarm.NodeID, 'DiscoveredDevices' in current], [null, '', false]);
+  assert.match(current.SystemTime, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}(Z|[+-]\d\d:\d\d)$/);
+  assert.ok(Math.abs(Date.parse(current.SystemTime) - Date.now()) < 60_000);
+
+  const old = await info('1.40');
+  assert.deepEqual(old.RuncCommit, { ID: 'abc', Expected: 'abc' });
+  assert.deepEqual(old.Runtimes.runc, { path: config.runcBinary });
+  assert.deepEqual(['FirewallBackend' in old, 'BridgeNfIptables' in old, old.RegistryConfig.AllowNondistributableArtifactsCIDRs], [false, true, null]);
+
+  const version = await engineVersion(config);
+  assert.deepEqual(version.Components.slice(0, 3).map((part) => [part.Name, part.Version]),
+    [['Engine', config.serverVersion], ['runc', '1.2.3'], ['docker-init', '0.19.0']]);
+  assert.equal(version.Components[1].Details.GitCommit, 'abc');
+  assert.equal('Experimental' in version, false);
+
+  const missing = await runtimeComponent(join(root, 'later'));
+  assert.equal(missing, undefined);
+  await program('later', 'echo "runc version 9"');
+  assert.deepEqual(await runtimeComponent(join(root, 'later')), { name: 'runc', version: '9' }, 'a program that is installed later is found');
+  assert.equal(await runtimeFeatures(join(root, 'later')), undefined);
 });

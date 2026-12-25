@@ -91,7 +91,8 @@ test('container start and restart rebuild plugin-volume bundles and recover fail
     mounts: [{ type: 'volume', name: 'shared', driver: 'example' }],
     state: { ...initialContainerState(), status: 'running', running: true },
   });
-  let current = running;
+  const stopped = { ...running, state: { ...running.state, status: 'exited', running: false } };
+  let current = stopped;
   const calls = [];
   const engine = new ContainerEngine({ setContainerImages() {} }, {
     dataRoot: '/unused',
@@ -105,7 +106,7 @@ test('container start and restart rebuild plugin-volume bundles and recover fail
   engine.volumes.unmountPluginVolumes = async (id) => {calls.push(['unmount', id]);};
   engine.runtime.createBundle = async (container) => {calls.push(['bundle', container.id]);};
   engine.runtime.start = async () => {throw new Error('runtime unavailable');};
-  engine.runtime.stop = async () => {current = { ...running, state: { ...running.state, status: 'exited', running: false } };};
+  engine.runtime.stop = async () => {current = stopped;};
   engine.ensureLinkedContainersRunning = async () => {calls.push(['links']);};
   engine.networkDns.refreshAll = async () => {calls.push(['dns']);};
   engine.healthchecks.stop = async () => {};
@@ -114,6 +115,7 @@ test('container start and restart rebuild plugin-volume bundles and recover fail
   engine.syncPluginNetworkPlan = async (container) => container;
 
   await assert.rejects(engine.start(running.id), /runtime unavailable/);
+  current = running;
   engine.runtime.pause = async () => {throw new Error('pause failed');};
   await assert.rejects(engine.pause(running.id), /pause failed/);
   await assert.rejects(engine.restart(running.id), /runtime unavailable/);
@@ -202,6 +204,7 @@ test('container engine forwards exec and Swarm network operations', async () => 
   const engine = new ContainerEngine({ setContainerImages() {} }, {
     dataRoot: '/unused',
     async get(id) {return containerRecord(id);},
+    async list() {return [];},
   });
   const calls = [];
   engine.runtime.refreshState = async (id) => containerRecord(id);
@@ -240,12 +243,12 @@ test('container engine forwards exec and Swarm network operations', async () => 
   assert.deepEqual(await engine.networkOccupiedAddresses('network-id'), ['10.0.0.5']);
   await engine.updateSwarmNetworkRoutingTargets('network-id', [{ virtualIP: '10.0.0.1' }]);
   await engine.refreshSwarmNetworkRoutes();
-  assert.deepEqual(await engine.createNetwork({ Name: 'app' }, 'active', 4791), { Id: 'network-id', Warning: '' });
+  assert.deepEqual(await engine.createNetwork({ Name: 'app' }, 'active', 4791, { pools: ['10.0.0.0/8'], prefixLength: 24 }), { Id: 'network-id', Warning: '' });
   await engine.removeNetwork('network-id');
   assert.deepEqual(calls.slice(-9), [
     ['reservations', 'network-id', ['10.0.0.4']], ['dns-records', dnsRecords], ['occupied', 'network-id'],
     ['routes', 'network-id', [{ virtualIP: '10.0.0.1' }]], ['routes-refresh'],
-    ['network-create', { Name: 'app' }, 'active', 4791], ['network-inspect', 'network-id'],
+    ['network-create', { Name: 'app' }, 'active', 4791, { pools: ['10.0.0.0/8'], prefixLength: 24 }], ['network-inspect', 'network-id'],
     ['network-inspect', 'network-id'], ['network-remove', 'network-id'],
   ]);
 
@@ -294,8 +297,8 @@ test('container top reads the current process namespace and custom columns', asy
   const engine = new ContainerEngine({ setContainerImages() {} }, { dataRoot: '/unused' });
   engine.runtime.refreshState = async () => ({ id: 'current-process', state: { running: true, pid: process.pid } });
 
-  const result = await engine.top('current-process', '-o pid=PROCESS,comm=COMMAND');
-  assert.deepEqual(result.Titles, ['PROCESS', 'COMMAND']);
+  const result = await engine.top('current-process', '-o pid,comm=NAME');
+  assert.deepEqual(result.Titles, ['PID', 'NAME']);
   assert.ok(result.Processes.some(([pid, command]) => pid === String(process.pid) && command.length > 0));
 });
 
@@ -336,8 +339,9 @@ test('container waits handle immediate state, queued removal events, and cancell
   assert.equal(ready, true);
 
   const removed = engine.wait(running.id, 'removed', undefined, () => {
+    events.emit('container', 'die', running.id, { exitCode: '9' });
     events.emit('container', 'die', running.id, { exitCode: 'invalid' });
-    events.emit('container', 'destroy', running.id, { exitCode: '9' });
+    events.emit('container', 'destroy', running.id);
   });
   assert.deepEqual(await removed, { StatusCode: 9, Error: null });
 

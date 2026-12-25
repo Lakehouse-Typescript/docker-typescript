@@ -6,7 +6,8 @@ import { Writable } from 'node:stream';
 import { finished, pipeline } from 'node:stream/promises';
 import { createGzip } from 'node:zlib';
 import { type LogConfig, containerLogConfig, parseLogConfig } from './log-config.js';
-import { driverLogPath, encodeDriverLog, encodeJsonLogBatch, encodeLocalLogBatch, type PartialLog } from './log-format.js';
+import { findLogFileEnd } from './log-driver-reader.js';
+import { driverLogPath, encodeDriverLog, encodeJsonLogBatch, encodeLocalLogBatch, MAX_LOG_ENTRY, type PartialLog } from './log-format.js';
 import { readLogFormat, readLogIndex } from './log-index.js';
 import { SyslogTransport } from './syslog.js';
 import { GelfTransport } from './gelf.js';
@@ -15,26 +16,15 @@ import { SplunkTransport } from './splunk.js';
 import { JournalTransport } from './journald.js';
 import { LogPluginTransport, type LogPluginClient } from './log-plugin.js';
 import { type StoredContainer } from './types.js';
-import { containerLogEventsPath, isMissingLogFile, listLogSegments, logSegment, logSegmentsDirectory, type LogPaths, type LogSegment } from './log-storage.js';
+import { logTime } from './log-time.js';
+import { openLiveOutput, publishLiveOutput, type LogPosition, type OutputPart, type OutputSource } from './live-output.js';
+import { announceLogRemoval, containerLogEventsPath, isMissingLogFile, listLogSegments, logSegment, logSegmentsDirectory, type LogPaths, type LogSegment } from './log-storage.js';
 export { containerLogEventsPath } from './log-storage.js';
 
 export type ContainerLogStream = 1 | 2;
 export type ContainerLogEvent = Readonly<{
   stream: ContainerLogStream; time: number; offset: number; length: number;
 }>;
-
-type LiveListener = (stream: ContainerLogStream, data: Buffer) => Promise<void>;
-const liveListeners = new Map<string, Set<LiveListener>>();
-
-export function subscribeLiveLogs(path: string, listener: LiveListener): () => void {
-  const listeners = liveListeners.get(path) ?? new Set<LiveListener>();
-  listeners.add(listener);
-  liveListeners.set(path, listeners);
-  return () => {
-    listeners.delete(listener);
-    if (!listeners.size) {liveListeners.delete(path);}
-  };
-}
 
 type LogHandles = { stdout: FileHandle; stderr: FileHandle; events: FileHandle; driver: FileHandle;
   format: 'driver' | 'legacy'; stdoutOffset: number; stderrOffset: number; driverOffset: number };
@@ -45,11 +35,16 @@ async function openHandles(paths: LogPaths, config: LogConfig, attributes: Reado
     const stdout = await open(paths.stdoutPath, 'a+', 0o600); opened.push(stdout);
     const stderr = await open(paths.stderrPath, 'a+', 0o600); opened.push(stderr);
     const events = await open(containerLogEventsPath(paths.stdoutPath), 'a', 0o600); opened.push(events);
-    const driver = await open(driverLogPath(paths, config.storageType!), 'a', 0o640); opened.push(driver);
+    const driver = await open(driverLogPath(paths, config.storageType!), 'a+', 0o640); opened.push(driver);
     const [out, err, index, log] = await Promise.all([stdout.stat(), stderr.stat(), events.stat(), driver.stat()]);
     const existingFormat = await readLogFormat(containerLogEventsPath(paths.stdoutPath));
     if (existingFormat && existingFormat !== config.storageType) {throw new Error('Container log driver changed');}
     const format = existingFormat || (!index.size && !out.size && !err.size && !log.size) ? 'driver' : 'legacy';
+    if (log.size) {
+      // What comes after half a record could not be read.
+      const end = await findLogFileEnd(driver, config.storageType!);
+      if (end < log.size) {await driver.truncate(end);}
+    }
     if (!index.size) {
       await events.writeFile(JSON.stringify(format === 'driver'
         ? { version: 2, driver: config.storageType }
@@ -80,7 +75,7 @@ async function restoreDriverLog(paths: LogPaths, config: LogConfig, attributes: 
       const { bytesRead } = await handle.read(buffer, 0, buffer.length, offset);
       if (!bytesRead) {break;}
       for (const entry of splitLogEntries(buffer.subarray(0, bytesRead))) {
-        await driver.writeFile(encodeDriverLog(config, stream, entry, time, attributes, nextLogPartial(partials, stream, entry)));
+        await driver.writeFile(encodeDriverLog(config, stream, entry, time, attributes, nextLogPartial(partials, stream, entry, time)));
       }
       offset += bytesRead;
     }
@@ -92,6 +87,7 @@ async function restoreDriverLog(paths: LogPaths, config: LogConfig, attributes: 
 }
 
 type LogTransport = {
+  readonly position?: LogPosition['journal'];
   send(stream: ContainerLogStream, data: Buffer, time: number, partial?: PartialLog): void | Promise<void>;
   close(): void | Promise<void>;
 };
@@ -123,14 +119,30 @@ async function openLogTransport(config: LogConfig, attributes: Readonly<Record<s
   }
 }
 
-export class ContainerLogWriter {
+/** How often to look whether a container has ended while clients are slow to read its output. */
+const WAIT_CHECK_INTERVAL = 200;
+/** How long a failure that repeats is not reported again. */
+const REPORT_INTERVAL = 30_000;
+
+/** Writes what a container prints to its log and passes it on to attached clients. A log that fails does not stop the container. */
+export class ContainerLogWriter implements OutputSource {
   readonly stdout: Writable;
   readonly stderr: Writable;
-  private queue: Promise<void> = Promise.resolve();
+  private queue: Promise<unknown> = Promise.resolve();
   private closePromise: Promise<void> | undefined;
+  private compression: Promise<void> = Promise.resolve();
   private pendingBytes = 0;
-  private lastRemoteError = 0;
+  private lastTime = logTime();
+  /** Entries from here on have at least this time. */
+  private earliestTime = 0;
+  private readonly reports = new Map<string, number>();
   private readonly partials = new Map<ContainerLogStream, PartialLog>();
+  private readonly unfinished = new Map<ContainerLogStream, Buffer>();
+  private readonly endOutput: () => void;
+  /** The writes that wait for attached clients to read, until the container has ended. */
+  private waiting: Set<() => void> | undefined = new Set();
+  private waitCheck: NodeJS.Timeout | undefined;
+  private isRunning: () => Promise<boolean> = () => Promise.resolve(true);
 
   private constructor(
     private readonly paths: LogPaths, private readonly config: LogConfig,
@@ -139,8 +151,7 @@ export class ContainerLogWriter {
   ) {
     this.stdout = this.createSink(1);
     this.stderr = this.createSink(2);
-    this.stdout.on('error', () => undefined);
-    this.stderr.on('error', () => undefined);
+    this.endOutput = openLiveOutput(paths.stdoutPath, this);
   }
 
   static async open(stdoutPath: string, stderrPath: string, logConfig?: unknown,
@@ -168,153 +179,240 @@ export class ContainerLogWriter {
     }
   }
 
-  async close(): Promise<void> {
-    if (this.closePromise) {return this.closePromise;}
-    if (!this.stdout.writableEnded) {this.stdout.end();}
-    if (!this.stderr.writableEnded) {this.stderr.end();}
-    this.closePromise = (async () => {
-      const results = await Promise.allSettled([finished(this.stdout), finished(this.stderr)]);
+  close(): Promise<void> {
+    this.closePromise ??= (async () => {
+      this.stopWaitingForClients();
+      for (const sink of [this.stdout, this.stderr]) {if (!sink.writableEnded) {sink.end();}}
       try {
+        await Promise.all([finished(this.stdout), finished(this.stderr)]);
         await this.queue;
-        const failure = results.find((result): result is PromiseRejectedResult => result.status === 'rejected');
-        if (failure) {throw failure.reason;}
       } finally {
-        try {await this.transport?.close();} finally {if (this.handles) {await closeHandles(this.handles);}}
+        try {await this.transport?.close();}
+        finally {
+          try {if (this.handles) {await closeHandles(this.handles);}} finally {this.endOutput();}
+          await this.compression;
+        }
       }
     })();
     return this.closePromise;
+  }
+
+  unfinishedLines(): readonly OutputPart[] {
+    return [...this.unfinished].map(([stream, data]) => ({ stream, data }));
+  }
+
+  afterEarlierOutput<T>(read: (last?: LogPosition) => Promise<T>): Promise<T> {
+    // Programs that keep a log tell its entries apart by their time, some only by the millisecond.
+    const time = Math.floor(this.lastTime);
+    this.earliestTime = time + 1;
+    const result = this.queue.then(() => read({ time, journal: this.transport?.position }));
+    this.queue = result.catch(() => undefined);
+    return result;
   }
 
   private createSink(stream: ContainerLogStream): Writable {
     return new Writable({
       write: (chunk: Buffer | string, encoding, callback) => {
         const data = Buffer.isBuffer(chunk) ? Buffer.from(chunk) : Buffer.from(chunk, encoding);
-        const operation = this.append(stream, data);
-        if (this.config.mode === 'non-blocking') {void operation.catch(() => undefined); callback();}
-        else {void operation.then(() => callback(), (error: Error) => callback(error));}
+        const published = this.publish(stream, data);
+        const logged = this.log(stream, this.takeEntries(stream, data));
+        void Promise.all([published, this.config.mode === 'non-blocking' ? undefined : logged]).then(() => callback());
+      },
+      final: (callback) => {
+        const rest = this.unfinished.get(stream);
+        this.unfinished.delete(stream);
+        void this.log(stream, rest ?? Buffer.alloc(0)).then(() => callback());
       },
     });
   }
 
-  private append(stream: ContainerLogStream, data: Buffer): Promise<void> {
-    if (!data.length) {return this.queue;}
-    if (this.config.mode === 'non-blocking' && this.pendingBytes + data.length > this.config.bufferSize) {
-      return Promise.resolve();
-    }
+  /**
+   * Tells how to find out whether the container still runs. A client that does not read slows a container down, but it
+   * does not keep one from ending, although the runtime waits until all output is taken.
+   */
+  watchContainer(isRunning: () => Promise<boolean>): void {this.isRunning = isRunning;}
+
+  /** What the clients have not read then waits in memory. */
+  private stopWaitingForClients(): void {
+    const { waiting } = this;
+    this.waiting = undefined;
+    clearInterval(this.waitCheck);
+    for (const resolve of waiting ?? []) {resolve();}
+  }
+
+  private publish(stream: ContainerLogStream, data: Buffer): Promise<void> {
+    const published = publishLiveOutput(this.paths.stdoutPath, stream, data);
+    const { waiting } = this;
+    if (!waiting) {return Promise.resolve();}
+    this.waitCheck ??= setInterval(() => {void this.checkWaiting();}, WAIT_CHECK_INTERVAL).unref();
+    return new Promise((resolve) => {
+      waiting.add(resolve);
+      void published.then(() => {waiting.delete(resolve); resolve();});
+    });
+  }
+
+  private async checkWaiting(): Promise<void> {
+    if (!this.waiting?.size) {
+      clearInterval(this.waitCheck);
+      this.waitCheck = undefined;
+    } else if (!await this.isRunning()) {this.stopWaitingForClients();}
+  }
+
+  /** Returns the lines that are complete now, and the full parts of a line that is too long for one entry. */
+  private takeEntries(stream: ContainerLogStream, data: Buffer): Buffer {
+    const begun = this.unfinished.get(stream);
+    const bytes = begun ? Buffer.concat([begun, data]) : data;
+    const lines = bytes.lastIndexOf(0x0a) + 1;
+    const rest = (bytes.length - lines) % MAX_LOG_ENTRY;
+    if (rest) {this.unfinished.set(stream, Buffer.from(bytes.subarray(bytes.length - rest)));} else {this.unfinished.delete(stream);}
+    return bytes.subarray(0, bytes.length - rest);
+  }
+
+  /** Adds entries to the log. The result only tells when that is done, not whether it worked. */
+  private log(stream: ContainerLogStream, entries: Buffer): Promise<unknown> {
+    if (!this.config.storageType && !this.transport) {return Promise.resolve();}
+    const data = this.config.mode === 'non-blocking' ? this.fitting(entries) : entries;
+    if (!data.length) {return Promise.resolve();}
     this.pendingBytes += data.length;
-    const time = Date.now();
-    const next = this.queue.then(async () => {
-      if (!this.config.storageType && !this.transport) {
-        await this.publishLive(stream, data);
+    const time = Math.max(logTime(), this.transport ? this.earliestTime : 0);
+    this.lastTime = time;
+    this.queue = this.queue.then(() => this.write(stream, data, time))
+      .catch((error: unknown) => this.report('Container log write failed:', error))
+      .finally(() => {this.pendingBytes -= data.length;});
+    return this.queue;
+  }
+
+  /** The entries that still have room in the buffer. A single entry always has if the buffer is empty. */
+  private fitting(entries: Buffer): Buffer {
+    const room = this.config.bufferSize - this.pendingBytes;
+    if (entries.length <= room) {return entries;}
+    let length = 0;
+    for (const entry of splitLogEntries(entries)) {
+      if (length + entry.length > room && (length || this.pendingBytes)) {break;}
+      length += entry.length;
+    }
+    return entries.subarray(0, length);
+  }
+
+  private async write(stream: ContainerLogStream, data: Buffer, time: number): Promise<void> {
+    let rest = data;
+    if (!this.transport) {
+      while (rest.length && this.partials.has(stream)) {
+        const [entry] = splitLogEntries(rest) as Iterable<Buffer> as [Buffer];
+        await this.writeEntries(stream, entry, time);
+        rest = rest.subarray(entry.length);
+      }
+      const batch = this.encodeBatch(stream, rest, time);
+      if (batch) {
+        await writeDriverLog(this.handles!, this.config.storageType!, batch);
         return;
       }
-      const current = this.handles;
-      if (this.config.type === 'json-file' && current?.format === 'driver' && !this.segment && !this.transport
-        && !this.partials.has(stream)) {
-        const batch = encodeJsonLogBatch(stream, data, time, this.attributes);
-        if (batch) {
-          await current.driver.writeFile(batch);
-          current.driverOffset += batch.length;
-          return;
-        }
-      }
-      if (this.config.type === 'local' && current?.format === 'driver' && !this.transport && !this.partials.has(stream)) {
-        const batch = encodeLocalLogBatch(stream, data, time, this.attributes);
-        if (batch && (!this.segment || current.driverOffset + batch.length <= this.config.maxSize)) {
-          await current.driver.writeFile(batch);
-          current.driverOffset += batch.length;
-          return;
-        }
-      }
-      let handles = this.handles;
-      let raw: Buffer[] = [], encoded: Buffer[] = [], index: Buffer[] = [];
-      let rawBytes = 0, encodedBytes = 0;
-      const flush = async (): Promise<void> => {
-        if (!handles || !encodedBytes) {return;}
-        if (handles.format === 'legacy') {
-          await (stream === 1 ? handles.stdout : handles.stderr).writeFile(Buffer.concat(raw, rawBytes));
-        }
-        await handles.driver.writeFile(Buffer.concat(encoded, encodedBytes));
-        if (handles.format === 'legacy') {
-          await handles.events.writeFile(Buffer.concat(index));
-          if (stream === 1) {handles.stdoutOffset += rawBytes;} else {handles.stderrOffset += rawBytes;}
-        }
-        handles.driverOffset += encodedBytes;
-        raw = []; encoded = []; index = []; rawBytes = 0; encodedBytes = 0;
-      };
-      for (const entry of splitLogEntries(data)) {
-        const partial = this.logPartial(stream, entry);
-        if (this.transport) {
-          try {await this.transport.send(stream, entry, time, partial);}
-          catch (error) {
-            if (Date.now() - this.lastRemoteError > 30_000) {
-              this.lastRemoteError = Date.now();
-              console.error(this.config.driverName + ' write failed:', error instanceof Error ? error.message : String(error));
-            }
-            continue;
-          }
-        }
-        if (!this.config.storageType) {await this.publishLive(stream, entry); continue;}
-        handles = this.handles!;
-        if (this.segment && handles.driverOffset + encodedBytes > 0 && handles.driverOffset + encodedBytes >= this.config.maxSize) {
-          await flush();
-          await this.rotate();
-          handles = this.handles!;
-        }
-        const record = encodeDriverLog(this.config, stream, entry, time, this.attributes, partial);
-        encoded.push(record); encodedBytes += record.length;
-        if (handles.format === 'legacy') {
-          const offset = (stream === 1 ? handles.stdoutOffset : handles.stderrOffset) + rawBytes;
-          raw.push(entry); rawBytes += entry.length;
-          index.push(Buffer.from(JSON.stringify({ stream, time, offset, length: entry.length }) + '\n'));
-        }
-      }
-      await flush();
-    }).finally(() => {this.pendingBytes -= data.length;});
-    // Keep the queue usable after a failed write while preserving the failure for its caller.
-    this.queue = next.catch(() => undefined);
-    return next;
+    }
+    await this.writeEntries(stream, rest, time);
   }
 
-  private async publishLive(stream: ContainerLogStream, data: Buffer): Promise<void> {
-    const listeners = liveListeners.get(this.paths.stdoutPath);
-    await Promise.all([...(listeners ?? [])].map(async (listener) => {
-      try {await listener(stream, data);} catch {listeners?.delete(listener);}
-    }));
+  private encodeBatch(stream: ContainerLogStream, data: Buffer, time: number): Buffer | undefined {
+    if (this.handles?.format !== 'driver') {return undefined;}
+    const batch = (this.config.storageType === 'local' ? encodeLocalLogBatch : encodeJsonLogBatch)(stream, data, time, this.attributes);
+    return batch && this.segment && this.handles.driverOffset + batch.length > this.config.maxSize ? undefined : batch;
   }
 
-  private logPartial(stream: ContainerLogStream, entry: Buffer): PartialLog | undefined {
-    return nextLogPartial(this.partials, stream, entry);
+  private async writeEntries(stream: ContainerLogStream, data: Buffer, now: number): Promise<void> {
+    let raw: Buffer[] = [], encoded: Buffer[] = [], index: Buffer[] = [];
+    let rawBytes = 0, encodedBytes = 0;
+    const flush = async (): Promise<void> => {
+      const { handles } = this;
+      if (!handles || !encodedBytes) {return;}
+      const [lines, records, events] = [raw, encoded, index].map((parts) => Buffer.concat(parts)) as [Buffer, Buffer, Buffer];
+      raw = []; encoded = []; index = []; rawBytes = 0; encodedBytes = 0;
+      if (handles.format === 'legacy') {await (stream === 1 ? handles.stdout : handles.stderr).writeFile(lines);}
+      await writeDriverLog(handles, this.config.storageType!, records);
+      if (handles.format === 'legacy') {
+        await handles.events.writeFile(events);
+        if (stream === 1) {handles.stdoutOffset += lines.length;} else {handles.stderrOffset += lines.length;}
+      }
+    };
+    for (const entry of splitLogEntries(data)) {
+      const partial = nextLogPartial(this.partials, stream, entry, now);
+      const time = partial?.time ?? now;
+      if (this.transport) {
+        try {await this.transport.send(stream, entry, Math.floor(time), partial);}
+        catch (error) {
+          this.report(this.config.driverName + ' write failed:', error);
+          continue;
+        }
+      }
+      if (!this.handles) {continue;}
+      if (this.segment && this.handles.driverOffset + encodedBytes > 0 && this.handles.driverOffset + encodedBytes >= this.config.maxSize) {
+        await flush();
+        await this.rotate().catch((error: unknown) => this.report('Container log rotation failed:', error));
+      }
+      const record = encodeDriverLog(this.config, stream, entry, time, this.attributes, partial);
+      encoded.push(record); encodedBytes += record.length;
+      if (this.handles.format === 'legacy') {
+        const offset = (stream === 1 ? this.handles.stdoutOffset : this.handles.stderrOffset) + rawBytes;
+        raw.push(entry); rawBytes += entry.length;
+        index.push(Buffer.from(JSON.stringify({ stream, time, offset, length: entry.length }) + '\n'));
+      }
+    }
+    await flush();
   }
 
+  private report(what: string, error: unknown): void {
+    if (Date.now() - (this.reports.get(what) ?? 0) <= REPORT_INTERVAL) {return;}
+    this.reports.set(what, Date.now());
+    console.error(what, error instanceof Error ? error.message : String(error));
+  }
+
+  /** Goes on with a new file. The old one stays in use if that fails. */
   private async rotate(): Promise<void> {
     const previous = this.segment!;
-    const format = this.handles!.format;
-    await closeHandles(this.handles!);
-    this.handles = undefined;
+    const handles = this.handles!;
     const next = logSegment(this.paths.stdoutPath, previous.id + 1);
-    await mkdir(dirname(next.stdoutPath), { mode: 0o700 });
-    this.handles = await openHandles(next, this.config, this.attributes);
+    await mkdir(dirname(next.stdoutPath), { recursive: true, mode: 0o700 });
+    this.handles = await openHandles(next, this.config, this.attributes).catch(async (error: unknown) => {
+      await rm(dirname(next.stdoutPath), { recursive: true, force: true }).catch(() => undefined);
+      throw error;
+    });
     this.segment = next;
-    if (this.config.compress) {
-      const paths = format === 'driver' ? [driverLogPath(previous, this.config.storageType!)]
-        : [previous.stdoutPath, previous.stderrPath, driverLogPath(previous, this.config.storageType!)];
-      await Promise.all(paths
-        .map(compressLogStream)).catch((error: unknown) => {
-        console.error('Log compression failed:', error instanceof Error ? error.message : String(error));
-      });
-    }
+    await closeHandles(handles);
+    // The container goes on while a file is compressed, but not faster than that.
+    await this.compression;
     const segments = await listLogSegments(this.paths);
-    await Promise.all(segments.slice(0, Math.max(0, segments.length - Math.max(1, this.config.maxFiles)))
-      .map((segment) => rm(dirname(segment.stdoutPath), { recursive: true, force: true })));
+    const old = segments.slice(0, Math.max(0, segments.length - Math.max(1, this.config.maxFiles)));
+    if (old.length) {
+      await announceLogRemoval(this.paths.stdoutPath);
+      await Promise.all(old.map((segment) => rm(dirname(segment.stdoutPath), { recursive: true, force: true })));
+    }
+    if (this.config.compress) {
+      const paths = handles.format === 'driver' ? [driverLogPath(previous, this.config.storageType!)]
+        : [previous.stdoutPath, previous.stderrPath, driverLogPath(previous, this.config.storageType!)];
+      this.compression = Promise.all(paths.map(compressLogStream))
+        .then(() => undefined, (error: unknown) => this.report('Log compression failed:', error));
+    }
   }
 }
 
-function nextLogPartial(partials: Map<ContainerLogStream, PartialLog>, stream: ContainerLogStream, entry: Buffer): PartialLog | undefined {
+async function writeDriverLog(handles: LogHandles, driver: 'json-file' | 'local', records: Buffer): Promise<void> {
+  try {
+    await handles.driver.writeFile(records);
+    handles.driverOffset += records.length;
+  } catch (error) {
+    // Half a record would make the ones after it unreadable. Those before it stay, because someone may have read them.
+    await findLogFileEnd(handles.driver, driver, handles.driverOffset).then(async (end) => {
+      await handles.driver.truncate(end);
+      handles.driverOffset = end;
+    }).catch(() => undefined);
+    throw error;
+  }
+}
+
+/** What makes an entry a part of a longer line. All parts have the time of the first. */
+function nextLogPartial(partials: Map<ContainerLogStream, PartialLog>, stream: ContainerLogStream, entry: Buffer, now: number): PartialLog | undefined {
   const previous = partials.get(stream);
   const last = entry.at(-1) === 0x0a;
   if (!previous && last) {return undefined;}
-  const partial = { id: previous?.id ?? randomUUID().replaceAll('-', ''), ordinal: (previous?.ordinal ?? 0) + 1, last };
+  const partial = { id: previous?.id ?? randomUUID().replaceAll('-', ''), ordinal: (previous?.ordinal ?? 0) + 1, last, time: previous?.time ?? now };
   if (last) {partials.delete(stream);} else {partials.set(stream, partial);}
   return partial;
 }
@@ -322,7 +420,7 @@ function nextLogPartial(partials: Map<ContainerLogStream, PartialLog>, stream: C
 function* splitLogEntries(data: Buffer): Generator<Buffer> {
   for (let start = 0; start < data.length;) {
     const newline = data.indexOf(0x0a, start);
-    const end = Math.min(newline < 0 ? data.length : newline + 1, start + 16 * 1024);
+    const end = Math.min(newline < 0 ? data.length : newline + 1, start + MAX_LOG_ENTRY);
     yield data.subarray(start, end);
     start = end;
   }

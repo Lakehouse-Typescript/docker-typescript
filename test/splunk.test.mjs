@@ -11,8 +11,8 @@ import { promisify } from 'node:util';
 import { gunzipSync } from 'node:zlib';
 import { parseLogConfig } from '../dist/containers/log-config.js';
 import { ContainerLogWriter } from '../dist/containers/log-writer.js';
-import { readLogBatch } from '../dist/containers/log-storage.js';
 import { parseSplunkConfig, SplunkTransport } from '../dist/containers/splunk.js';
+import { readLogBatch } from './fixtures/log-batch.mjs';
 
 const execute = promisify(execFile);
 async function listen(t, server) {

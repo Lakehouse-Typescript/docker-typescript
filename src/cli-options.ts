@@ -2,7 +2,7 @@ import { resolve } from 'node:path';
 import { defaultEngineConfig, type EngineConfig } from './daemon/config.js';
 
 export type ParsedArguments = Readonly<{ kind: 'help' }> | Readonly<{ kind: 'version'; version: string }>
-  | Readonly<{ kind: 'start'; config: EngineConfig }>;
+  | Readonly<{ kind: 'start'; config: EngineConfig; userNamespace: 'subordinate-ids' | 'single-id' | 'none' }>;
 
 export function parseArguments(arguments_: readonly string[]): ParsedArguments {
   const config = defaultEngineConfig();
@@ -20,6 +20,7 @@ export function parseArguments(arguments_: readonly string[]): ParsedArguments {
   let tlsCaCertPath: string | undefined;
   let tlsCertPath: string | undefined;
   let tlsKeyPath: string | undefined;
+  let subordinateIds = true;
 
   for (let index = 0; index < arguments_.length; index += 1) {
     const argument = arguments_[index];
@@ -31,6 +32,10 @@ export function parseArguments(arguments_: readonly string[]): ParsedArguments {
     }
     if (argument === '--version') {
       return { kind: 'version', version: config.serverVersion };
+    }
+    if (argument === '--no-subordinate-ids') {
+      subordinateIds = false;
+      continue;
     }
     if (argument === '--ipv6') {
       ipv6 = true;
@@ -155,7 +160,7 @@ export function parseArguments(arguments_: readonly string[]): ParsedArguments {
   const engineConfig: EngineConfig = {
     ...config,
     host,
-    dataRoot,
+    dataRoot: resolve(dataRoot),
     ipv6,
     insecureRegistries,
     cdiSpecDirs: [...new Set(cdiSpecDirs)],
@@ -165,7 +170,9 @@ export function parseArguments(arguments_: readonly string[]): ParsedArguments {
     ...(containerdAddress ? { containerd: { address: containerdAddress, ...(ctrBinary ? { ctrBinary } : {}) } } : {}),
     ...(tls ? { tls } : {}),
   };
-  return { kind: 'start', config: engineConfig };
+  // A containerd instance outside the user namespace of the daemon cannot share its snapshot mounts.
+  return { kind: 'start', config: engineConfig,
+    userNamespace: containerdAddress ? 'none' : subordinateIds ? 'subordinate-ids' : 'single-id' };
 }
 
 function requireValue(arguments_: readonly string[], index: number, option: string): string {

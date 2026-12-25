@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, readlink, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
@@ -43,15 +43,18 @@ export class RootlessNamespaceManager {
     let pid = Number((await readFile(pidPath, 'utf8').catch(() => '')).trim());
     const commandLine = Number.isSafeInteger(pid) && pid > 1
       ? await readFile('/proc/' + pid + '/cmdline', 'utf8').catch(() => '') : '';
-    if (!commandLine.includes(this.processPath) || !commandLine.includes(this.directory)) {
+    const known = commandLine.includes(this.processPath) && commandLine.includes(this.directory);
+    if (!known || !await isReachable(pid)) {
+      if (known) {process.kill(pid, 'SIGTERM');}
       await stopRootlessNetwork(slirpPath);
       await rm(pidPath, { force: true });
       await rm(join(this.directory, 'transport-enabled'), { force: true });
       await rm(join(this.directory, 'ipv6-enabled'), { force: true });
       const readyPath = join(this.directory, 'namespace.ready');
       await rm(readyPath, { force: true });
+      // Containers of a daemon that has its own user namespace share that namespace.
       const child = spawn('unshare', [
-        '--user', '--map-root-user', '--net', process.execPath, this.processPath, readyPath,
+        ...(process.getuid?.() === 0 ? [] : ['--user', '--map-root-user']), '--net', process.execPath, this.processPath, readyPath,
       ], { detached: true, stdio: 'ignore' });
       await new Promise<void>((resolve, reject) => {
         child.once('error', reject);
@@ -85,11 +88,11 @@ export class RootlessNamespaceManager {
       await runNetworkCommand('nsenter', ['--target', String(pid), '--net', 'ip', 'link', 'set', 'lo', 'up']);
       await runNetworkCommand('nsenter', ['--target', String(pid), '--net', 'sysctl', '-w', 'net.ipv4.ip_forward=1']);
       await runNetworkCommand('nsenter', ['--target', String(pid), '--net', 'iptables', '-P', 'FORWARD', 'DROP']);
+      // Slirp needs to return UDP host-forward traffic through its host gateway.
+      // Block new container connections to that gateway while allowing replies.
+      await blockHostGatewayConnections(pid, 'iptables', '10.0.2.2');
       await writeFile(transportMarker, 'yes', { mode: 0o600 });
     }
-    // Slirp needs to return UDP host-forward traffic through its host gateway.
-    // Block new container connections to that gateway while allowing replies.
-    await blockHostGatewayConnections(pid, 'iptables', '10.0.2.2');
     const socket = (await readFile(slirpPath + '.socket-path', 'utf8').catch(() => '')).trim();
     let slirpReady = false;
     if (socket) {
@@ -135,6 +138,13 @@ export class RootlessNamespaceManager {
     }
     await rm(this.directory, { recursive: true, force: true });
   }
+}
+
+/** A daemon in its own user namespace cannot enter a network namespace that was created outside of it. */
+async function isReachable(pid: number): Promise<boolean> {
+  if (process.getuid?.() !== 0) {return true;}
+  const [own, target] = await Promise.all(['self', String(pid)].map((name) => readlink('/proc/' + name + '/ns/user').catch(() => '')));
+  return own !== '' && own === target;
 }
 
 async function blockHostGatewayConnections(pid: number, command: string, address: string): Promise<void> {

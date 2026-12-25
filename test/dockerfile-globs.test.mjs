@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { globRegex } from '../dist/images/build.js';
+import { globRegex } from '../dist/images/path-patterns.js';
 
 test('Dockerfile path patterns match ranges, escapes and directory levels', () => {
   const cases = [

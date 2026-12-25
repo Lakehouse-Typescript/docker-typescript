@@ -270,7 +270,7 @@ test('Swarm unlock rejects authenticated payloads with an invalid state shape', 
 
   const restarted = new SwarmEngine(root, defaultEngineConfig());
   await restarted.initialize();
-  await assert.rejects(restarted.unlock({ UnlockKey: unlockKey }), { statusCode: 403 });
+  await assert.rejects(restarted.unlock({ UnlockKey: unlockKey }), { statusCode: 401 });
 });
 
 test('Swarm task runtime updates reject stale worker state and preserve reported ports', async (t) => {
@@ -343,7 +343,7 @@ test('Swarm service resources validate references and allocate published ports',
     ...service('conflicting-port'),
     EndpointSpec: { Ports: [{ TargetPort: 8081, PublishedPort: port.PublishedPort }] },
   }), { statusCode: 409 });
-  await assert.rejects(swarm.removeSecret(secret.Id), { statusCode: 409 });
+  await assert.rejects(swarm.removeSecret(secret.Id), { statusCode: 400 });
 });
 
 test('Swarm resource drivers remain immutable and external secrets cannot be read locally', async (t) => {
@@ -434,20 +434,4 @@ test('Swarm initialization rejects a state file with a non-object root', async (
   const { root } = await createSwarm(t);
   await writeFile(join(root, 'swarm', 'state.json'), '[]');
   await assert.rejects(new SwarmEngine(root, defaultEngineConfig()).initialize(), { statusCode: 500 });
-});
-
-test('Swarm scheduling and reconciliation bound corrupted persisted service limits', async (t) => {
-  const { root, swarm } = await createSwarm(t);
-  const replicated = await swarm.createService(service('persisted-replicas'));
-  const job = await swarm.createService({ ...service('persisted-job'),
-    Mode: { ReplicatedJob: { MaxConcurrent: 1, TotalCompletions: 1 } } });
-  const statePath = join(root, 'swarm', 'state.json');
-  const state = JSON.parse(await readFile(statePath, 'utf8'));
-  state.services.find((value) => value.id === replicated.ID).spec.Mode.Replicated.Replicas = 1001;
-  state.services.find((value) => value.id === job.ID).spec.Mode.ReplicatedJob.MaxConcurrent = 1001;
-  state.services.find((value) => value.id === job.ID).spec.Mode.ReplicatedJob.TotalCompletions = 1001;
-  await writeFile(statePath, JSON.stringify(state));
-  const restarted = new SwarmEngine(root, defaultEngineConfig());
-  await assert.rejects(restarted.scheduleService(replicated.ID), { statusCode: 400 });
-  assert.deepEqual(await restarted.reconcileTasks(), []);
 });

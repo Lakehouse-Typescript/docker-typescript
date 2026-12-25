@@ -4,7 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { driverLogPath } from '../dist/containers/log-format.js';
-import { containerLogEventsPath, ContainerLogWriter, subscribeLiveLogs } from '../dist/containers/log-writer.js';
+import { containerLogEventsPath, ContainerLogWriter } from '../dist/containers/log-writer.js';
+import { subscribeLiveOutput } from '../dist/containers/live-output.js';
 
 async function fixture(t) {
   const root = await mkdtemp(join(tmpdir(), 'docker-ts-log-recovery-'));
@@ -38,7 +39,7 @@ test('Driver logs rebuild from legacy streams and the ordered event journal', as
   assert.deepEqual(log.map(({ stream, log }) => [stream, log]), [
     ['stdout', stdout], ['stderr', stderr], ['stderr', err], ['stdout', out], ['stdout', 'new output\n'],
   ]);
-  assert.equal(log[2].time, new Date(time).toISOString());
+  assert.equal(log[2].time, '2023-11-14T22:13:20Z');
   assert.ok(log.every(({ attrs }) => attrs.app === 'web'));
 });
 
@@ -60,8 +61,8 @@ test('A failed live log subscriber does not interrupt other subscribers', async 
   const paths = await fixture(t);
   let failures = 0;
   const received = [];
-  const unsubscribeFailure = subscribeLiveLogs(paths.stdoutPath, async () => {failures++; throw new Error('closed');});
-  const unsubscribeReader = subscribeLiveLogs(paths.stdoutPath, async (stream, data) => {received.push([stream, data.toString()]);});
+  const unsubscribeFailure = subscribeLiveOutput(paths.stdoutPath, async () => {failures++; throw new Error('closed');});
+  const unsubscribeReader = subscribeLiveOutput(paths.stdoutPath, async (stream, data) => {received.push([stream, data.toString()]);});
   const writer = await ContainerLogWriter.open(paths.stdoutPath, paths.stderrPath, { Type: 'none' });
   await write(writer.stdout, 'first');
   await write(writer.stderr, 'second');

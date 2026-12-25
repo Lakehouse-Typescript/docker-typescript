@@ -22,6 +22,7 @@ export function gatewayMethod(name: string): MethodDefinition<unknown, unknown> 
 }
 
 export const policyCodec = gatewayDefinitions['moby.buildkit.v1.frontend.PolicyCodec']!.CheckPolicy as MethodDefinition<unknown, unknown>;
+export const statusCodec = gatewayDefinitions['moby.buildkit.v1.frontend.StatusCodec']!.Encode as MethodDefinition<unknown, unknown>;
 export const contentCodecs = gatewayDefinitions['moby.buildkit.v1.frontend.ContentCodec']!;
 
 export function controlMethod(name: string): MethodDefinition<unknown, unknown> | undefined {

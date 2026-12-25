@@ -1,7 +1,6 @@
 import { createHash } from 'node:crypto';
+import { applyImageChanges } from './build.js';
 import { ImageEngineError } from './errors.js';
-import { parseHealthcheckInstruction } from './healthcheck.js';
-import { exposedPortKeys } from './ports.js';
 import { imageReferenceTag, parseImageReference } from './reference.js';
 import { saveFilesystemDiff } from './layer-diff.js';
 import { resolveImageRootfsSubpath } from '../containers/rootfs.js';
@@ -26,7 +25,13 @@ export async function commitContainerImage(images: ImageStore, container: Stored
   for (const key of ['AttachStdin', 'AttachStdout', 'AttachStderr', 'Tty', 'OpenStdin', 'StdinOnce', 'NetworkDisabled', 'Hostname', 'Image']) {
     delete config[key];
   }
+  const { Cmd: command, Entrypoint: entrypoint } = config;
   applyImageChanges(config, options.changes ?? '');
+  // Changes cannot take the command away, except with an entrypoint of their own.
+  if (!isFilled(config.Entrypoint)) {
+    if (!isFilled(config.Cmd) && isFilled(command)) {config.Cmd = command;}
+    if (isFilled(entrypoint)) {config.Entrypoint = entrypoint;}
+  }
   const tags = options.repository
     ? [imageReferenceTag(parseImageReference(options.repository, options.tag))]
     : [];
@@ -37,7 +42,7 @@ export async function commitContainerImage(images: ImageStore, container: Stored
   }
   const lower = await resolveImageRootfsSubpath(images, parent, '.');
   return images.withBlobTransaction(async () => {
-    const layer = await saveFilesystemDiff(images, lower, container.rootfsPath, containerDiffExclusions(container));
+    const layer = await saveFilesystemDiff(images, lower, container.rootfsPath, await containerDiffExclusions(container, lower));
     const created = new Date().toISOString();
     const history = [...(parent.config.history ?? [])];
     const historicalLayers = history.filter((item) => !item.empty_layer).length;
@@ -66,139 +71,4 @@ export async function commitContainerImage(images: ImageStore, container: Stored
   });
 }
 
-export function applyImageChanges(config: Record<string, unknown>, changes: string): void {
-  for (const rawLine of changes.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line || line.startsWith('#')) {continue;}
-    const match = /^([A-Za-z]+)\s+([\s\S]+)$/.exec(line);
-    if (!match?.[1] || !match[2]) {throw new ImageEngineError(400, 'Invalid commit change instruction: ' + line);}
-    const instruction = match[1].toUpperCase();
-    const value = match[2].trim();
-    switch (instruction) {
-      case 'CMD':
-        config.Cmd = parseCommand(value, config.Shell);
-        break;
-      case 'ENTRYPOINT':
-        config.Entrypoint = parseCommand(value, config.Shell);
-        break;
-      case 'ENV':
-        applyEnvironment(config, value);
-        break;
-      case 'EXPOSE':
-        config.ExposedPorts = { ...asObject(config.ExposedPorts), ...Object.fromEntries(exposedPortKeys(parseWords(value)).map((port) => [port, {}])) };
-        break;
-      case 'HEALTHCHECK':
-        config.Healthcheck = parseHealthcheckInstruction(value);
-        break;
-      case 'LABEL':
-        config.Labels = { ...asObject(config.Labels), ...parseAssignments(value, instruction) };
-        break;
-      case 'MAINTAINER':
-        config.Maintainer = value;
-        break;
-      case 'ONBUILD': {
-        const current = Array.isArray(config.OnBuild) ? config.OnBuild.filter((item): item is string => typeof item === 'string') : [];
-        config.OnBuild = [...current, value];
-        break;
-      }
-      case 'SHELL':
-        config.Shell = parseJsonStringArray(value, instruction);
-        break;
-      case 'STOPSIGNAL':
-        config.StopSignal = value;
-        break;
-      case 'USER':
-        config.User = value;
-        break;
-      case 'VOLUME': {
-        const paths = value.startsWith('[') ? parseJsonStringArray(value, instruction) : parseWords(value);
-        config.Volumes = { ...asObject(config.Volumes), ...Object.fromEntries(paths.map((path) => [path, {}])) };
-        break;
-      }
-      case 'WORKDIR':
-        config.WorkingDir = value;
-        break;
-      default:
-        throw new ImageEngineError(400, 'Commit change instruction is not supported: ' + instruction);
-    }
-  }
-}
-
-function applyEnvironment(config: Record<string, unknown>, value: string): void {
-  const words = parseWords(value);
-  if (words.length === 0) {throw new ImageEngineError(400, 'ENV requires one or more assignments');}
-  const entries = Array.isArray(config.Env) ? config.Env.filter((item): item is string => typeof item === 'string') : [];
-  const environment = new Map<string, string>();
-  for (const entry of entries) {
-    const separator = entry.indexOf('=');
-    if (separator > 0) {environment.set(entry.slice(0, separator), entry.slice(separator + 1));}
-  }
-  if (words[0]!.includes('=')) {
-    for (const assignment of words) {
-      const separator = assignment.indexOf('=');
-      if (separator < 1) {throw new ImageEngineError(400, 'ENV assignments must use KEY=value syntax');}
-      environment.set(assignment.slice(0, separator), assignment.slice(separator + 1));
-    }
-  } else {
-    if (words.length < 2) {throw new ImageEngineError(400, 'ENV requires a value');}
-    environment.set(words[0]!, words.slice(1).join(' '));
-  }
-  config.Env = [...environment].map(([key, item]) => key + '=' + item);
-}
-
-function parseCommand(value: string, configuredShell: unknown): readonly string[] {
-  if (value.startsWith('[')) {return parseJsonStringArray(value, 'command');}
-  const shell = Array.isArray(configuredShell) && configuredShell.length > 0 && configuredShell.every((part) => typeof part === 'string')
-    ? configuredShell as string[] : ['/bin/sh', '-c'];
-  return [...shell, value];
-}
-
-function parseJsonStringArray(value: string, instruction: string): readonly string[] {
-  let parsed: unknown;
-  try {parsed = JSON.parse(value) as unknown;}
-  catch {throw new ImageEngineError(400, instruction + ' must contain a valid JSON string array');}
-  if (!Array.isArray(parsed) || !parsed.every((item) => typeof item === 'string')) {
-    throw new ImageEngineError(400, instruction + ' must contain a valid JSON string array');
-  }
-  return parsed;
-}
-
-function parseAssignments(value: string, instruction: string): Record<string, string> {
-  const result: Record<string, string> = {};
-  for (const assignment of parseWords(value)) {
-    const separator = assignment.indexOf('=');
-    if (separator < 1) {throw new ImageEngineError(400, instruction + ' assignments must use KEY=value syntax');}
-    result[assignment.slice(0, separator)] = assignment.slice(separator + 1);
-  }
-  return result;
-}
-
-function parseWords(value: string): string[] {
-  const result: string[] = [];
-  let current = '';
-  let quote = '';
-  let escaped = false;
-  for (const character of value) {
-    if (escaped) {current += character; escaped = false; continue;}
-    if (character === '\\' && quote !== "'") {escaped = true; continue;}
-    if (quote) {
-      if (character === quote) {quote = '';}
-      else {current += character;}
-      continue;
-    }
-    if (character === '"' || character === "'") {quote = character; continue;}
-    if (/\s/.test(character)) {
-      if (current) {result.push(current); current = '';}
-      continue;
-    }
-    current += character;
-  }
-  if (escaped) {current += '\\';}
-  if (quote) {throw new ImageEngineError(400, 'Unterminated quote in commit change instruction');}
-  if (current) {result.push(current);}
-  return result;
-}
-
-function asObject(value: unknown): Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value) ? { ...value as Record<string, unknown> } : {};
-}
+function isFilled(value: unknown): boolean {return Array.isArray(value) && value.length > 0;}

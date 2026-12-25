@@ -130,7 +130,8 @@ test('Build session reports gRPC status, framing and policy failures', { timeout
     mode = 'denied';
     await assert.rejects(sessions.getSecret('session', 'id'), /gRPC status 7/);
     await assert.rejects(sessions.registryAuth('session', 'registry'), /gRPC status 7/);
-    await assert.rejects(sessions.listenSshAgent('session', 'default', '/unused', { uid: 0, gid: 0, mode: 0o600 }), /gRPC status 7/);
+    // Clients refuse an agent that they were not asked to forward.
+    assert.equal(await sessions.listenSshAgent('session', 'default', '/unused', { uid: 0, gid: 0, mode: 0o600 }), undefined);
     await assert.rejects(sessions.checkPolicy('session', {}, new AbortController().signal),
       (error) => error instanceof SourcePolicyError && error.status === 7 && error.message === 'Access denied');
     for (const [value, pattern] of [

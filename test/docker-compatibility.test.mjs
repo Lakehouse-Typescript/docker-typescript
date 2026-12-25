@@ -102,6 +102,7 @@ test('Prune and forced removal keep volumes and networks that the request does n
     await assert.rejects(engine[prune](query({ labl: ['keep'] })), { statusCode: 400, message: "invalid filter 'labl'" });
   }
   assert.deepEqual(await engine.pruneNetworks(query({ until: ['24h'] })), { NetworksDeleted: [] });
+  assert.deepEqual(await engine.pruneNetworks(new URLSearchParams(), new Map([['recent', 'a service']])), { NetworksDeleted: [] });
   assert.deepEqual(await engine.pruneNetworks(new URLSearchParams()), { NetworksDeleted: ['recent'] });
 
   const container = await create({ HostConfig: { Binds: ['data:/data'] } });
@@ -131,7 +132,7 @@ test('Invalid container settings are rejected before any resource is created', a
   ]) {await assert.rejects(create(body), { statusCode: 400 }, JSON.stringify(body));}
   // A client that receives 404 here pulls the image instead of showing the error.
   await assert.rejects(create({ HostConfig: { NetworkMode: 'missing' } }), { statusCode: 400, message: 'network missing not found' });
-  await assert.rejects(create({ HostConfig: { NetworkMode: 'container:missing' } }), { statusCode: 400, message: 'No such container: missing' });
+  await assert.rejects(create({ HostConfig: { PidMode: 'container:missing' } }), { statusCode: 400, message: 'No such container: missing' });
   assert.equal((await engine.list(new URLSearchParams('all=1'))).length, 0);
   await assert.rejects(engine.createVolume({ Name: 'a' }), { statusCode: 400, message: /too short/ });
   for (const network of [{ Name: 'host' }, { Name: 'default' }, { Name: 'own', Driver: 'host' }, { Name: 'own', Driver: 'null' }]) {
@@ -166,8 +167,8 @@ test('Containers resolve the host gateway, allow underscores in hostnames and mo
   const container = await create({ Hostname: 'my_app', HostConfig: {
     ExtraHosts: ['host.docker.internal:host-gateway'], Tmpfs: { '/cache': '', '/private': 'mode=700' } } });
   const hosts = await readFile(join(container.rootfsPath, 'etc', 'hosts'), 'utf8');
-  assert.match(hosts, /^172\.31\.0\.1 host\.docker\.internal$/m);
-  assert.match(hosts, /my_app/);
+  assert.match(hosts, /^172\.31\.0\.1\thost\.docker\.internal$/m);
+  assert.equal(await readFile(join(container.rootfsPath, 'etc', 'hostname'), 'utf8'), 'my_app\n');
   const { mounts } = JSON.parse(await readFile(join(container.bundlePath, 'config.json'), 'utf8'));
   const mode = (path) => mounts.find((mount) => mount.destination === path).options.find((option) => option.startsWith('mode='));
   assert.equal(mode('/cache'), 'mode=1777');
@@ -184,8 +185,8 @@ test('A failed start keeps its reason and removes containers that run once', asy
   assert.equal(State.ExitCode, 128);
 
   const once = await create({ HostConfig: { AutoRemove: true } }, 'once');
-  // The attached client of `docker run` disconnects after it received the error.
-  void engine.trackAttachment(once.id, new Promise(() => {}));
+  // Nothing is left to read after a failed start.
+  engine.logReaders.set(once.id, new Set([new Promise(() => {})]));
   await assert.rejects(engine.start(once.id), /cannot start/);
   await assert.rejects(store.get(once.id), { statusCode: 404 });
 
@@ -196,16 +197,15 @@ test('A failed start keeps its reason and removes containers that run once', asy
   assert.equal((await engine.inspect(running.id)).State.Error, '');
 });
 
-test('Automatic removal waits for clients that still read the output', async (t) => {
+test('Automatic removal waits for clients that still read the log', async (t) => {
   const { engine, store, create } = await fixture(t, { Cmd: ['/run'] });
   const { id } = await create({ HostConfig: { AutoRemove: true } });
   let finish;
-  const attached = engine.trackAttachment(id, new Promise((resolve) => {finish = resolve;}));
+  engine.logReaders.set(id, new Set([new Promise((resolve) => {finish = resolve;})]));
   const removed = engine.removeAutomatically(id);
   await new Promise((resolve) => setTimeout(resolve, 50));
   assert.equal((await store.get(id)).id, id);
   finish();
-  await attached;
   await removed;
   await assert.rejects(store.get(id), { statusCode: 404 });
   await engine.removeAutomatically(id);

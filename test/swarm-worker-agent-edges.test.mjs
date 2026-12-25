@@ -1,32 +1,13 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import test from 'node:test';
-import { generate } from 'selfsigned';
 import { swarmKitApi } from '../dist/swarm/proto.js';
 import { createNodeIdentity, signCertificateRequest, validateCertificateRequest } from '../dist/swarm/certificates.js';
 import { SwarmWorkerAgent } from '../dist/swarm/worker-agent.js';
+import { certificateAuthority, expiringWorkerCertificate } from './fixtures/certificates.mjs';
 
 async function createAuthority() {
-  return generate([{ name: 'commonName', value: 'swarm-ca' }], {
-    keyType: 'ec', curve: 'P-256', algorithm: 'sha256',
-    extensions: [
-      { name: 'basicConstraints', cA: true, critical: true },
-      { name: 'keyUsage', keyCertSign: true, cRLSign: true, critical: true },
-    ],
-  });
-}
-
-async function expiringWorker(authority) {
-  return generate([
-    { name: 'commonName', value: 'worker-node' },
-    { name: 'OU', value: 'swarm-worker' },
-    { name: 'organizationName', value: 'cluster-one' },
-  ], {
-    keyType: 'ec', curve: 'P-256', algorithm: 'sha256',
-    notBeforeDate: new Date(Date.now() - 60_000),
-    notAfterDate: new Date(Date.now() + 10 * 24 * 60 * 60 * 1000),
-    extensions: [{ name: 'basicConstraints', cA: false }],
-  });
+  return certificateAuthority();
 }
 
 function configuration(authority, identity, remoteAddrs = ['manager-one:2377']) {
@@ -62,8 +43,8 @@ function installDispatcher(t) {
     }
     session(request) {this.sessionRequest = request; return this.sessionStream;}
     assignments(request) {this.assignmentRequest = request; return this.assignmentStream;}
-    heartbeat(request, callback) {this.heartbeatRequest = request; callback(state.heartbeatError ?? null, {});}
-    updateTaskStatus(request, callback) {this.statusCalls.push(request); callback(state.statusError ?? null, {});}
+    heartbeat(request, _options, callback) {this.heartbeatRequest = request; callback(state.heartbeatError ?? null, {});}
+    updateTaskStatus(request, _options, callback) {this.statusCalls.push(request); callback(state.statusError ?? null, {});}
     close() {this.closed++;}
   }
   Object.defineProperty(v1, 'Dispatcher', { ...original, value: FakeDispatcher });
@@ -134,7 +115,7 @@ test('Worker agent stop, retry and certificate renewal paths settle cleanly', as
   assert.ok(readAttempts > 0);
 
   const authority = await createAuthority();
-  const expiring = await expiringWorker(authority);
+  const expiring = await expiringWorkerCertificate();
   const noManager = new SwarmWorkerAgent({ async workerControlConfiguration() {
     return configuration(authority, expiring, []);
   } });
@@ -187,7 +168,7 @@ test('Dispatcher streams report task state and close on heartbeat, stream and ab
       return 'container';
     },
     async stop() {},
-    async removeStale() {},
+    async removeStale() {return [];},
     async refresh() {throw new Error('refresh unavailable');},
     async syncNetworks() {throw new Error('network sync unavailable');},
   };
@@ -226,8 +207,11 @@ test('Dispatcher streams report task state and close on heartbeat, stream and ab
   client.assignmentStream.emit('data', { changes: [{ assignment: { task: { runtimePayload: Buffer.from(JSON.stringify({
     task: { ID: 'report-fails' }, service: { ID: 'service' },
   })) } } }] });
-  await waitFor(() => errors.some((args) => args.some((value) => String(value).includes('status update failed'))));
+  await waitFor(() => client.statusCalls.length === 2);
   state.statusError = undefined;
+  monitor.callback();
+  await waitFor(() => client.statusCalls.length === 3);
+  assert.equal(client.statusCalls[2].updates[0].taskId, 'report-fails', 'the report comes again');
 
   state.heartbeatError = new Error('heartbeat failed');
   state.intervalCalls.find((timer) => timer.milliseconds === 5_000).callback();
@@ -293,16 +277,16 @@ test('Worker agent stops while connected and ignores malformed assignment envelo
   const calls = [];
   const runtime = {
     async start(envelope) {calls.push(['start', envelope.task.ID]);},
-    async stop() {}, async removeStale() {}, async refresh() {}, async syncNetworks() {},
+    async stop() {}, async removeStale() {return [];}, async refresh() {}, async syncNetworks() {},
   };
   const worker = new SwarmWorkerAgent({}, runtime);
-  await worker.applyAssignments({ type: 1, runtimePayload: Buffer.from('{'), changes: [
+  await Promise.all(await worker.applyAssignments({ type: 1, runtimePayload: Buffer.from('{'), changes: [
     { assignment: { task: { runtimePayload: Buffer.from(JSON.stringify({ task: { ID: 'missing-service' } })) } } },
     { assignment: { task: { runtimePayload: Buffer.from(JSON.stringify({ task: {}, service: { ID: 'service' } })) } } },
     { assignment: { task: { runtimePayload: new Uint8Array(Buffer.from(JSON.stringify({
       task: { ID: 'valid' }, service: { ID: 'service' }, resources: [null, { Name: 'resource' }], networks: [null, { Id: 'net' }],
     }))) } } },
-  ] }, async () => {});
+  ] }, async () => {}));
   assert.deepEqual(calls, [['start', 'valid']]);
-  await new SwarmWorkerAgent({}).applyAssignments({ type: 0, changes: [] }, async () => {});
+  assert.deepEqual(await new SwarmWorkerAgent({}).applyAssignments({ type: 0, changes: [] }, async () => {}), []);
 });

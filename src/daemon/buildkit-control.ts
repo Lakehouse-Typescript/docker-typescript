@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
+import { setTimeout as delay } from 'node:timers/promises';
 import { createReadStream, createWriteStream } from 'node:fs';
 import { lstat, mkdir, mkdtemp, open, readFile, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { createServer, type ServerHttp2Stream, type ServerHttp2Session } from 'node:http2';
@@ -9,14 +10,20 @@ import { join, posix, sep } from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import type { ContainerEngine } from '../containers/engine.js';
-import { buildCacheUsage, buildImage, dockerfileBuildWarnings, dockerfileLint, dockerfileOutline, dockerfileTargets, extractBuildContext,
-  matchingBuildCacheRecords, pruneBuildCache } from '../images/build.js';
-import { BuildCommandError, ImageEngineError } from '../images/errors.js';
+import { buildCacheUsage, buildImage, checkDockerfile, displayReference, dockerfileLint, dockerfileOutline, dockerfileTargets, dockerignorePatterns,
+  extractBuildContext, lintBaseImage, matchingBuildCacheRecords, pruneBuildCache, usedContextPaths,
+  type DockerfileLintOptions } from '../images/build.js';
+import { UNNAMED_DOWNLOAD, urlFileName } from '../images/download-name.js';
+import { validateCheckOption } from '../images/dockerfile-lint.js';
+import { ImageEngineError } from '../images/errors.js';
 import { createImageIndex, saveFilesystemImage, withImageConfiguration } from '../images/create.js';
 import type { ImageStore } from '../images/store.js';
 import type { EngineConfig } from './config.js';
 import type { BuildSessionManager } from './build-session.js';
-import { controlMethod, gatewayMethod, grpcFrame, grpcMessages } from './buildkit-codec.js';
+import { controlMethod, gatewayMethod, grpcFrame, grpcMessages, statusCodec } from './buildkit-codec.js';
+import { errorDetails, sourceDetail, withErrorDetails, type RpcDetail } from './buildkit-errors.js';
+import { BuildkitProgress } from './buildkit-progress.js';
+import { dockerfileLinesOf, reportDownload, reportStep, type BuildStep } from '../images/build-steps.js';
 import { httpSource, LlbError, solveLlbDefinition } from './buildkit-llb.js';
 import { gitContextSource, gitSource } from './buildkit-git.js';
 import { loadOciLayout } from './buildkit-oci-layout.js';
@@ -28,8 +35,8 @@ import { cacheEntries, exportNativeCache, exportRegistryCache, imageWithInlineCa
   registryInstructionImporter, type CacheEntry, type CacheOptions } from './buildkit-cache.js';
 import type { NativeCacheNode } from './buildkit-native-cache.js';
 import type { StoredImage } from '../images/types.js';
-import { parseImageReference } from '../images/reference.js';
-import { pullImage } from '../images/pull.js';
+import { imageNameProblem, InvalidImageReferenceError, parseImageReference } from '../images/reference.js';
+import { pullImage, type RegistryManifests } from '../images/pull.js';
 import { pushImage, pushImageByDigest } from '../images/push.js';
 import { prepareContainerRootfs, resolveImageRootfsSubpath } from '../containers/rootfs.js';
 import { importPreparedBuildImage, prepareBuildImageExport } from './buildkit-image-export.js';
@@ -48,7 +55,7 @@ type SolveRequest = {
   sourcePolicies?: SourcePolicy[];
   cache?: CacheOptions;
 };
-type BuildState = { listeners: Set<(value: object) => void>; history: object[]; done: boolean; timer?: NodeJS.Timeout };
+type BuildState = { listeners: Set<(value: object) => void>; history: object[]; done: boolean; progress: BuildkitProgress; timer?: NodeJS.Timeout };
 type GatewayBuild = {
   request: SolveRequest;
   refs: Map<string, StoredImage>;
@@ -56,30 +63,22 @@ type GatewayBuild = {
   forwarded?: boolean;
   finish: (response: object) => void;
   fail: (error: Error) => void;
+  /** Settles when the client of the solve has its reply. */
+  replied?: Promise<unknown>;
 };
 type GatewayWaiter = { resolve: (build: GatewayBuild) => void; reject: (error: Error) => void };
 type GatewaySolve = { definition?: Buffer; frontend?: string; frontendOpt?: Record<string, string>; sourcePolicies?: SourcePolicy[]; cacheImports?: CacheEntry[] };
 type FrontendResult = { image?: StoredImage; images?: Record<string, StoredImage>; metadata?: Record<string, Buffer> };
 type GatewayReturn = { result?: { ref?: { id?: string }; refDeprecated?: string; refs?: { refs?: Record<string, { id?: string }> };
   refsDeprecated?: { refs?: Record<string, string> }; metadata?: Record<string, Buffer> };
-  error?: { code?: number; message?: string } };
+  error?: { code?: number; message?: string; details?: Array<{ typeUrl?: string; value?: Buffer }> } };
 type GatewayImageRequest = { ref?: string; resolveMode?: string; resolverType?: number;
   sessionID?: string; storeID?: string;
   platform?: { os?: string; architecture?: string; variant?: string }; sourcePolicies?: SourcePolicy[] };
 type GatewayFileRequest = { ref?: string; filePath?: string; path?: string; dirPath?: string; includePattern?: string; mountIndex?: number;
   range?: { offset?: number; length?: number } };
+type RegistryCredentials = (image: string) => ReturnType<BuildSessionManager['registryAuth']>;
 type NamedContextLoader = () => Promise<{ root: string; image?: StoredImage }>;
-
-async function archiveDirectory(root: string, archive: string, signal: AbortSignal): Promise<void> {
-  const tar = spawn('tar', ['-cf', '-', '-C', root, '.'], { stdio: ['ignore', 'pipe', 'pipe'], signal });
-  let stderr = '';
-  tar.stderr.on('data', (chunk: Buffer) => {stderr += chunk.toString();});
-  const exited = new Promise<void>((resolve, reject) => {
-    tar.once('error', reject);
-    tar.once('close', (code) => code === 0 ? resolve() : reject(new Error('Build context archive failed: ' + stderr)));
-  });
-  await Promise.all([pipeline(tar.stdout, createWriteStream(archive), { signal }), exited]);
-}
 
 async function checkOutputPaths(source: string, paths: Map<string, { platform: string; directory: boolean }>,
   platform: string, prefix = ''): Promise<void> {
@@ -124,6 +123,24 @@ function hasImageExportOptions(attrs: Readonly<Record<string, string>> | undefin
     'rewrite-timestamp', 'source-date-epoch'].includes(key) || key.startsWith('annotation'));
 }
 
+const DEFINITION_STEP = 'definition';
+const MAX_DETAILS_HEADER = 48 * 1024;
+/** What a frontend may use in the definitions that it sends. */
+const LLB_CAPABILITIES = ['constraints', 'platform', 'meta.description', 'meta.ignorecache', 'meta.exportcache', 'mergeop', 'diffop',
+  'source.policy', 'source.policy.session', 'source.image', 'source.image.resolvemode', 'source.image.layerlimit', 'source.image.checksum',
+  'source.ocilayout', 'source.imageblob', 'source.local', 'source.local.unique', 'source.local.sessionid', 'source.local.followpaths',
+  'source.local.includepatterns', 'source.local.excludepatterns', 'source.local.sharedkeyhint', 'source.local.differ',
+  'source.git', 'source.git.fullurl', 'source.git.keepgitdir', 'source.git.httpauth', 'source.git.knownsshhosts',
+  'source.git.mountsshsock', 'source.git.checksum', 'source.git.skipsubmodules', 'source.git.mtime', 'source.git.fetchbycommit',
+  'source.git.bundle', 'source.git.checkoutbundle', 'source.git.signatureverify',
+  'source.http', 'source.http.perm', 'source.http.checksum', 'source.http.auth', 'source.http.header',
+  'exec.meta.base', 'exec.meta.cgroup.parent', 'exec.meta.network', 'exec.meta.proxyenv', 'exec.meta.setsdefaultpath', 'exec.meta.ulimit',
+  'exec.meta.removemountstubs.recursive', 'exec.mount.bind', 'exec.mount.bind.readwrite-nooutput', 'exec.mount.cache', 'exec.mount.cache.sharing',
+  'exec.mount.selector', 'exec.mount.tmpfs', 'exec.mount.tmpfs.size', 'exec.mount.secret', 'exec.mount.ssh', 'exec.secretenv', 'exec.validexitcode',
+  'file.base', 'file.rm.wildcard', 'file.rm.nofollowsymlink', 'file.copy.includeexcludepatterns', 'file.copy.requiredpaths',
+  'file.copy.alwaysreplaceexistingdestpaths', 'file.copy.modestring', 'file.symlink.create',
+  'exporter.multiple', 'exporter.image.attestations', 'exporter.image.annotations', 'exporter.sourcedateepoch'];
+
 class BuildkitRpcError extends Error {
   constructor(readonly status: number, message: string) {super(message);}
 }
@@ -158,7 +175,7 @@ export class BuildkitControl {
   private dispatch(stream: ServerHttp2Stream, path: string, buildId: string): void {
     stream.on('error', () => undefined);
     void this.handle(stream, path, buildId).catch((error: unknown) => {
-      finishGrpc(stream, grpcStatus(error), error instanceof Error ? error.message : String(error));
+      finishGrpc(stream, grpcStatus(error), error instanceof Error ? error.message : String(error), errorDetails(error));
     });
   }
 
@@ -275,7 +292,8 @@ export class BuildkitControl {
       };
       const finish = (response: object): void => {complete(); resolve(response);};
       const fail = (error: Error): void => {complete(); reject(error);};
-      const build = { request, refs: new Map(), controller, finish, fail };
+      const replied = new Promise<void>((settle) => {stream.once('close', settle);});
+      const build = { request, refs: new Map(), controller, finish, fail, replied };
       this.gateways.set(ref, build);
       for (const waiter of this.gatewayWaiters.get(ref) ?? []) {waiter.resolve(build);}
       this.gatewayWaiters.delete(ref);
@@ -309,7 +327,7 @@ export class BuildkitControl {
     });
   }
 
-  private async frontendImage(request: SolveRequest, signal: AbortSignal): Promise<{ image: StoredImage; cleanup: () => Promise<void> }> {
+  private async frontendImage(request: SolveRequest, signal: AbortSignal, step?: BuildStep): Promise<{ image: StoredImage; cleanup: () => Promise<void> }> {
     const options = request.frontendAttrs ?? {};
     const source = options.source;
     if (!source || !request.session) {throw new BuildkitRpcError(3, 'BuildKit gateway requires a source and session');}
@@ -348,7 +366,7 @@ export class BuildkitControl {
       if (!image) {
         const auth = await this.sessions.registryAuth(request.session, reference.registryHost);
         image = (await pullImage(this.images, resolved.reference, { platform, ...(auth ? { auth } : {}),
-          insecureRegistries: this.config.insecureRegistries, signal }))[0];
+          insecureRegistries: this.config.insecureRegistries, signal, onProgress: (event) => {reportDownload(step, event);} }))[0];
       }
       if (!image) {throw new BuildkitRpcError(5, 'BuildKit frontend image could not be resolved');}
       verifyPolicyImageChecksum(resolved.checksum, image);
@@ -359,7 +377,9 @@ export class BuildkitControl {
   private async externalFrontend(request: SolveRequest, signal: AbortSignal): Promise<FrontendResult> {
     const options = request.frontendAttrs ?? {};
     if (!request.session) {throw new BuildkitRpcError(3, 'BuildKit gateway requires a session');}
-    const { image, cleanup } = await this.frontendImage(request, signal);
+    const steps = this.state(request.ref ?? '').progress;
+    const { image, cleanup } = await reportStep(steps, 'frontend:' + options.source, 'resolve image config for docker-image://' + options.source,
+      (step) => this.frontendImage(request, signal, step));
     const labels = image.config.config?.Labels as Record<string, string> | undefined;
     const missing = missingFrontendCapability(options['frontend.caps'], labels, image.manifestDigest);
     if (missing) {await cleanup(); throw new BuildkitRpcError(12, 'Unsupported BuildKit frontend capability: ' + missing);}
@@ -426,19 +446,18 @@ export class BuildkitControl {
 
   private async gateway(name: string, request: unknown, buildId: string, stream: ServerHttp2Stream): Promise<object> {
     const build = await this.waitForGateway(buildId, stream);
+    // A frontend names the lookups that the client should show.
+    const logName = name.startsWith('Resolve') ? (request as { logName?: string }).logName : undefined;
+    const steps = logName ? this.state(build.request.ref ?? '').progress : undefined;
+    return await reportStep(steps, name + ':' + logName, logName ?? '', () => this.answerGateway(name, request, buildId, build, stream));
+  }
+
+  private async answerGateway(name: string, request: unknown, buildId: string, build: GatewayBuild, stream: ServerHttp2Stream): Promise<object> {
     if (name === 'Ping') {
       return { frontendAPICaps: ['solve.base', 'resolveimage', 'resolveimage.resolvemode', 'readfile', 'readdir', 'statfile', 'return', 'returnmap', 'proto.refarray',
         'gateway.solve.metadata', 'gateway.warnings', 'source.metaresolver', 'source.metaresolver.image.attestations', 'source.metaresolver.http.checksumrequest']
         .map((id) => ({ id, enabled: true })),
-      llbCaps: ['exporter.multiple', 'exporter.image.attestations', 'file.base', 'file.copy.modestring', 'meta.description', 'constraints', 'platform', 'source.policy', 'source.policy.session',
-        'source.image', 'source.image.resolvemode', 'source.image.layerlimit', 'source.image.checksum', 'source.ocilayout', 'source.imageblob', 'source.local', 'source.local.sessionid',
-        'source.local.followpaths', 'source.local.includepatterns', 'source.local.excludepatterns', 'source.local.sharedkeyhint',
-        'source.git', 'source.git.fullurl', 'source.git.keepgitdir', 'source.git.httpauth', 'source.git.knownsshhosts',
-        'source.git.mountsshsock', 'source.git.checksum', 'source.git.skipsubmodules', 'source.git.mtime', 'source.git.fetchbycommit',
-        'source.git.bundle', 'source.git.checkoutbundle',
-        'source.git.signatureverify',
-        'source.http', 'source.http.perm', 'source.http.checksum', 'source.http.auth', 'source.http.header']
-        .map((id) => ({ id, enabled: true })) };
+      llbCaps: LLB_CAPABILITIES.map((id) => ({ id, enabled: true })) };
     }
     if (name === 'ResolveSourceMeta') {
       const input = request as MetadataRequest & { sourcePolicies?: SourcePolicy[] };
@@ -555,6 +574,7 @@ export class BuildkitControl {
         const directory = await mkdtemp(join(this.images.dataRoot, '.buildkit-'));
         try {
           const opts = solve.frontendOpt ?? {};
+          validateCheckOption(opts['build-arg:BUILDKIT_DOCKERFILE_CHECK'] ?? '');
           const evaluator = this.policyEvaluator(build.request, policies, build.controller.signal);
           const uploaded = opts.dockerfilekey ? undefined : await this.frontendContext(build.request.session!, opts, directory, build.controller.signal, policies, evaluator);
           const definition = await this.readDefinition(build.request.session!, uploaded?.filename ?? solve.frontendOpt?.filename ?? 'Dockerfile',
@@ -572,7 +592,12 @@ export class BuildkitControl {
             .map(([key, value]) => [key.slice('build-arg:'.length), value]));
           const metadata = requestId === 'frontend.subrequests.describe' ? describeDockerfileSubrequests()
             : requestId === 'frontend.targets' ? dockerfileTargets(definition.content)
-            : requestId === 'frontend.lint' ? dockerfileLint(definition.content, opts.filename || 'Dockerfile', opts)
+            : requestId === 'frontend.lint' ? await dockerfileLint(definition.content, opts.filename || 'Dockerfile',
+              this.checkOptions(build.request.session!, opts, args, build.controller.signal, {
+                dockerignore: async () => definition.ignore ?? (uploaded ? await readFile(join(uploaded.root, '.dockerignore'), 'utf8').catch(() => '')
+                  : await this.readIgnoreFile(build.request.session!, join(directory, 'ignore'), build.controller.signal)),
+                ...(policies.length || evaluator ? { baseImage: async () => undefined } : {}),
+              }))
               : dockerfileOutline(definition.content, opts.target, args);
           return { result: { metadata } };
         } finally {await rm(directory, { recursive: true, force: true });}
@@ -597,7 +622,10 @@ export class BuildkitControl {
     if (name === 'Return') {
       const result = request as GatewayReturn;
       if (result.error?.code) {
-        build.fail(new BuildkitRpcError(result.error.code, result.error.message ?? 'BuildKit gateway failed'));
+        build.fail(withErrorDetails(new BuildkitRpcError(result.error.code, result.error.message ?? 'BuildKit gateway failed'),
+          (result.error.details ?? []).map(({ typeUrl = '', value = Buffer.alloc(0) }) => ({ typeUrl, value }))));
+        // Clients show the reply that comes first, and only the one to the solve has the usual wording.
+        await Promise.race([build.replied, delay(1_000, undefined, { ref: false })]);
       } else {
         try {
           const resolved = await this.gatewayResult(build, result.result ?? {});
@@ -635,7 +663,7 @@ export class BuildkitControl {
   private version(): object {return { package: 'docker-typescript', version: 'v' + this.config.serverVersion };}
 
   private async frontendContext(session: string, attrs: Record<string, string>, directory: string, signal: AbortSignal, policy?: SourcePolicies, evaluator?: SourceEvaluator):
-    Promise<{ root: string; archive: string; filename?: string } | undefined> {
+    Promise<{ root: string; filename?: string } | undefined> {
     const root = join(directory, 'context');
     const archive = join(directory, 'context.tar');
     const git = gitContextSource(attrs.context ?? '', !!attrs['build-arg:SOURCE_DATE_EPOCH']);
@@ -647,8 +675,7 @@ export class BuildkitControl {
       if (!source.identifier.startsWith('git://')) {throw new BuildkitRpcError(12, 'Unsupported Git context conversion');}
       await gitSource(source.identifier, source.attrs, root, this.sessions, session, signal,
         { insecureRegistries: this.config.insecureRegistries });
-      await archiveDirectory(root, archive, signal);
-      return { root, archive};
+      return { root };
     }
     let url: URL;
     try {url = new URL(attrs.context ?? '');} catch {return undefined;}
@@ -673,13 +700,13 @@ export class BuildkitControl {
       for (let index = 0; index < 512; index++) {sum += index >= 148 && index < 156 ? 32 : header[index]!;}
       const checksum = parseInt(header.subarray(148, 156).toString('ascii').replace(/\0.*$/, '').trim(), 8);
       if (!compressed && !(bytesRead >= 512 && sum === checksum)) {
-        await archiveDirectory(download, archive, signal);
-        return { root: download, archive, filename: 'context' };
+        return { root: download, filename: 'context' };
       }
       await pipeline(createReadStream(file), createWriteStream(archive, { flags: 'wx', mode: 0o600 }), { signal });
     }
     await extractBuildContext(archive, root, signal);
-    return { root, archive };
+    await rm(archive);
+    return { root };
   }
 
   private namedContexts(session: string, attrs: Record<string, string>, directory: string, signal: AbortSignal, policy?: SourcePolicies, evaluator?: SourceEvaluator): Record<string, NamedContextLoader> {
@@ -768,6 +795,43 @@ export class BuildkitControl {
     return result;
   }
 
+  /** Asks the client for the credentials of a registry only once. */
+  private registryCredentials(session: string): RegistryCredentials {
+    const known = new Map<string, ReturnType<RegistryCredentials>>();
+    return (image) => {
+      const host = parseImageReference(image).registryHost;
+      const credentials = known.get(host) ?? this.sessions.registryAuth(session, host);
+      known.set(host, credentials);
+      return credentials;
+    };
+  }
+
+  private checkOptions(session: string, attrs: Readonly<Record<string, string>>, buildArgs: Readonly<Record<string, string>>, signal: AbortSignal,
+    sources: Pick<DockerfileLintOptions, 'dockerignore'> & Partial<Pick<DockerfileLintOptions, 'baseImage'>>
+      & Readonly<{ steps?: BuildkitProgress; manifests?: RegistryManifests; registryAuth?: RegistryCredentials }>): DockerfileLintOptions {
+    const { dockerignore, baseImage, steps, manifests = new Map() as RegistryManifests, registryAuth = this.registryCredentials(session) } = sources;
+    const platform = attrs.platform?.split(',')[0]?.trim();
+    const check = buildArgs['BUILDKIT_DOCKERFILE_CHECK'];
+    const canonicalName = (name: string): string => imageNameProblem(name) === undefined ? displayReference(name) : name;
+    const contexts = new Set(Object.keys(attrs).filter((key) => key.startsWith('context:'))
+      .map((key) => canonicalName(key.slice('context:'.length).split('::', 1)[0]!)));
+    return {
+      buildArgs, dockerignore, ...(platform ? { platform } : {}), ...(attrs.target ? { target: attrs.target } : {}), ...(check === undefined ? {} : { check }),
+      replaced: (name) => contexts.has(name) || contexts.has(canonicalName(name)),
+      baseImage: baseImage ?? ((reference, wanted) => lintBaseImage(this.images, reference, wanted, {
+        registryAuth, insecureRegistries: this.config.insecureRegistries, manifests, pull: attrs['image-resolve-mode'] === 'pull', signal, ...(steps ? { steps } : {}) })),
+    };
+  }
+
+  private async readIgnoreFile(session: string, directory: string, signal: AbortSignal): Promise<string> {
+    await this.sessions.receiveFiles(session, 'context', directory, ['.dockerignore'], signal);
+    const path = join(directory, '.dockerignore');
+    const info = await lstat(path).catch((error: NodeJS.ErrnoException) => {if (error.code === 'ENOENT') {return undefined;} throw error;});
+    if (!info?.isFile()) {return '';}
+    if (info.size > 16 * 1024 * 1024) {throw new BuildkitRpcError(3, '.dockerignore exceeds the 16 MiB limit');}
+    return await readFile(path, 'utf8');
+  }
+
   private async readDefinition(session: string, filename: string, directory: string, signal: AbortSignal, uploadedRoot?: string, localName = 'dockerfile'):
     Promise<{ content: string; ignore?: string }> {
     if (posix.isAbsolute(filename) || filename.includes('\\') || filename.includes('\0')
@@ -798,9 +862,12 @@ export class BuildkitControl {
   private state(ref: string): BuildState {
     let state = this.builds.get(ref);
     if (!state) {
-      state = { listeners: new Set(), history: [], done: false };
+      const current: BuildState = { listeners: new Set(), history: [], done: false, progress: new BuildkitProgress(ref, (value) => {
+        current.history.push(value);
+        for (const listener of current.listeners) {listener(value);}
+      }) };
+      state = current;
       this.builds.set(ref, state);
-      const current = state;
       state.timer = setTimeout(() => {
         current.done = true;
         for (const listener of current.listeners) {listener({});}
@@ -903,6 +970,28 @@ export class BuildkitControl {
   }
 
   private async exportSingleImage(image: StoredImage, request: SolveRequest, signal: AbortSignal, exporterId: number,
+    records?: BuildAttestationRecord[]): Promise<{ exporterResponse?: Record<string, string> }> {
+    const exporter = request.exporters?.[0];
+    if (!exporter) {return await this.runExporter(image, request, signal, exporterId, records);}
+    const type = exporter.type ?? '';
+    const name = { local: 'client directory', tar: 'client tarball', oci: 'oci image format', docker: 'docker image format' }[type] ?? 'image';
+    const names = name === 'image' ? (exporter.attrs?.name ?? '').split(',').filter(Boolean) : [];
+    return await reportStep(this.builds.get(request.ref ?? '')?.progress, 'export:' + exporterId, 'exporting to ' + name, async (step) => {
+      const response = await this.runExporter(image, request, signal, exporterId, records);
+      if (name.includes('image')) {
+        step?.report({ id: 'exporting layers', done: true });
+        for (const variant of image.indexDigest ? await this.images.indexVariants(image.indexDigest) : [image]) {
+          step?.report({ id: 'exporting manifest ' + variant.manifestDigest, done: true });
+          step?.report({ id: 'exporting config ' + variant.configDigest, done: true });
+        }
+        if (image.indexDigest) {step?.report({ id: 'exporting manifest list ' + image.indexDigest, done: true });}
+        for (const target of names) {step?.report({ id: 'naming to ' + displayReference(target), done: true });}
+      }
+      return response;
+    });
+  }
+
+  private async runExporter(image: StoredImage, request: SolveRequest, signal: AbortSignal, exporterId: number,
     records?: BuildAttestationRecord[]): Promise<{ exporterResponse?: Record<string, string> }> {
     const exporters = request.exporters ?? [];
     const type = exporters[0]?.type;
@@ -1062,17 +1151,9 @@ export class BuildkitControl {
     const evaluator = this.policyEvaluator(request, policies, controller.signal);
     parentSignal?.addEventListener('abort', abort, { once: true });
     stream.once('close', () => controller.abort());
-    const digest = 'sha256:' + createHash('sha256').update(ref).digest('hex');
-    const now = (): object => {const ms = Date.now(); return { seconds: Math.floor(ms / 1000), nanos: (ms % 1000) * 1_000_000 };};
-    const publish = (value: object): void => {
-      state.history.push(value);
-      for (const listener of state.listeners) {listener(value);}
-    };
-    const started = now();
-    const name = request.definition ? 'Build definition' : 'Build Dockerfile';
-    publish({ vertexes: [{ digest, name, started }] });
+    const steps = state.progress;
     let directory: string | undefined;
-    let failure: string | undefined;
+    let dockerfile: Readonly<{ filename: string; data: Buffer; language: string }> | undefined;
     try {
       if (request.frontend === 'gateway.v0') {
         const result = await this.externalFrontend(request, controller.signal);
@@ -1085,7 +1166,7 @@ export class BuildkitControl {
         const context = this.cacheContext(request.session, controller.signal);
         let native: readonly NativeCacheNode[] | undefined;
         const image = await solveLlbDefinition({ images: this.images, containers: this.containers, config: this.config, sessions: this.sessions,
-          session: request.session ?? '', signal: controller.signal, sourcePolicy: policies, ...(evaluator ? { evaluateSource: evaluator } : {}),
+          session: request.session ?? '', signal: controller.signal, steps, sourcePolicy: policies, ...(evaluator ? { evaluateSource: evaluator } : {}),
           ...((cache.imports.length || cache.exports.length) ? { nativeCache: {
             ...(cache.imports.length ? { import: nativeCacheImporter(context, cache.imports) } : {}),
             ...(cache.exports.length ? { exportMode: cache.exports.some((entry) => entry.attrs?.mode === 'max') ? 'max' as const : 'min' as const,
@@ -1100,6 +1181,7 @@ export class BuildkitControl {
       }
       if (!request.session) {throw new Error('BuildKit solve requires a local build session');}
       const attrs = request.frontendAttrs ?? {};
+      validateCheckOption(attrs['build-arg:BUILDKIT_DOCKERFILE_CHECK'] ?? '');
       const provenance = provenanceOptions(attrs);
       const sbom = sbomOptions(attrs);
       const records: BuildAttestationRecord[] = [];
@@ -1107,8 +1189,14 @@ export class BuildkitControl {
       const context = join(directory, 'context');
       const uploaded = await this.frontendContext(request.session, attrs, directory, controller.signal, policies, evaluator);
       const filename = (attrs.dockerfilekey ? undefined : uploaded?.filename) || attrs.filename || 'Dockerfile';
-      const definition = await this.readDefinition(request.session, filename, directory, controller.signal,
-        attrs.dockerfilekey ? undefined : uploaded?.root, attrs.dockerfilekey);
+      const definition = await reportStep(steps, DEFINITION_STEP, '[internal] load build definition from ' + filename, async (step) => {
+        const loaded = await this.readDefinition(request.session!, filename, directory!, controller.signal,
+          attrs.dockerfilekey ? undefined : uploaded?.root, attrs.dockerfilekey);
+        const size = Buffer.byteLength(loaded.content);
+        step?.report({ id: 'transferring dockerfile:', current: size, done: true });
+        return loaded;
+      });
+      dockerfile = { filename, data: Buffer.from(definition.content), language: 'Dockerfile' };
       const syntax = dockerfileFrontend(definition.content, attrs);
       if (syntax) {
         const result = await this.externalFrontend({ ...request, frontend: 'gateway.v0',
@@ -1120,29 +1208,54 @@ export class BuildkitControl {
       }
       const unsupported = unsupportedDockerfileCapability(attrs['frontend.caps']);
       if (unsupported) {throw new BuildkitRpcError(12, 'Unsupported Dockerfile frontend capability: ' + unsupported);}
-      const warnings = dockerfileBuildWarnings(definition.content, attrs);
-      for (const warning of warnings) {
-        const line = warning.location.ranges[0]?.start.line;
-        publish({ warnings: [{ vertex: digest, level: 1,
-          short: Buffer.from(warning.ruleName + ': ' + warning.detail + (line ? ' (line ' + line + ')' : '')),
-          detail: [Buffer.from(warning.description)], url: warning.url,
-          info: { filename, data: Buffer.from(definition.content), language: 'Dockerfile' }, ranges: warning.location.ranges }] });
-      }
-      const check = /^\s*#\s*check\s*=\s*(\S+)/im.exec(definition.content)?.[1] ?? attrs['build-arg:BUILDKIT_DOCKERFILE_CHECK'] ?? '';
-      if (warnings.length && /(?:^|;)error=(?:1|t|true)(?:;|$)/i.test(check)) {
-        throw new BuildkitRpcError(3, 'Lint violation found for rules: ' + [...new Set(warnings.map((warning) => warning.ruleName))].sort().join(', '));
-      }
-      const archive = uploaded?.archive ?? join(directory, 'context.tar');
-      if (!uploaded) {
-        await this.sessions.receiveFiles(request.session, 'context', context, [], controller.signal);
-        await archiveDirectory(context, archive, controller.signal);
-      }
       const values = (prefix: string): Record<string, string> => Object.fromEntries(Object.entries(attrs)
         .filter(([key]) => key.startsWith(prefix)).map(([key, value]) => [key.slice(prefix.length), value]));
-      const authByHost = new Map<string, ReturnType<BuildSessionManager['registryAuth']>>();
       const platforms = attrs.platform ? attrs.platform.split(',').map((value) => value.trim().toLowerCase()) : [undefined];
       if (platforms.some((platform) => platform !== undefined && !/^[a-z0-9_.-]+\/[a-z0-9_.-]+(?:\/[a-z0-9_.-]+)?$/.test(platform))
         || new Set(platforms).size !== platforms.length) {throw new BuildkitRpcError(3, 'Invalid build platforms');}
+      let ignore = definition.ignore;
+      let completeContext: (() => Promise<void>) | undefined;
+      const loadIgnore = async (): Promise<string> => {
+        if (uploaded) {return ignore ?? await readFile(join(uploaded.root, '.dockerignore'), 'utf8').catch(() => '');}
+        return ignore ??= await reportStep(steps, 'ignore', '[internal] load .dockerignore', async (step) => {
+          const content = await this.readIgnoreFile(request.session!, join(directory!, 'ignore'), controller.signal);
+          step?.report({ id: 'transferring context:', current: Buffer.byteLength(content), done: true });
+          return content;
+        });
+      };
+      const manifests: RegistryManifests = new Map();
+      const registryAuth = this.registryCredentials(request.session);
+      // A build for several platforms warns only once.
+      const { warnings, error: mistake } = await checkDockerfile(definition.content, this.checkOptions(request.session,
+        { ...attrs, ...(platforms[0] ? { platform: platforms[0] } : {}) }, values('build-arg:'), controller.signal,
+        { dockerignore: loadIgnore, steps, manifests, registryAuth, ...(policies.length || evaluator ? { baseImage: async () => undefined } : {}) }));
+      for (const { ruleName, description, detail, url, location } of warnings) {
+        const line = location.ranges[0]?.start.line;
+        steps.publish({ warnings: [{ vertex: steps.digest(DEFINITION_STEP), level: 1,
+          short: Buffer.from(ruleName + ': ' + detail + (line ? ' (line ' + line + ')' : '')),
+          detail: [Buffer.from(description)], url, info: dockerfile, ranges: location.ranges }] });
+      }
+      if (mistake !== undefined) {throw mistake;}
+      if (!uploaded) {
+        ignore = await loadIgnore();
+        const exclude = dockerignorePatterns(ignore);
+        const args = values('build-arg:');
+        const used = platforms.map((platform) => usedContextPaths(definition.content, { buildArgs: args,
+          ...(platform ? { platform } : {}), ...(attrs.target ? { target: attrs.target } : {}) }));
+        const paths = used.every((list) => list !== undefined) ? [...new Set(used.flat())] : undefined;
+        const receive = (follow: readonly string[]): Promise<void> => reportStep(steps, 'context', '[internal] load build context', async (step) => {
+          const size = await this.sessions.receiveFiles(request.session!, 'context', context, follow, controller.signal, { exclude });
+          step?.report({ id: 'transferring context:', current: size, done: true });
+        });
+        if (paths?.length === 0) {await mkdir(context);}
+        else {await receive(paths ?? []);}
+        if (paths) {
+          let whole: Promise<void> | undefined;
+          completeContext = () => whole ??= rm(context, { recursive: true, force: true }).then(() => receive([]));
+        }
+        // The client already left out the files that the patterns name.
+        ignore = '';
+      }
       const variants: StoredImage[] = [];
       const nativeVariants: Array<readonly NativeCacheNode[] | undefined> = [];
       const instructionKeys = new Set<string>();
@@ -1156,10 +1269,11 @@ export class BuildkitControl {
         const platformDirectory = join(directory, 'platform-' + index);
         await mkdir(platformDirectory);
       const namedContexts = this.namedContexts(request.session, { ...attrs, ...(platform ? { platform } : {}) }, platformDirectory, controller.signal, policies, evaluator);
-        const image = await buildImage(this.images, this.containers, this.config, createReadStream(archive), {
-        dockerfile: filename, dockerfileContent: definition.content,
-        ...(definition.ignore === undefined ? {} : { dockerignoreContent: definition.ignore }),
-        tags: [], quiet: false, buildArgs: values('build-arg:'), labels: values('label:'),
+        const image = await buildImage(this.images, this.containers, this.config, { directory: uploaded?.root ?? context,
+          ...(completeContext ? { complete: completeContext } : {}) }, {
+        dockerfile: filename, dockerfileContent: definition.content, manifests,
+        ...(ignore === undefined ? {} : { dockerignoreContent: ignore }),
+        tags: [], quiet: false, buildkit: true, buildArgs: values('build-arg:'), labels: values('label:'),
         ...(cache.imports.length ? { remoteCache: (key: string) => importRegistryCache(
           this.cacheContext(request.session, controller.signal), cache.imports, key) } : {}),
         ...(importInstructions ? { remoteInstructionCache: importInstructions } : {}),
@@ -1174,12 +1288,7 @@ export class BuildkitControl {
         ...(attrs.target ? { target: attrs.target } : {}), ...(platform ? { platform } : {}),
         ...(attrs['force-network-mode'] ? { networkMode: attrs['force-network-mode'] } : {}),
         buildSession: this.sessions.secretProvider(request.session), pull: attrs['image-resolve-mode'] === 'pull',
-        registryAuth: (reference) => {
-          const host = parseImageReference(reference).registryHost;
-          let auth = authByHost.get(host);
-          if (!auth) {auth = this.sessions.registryAuth(request.session!, host); authByHost.set(host, auth);}
-          return auth;
-        },
+        registryAuth,
         ...(policies.length || evaluator ? { resolveSourceImage: async (reference: string, platform?: string) => {
           const [os, architecture, variant] = platform?.split('/') ?? [];
           return sourceImageReference(await evaluateSource(policies, evaluator, imageBuildSource(reference),
@@ -1194,15 +1303,13 @@ export class BuildkitControl {
         } } : {}),
         fetchRemoteSource: async (identifier, checksum, destination) => {
           const source = await evaluateSource(policies, evaluator, { identifier,
-            attrs: checksum ? { 'http.checksum': checksum } : {} });
+            attrs: { 'http.filename': urlFileName(new URL(identifier)) ?? UNNAMED_DOWNLOAD, ...(checksum ? { 'http.checksum': checksum } : {}) } });
           if (!/^https?:\/\//.test(source.identifier)) {throw new BuildkitRpcError(12, 'Unsupported HTTP source conversion');}
           return await httpSource({ images: this.images, containers: this.containers, config: this.config, sessions: this.sessions,
-            session: request.session!, signal: controller.signal }, source.identifier, { 'http.perm': '0644', ...source.attrs }, destination);
+            session: request.session!, signal: controller.signal }, source.identifier, source.attrs, destination);
         },
         noCache: Object.hasOwn(attrs, 'no-cache') || !!evaluator || policies.some((policy) => !!policy.rules?.length), pruneStages: true, signal: controller.signal,
-        onProgress: (event) => {
-          if (event.stream) {publish({ logs: [{ vertex: digest, timestamp: now(), stream: 1, msg: Buffer.from(event.stream) }] });}
-        },
+        onProgress: () => undefined, steps, ...(platforms.length > 1 ? { multiPlatform: true } : {}),
         });
         if (record) {record.finished = new Date().toISOString();}
         if (record || sbom) {
@@ -1222,10 +1329,10 @@ export class BuildkitControl {
       onImage?.(image);
       return deferCompletion ? {} : await this.exportImage(image, request, controller.signal);
     } catch (error) {
-      failure = error instanceof Error ? error.message : String(error);
+      const lines = dockerfileLinesOf(error);
+      if (lines && dockerfile) {withErrorDetails(error, [sourceDetail(dockerfile, [{ start: { line: lines.start }, end: { line: lines.end } }])]);}
       throw error;
     } finally {
-      publish({ vertexes: [{ digest, name, started, completed: now(), ...(failure ? { error: failure } : {}) }] });
       parentSignal?.removeEventListener('abort', abort);
       if (!deferCompletion) {this.completeState(ref, state);}
       if (directory) {await rm(directory, { recursive: true, force: true }).catch(() => undefined);}
@@ -1261,9 +1368,10 @@ function cacheFilters(filters: readonly string[] = []): Record<string, string[]>
 function grpcStatus(error: unknown): number {
   if (error instanceof BuildkitRpcError || error instanceof LlbError || error instanceof SourcePolicyError
     || error instanceof ProvenanceError) {return error.status;}
-  if (error instanceof BuildCommandError) {return 2;}
-  if (!(error instanceof ImageEngineError)) {return 13;}
-  return ({ 400: 3, 401: 16, 403: 7, 404: 5, 409: 9, 501: 12 } as Record<number, number>)[error.statusCode] ?? 13;
+  // Clients put the name of every other status in front of the message. BuildKit has none for a build that failed.
+  if (error instanceof InvalidImageReferenceError) {return 2;}
+  if (error instanceof ImageEngineError) {return error.statusCode === 501 ? 12 : 2;}
+  return 13;
 }
 
 function protoTimestamp(milliseconds: number): Readonly<{ seconds: number; nanos: number }> {
@@ -1275,9 +1383,12 @@ function writeGrpc(stream: ServerHttp2Stream, message: Buffer): void {
   if (!stream.destroyed && !stream.writableEnded) {stream.write(grpcFrame(message));}
 }
 
-function finishGrpc(stream: ServerHttp2Stream, status: number, message = ''): void {
+function finishGrpc(stream: ServerHttp2Stream, status: number, message = '', details: readonly RpcDetail[] = []): void {
   if (stream.destroyed || stream.writableEnded) {return;}
-  const trailers = { 'grpc-status': String(status), ...(message ? { 'grpc-message': encodeURIComponent(message) } : {}) };
+  const encoded = details.length ? statusCodec.requestSerialize({ code: status, message, details }).toString('base64') : '';
+  const trailers = { 'grpc-status': String(status), ...(message ? { 'grpc-message': encodeURIComponent(message) } : {}),
+    // Clients limit the size of a header block. The message alone still says what went wrong.
+    ...(encoded && encoded.length <= MAX_DETAILS_HEADER ? { 'grpc-status-details-bin': encoded } : {}) };
   // Without a message the status belongs in the only header block, which then has to end the stream.
   if (!stream.headersSent) {stream.respond({ ':status': 200, 'content-type': 'application/grpc', ...trailers }, { endStream: true }); return;}
   stream.once('wantTrailers', () => {if (!stream.destroyed) {stream.sendTrailers(trailers);}});

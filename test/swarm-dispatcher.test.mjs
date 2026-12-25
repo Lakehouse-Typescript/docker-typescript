@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { once } from 'node:events';
+import { EventEmitter, once } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { defaultEngineConfig } from '../dist/daemon/config.js';
+import { swarmTaskLogs } from '../dist/daemon/swarm-logs.js';
 import { ImageEngineError } from '../dist/images/errors.js';
 import { requestJoinCertificate, renewWorkerCertificate } from '../dist/swarm/client.js';
 import { SwarmControlServer } from '../dist/swarm/control-server.js';
@@ -53,6 +54,8 @@ test('Swarm control RPCs handle inactive managers and unauthenticated dispatcher
       Status: { State: 'running', Message: 'running', ContainerStatus: { ContainerID: 'container-one', PID: 42, ExitCode: 0 } } },
       service: { Spec: { Name: 'service-name', Labels: { app: 'sample' } } } }];},
     async reserveTaskNetworkAddresses() {return {};},
+    async serviceRegistryAuth(id) {assert.equal(id, 'service-one'); return 'credentials';},
+    async endedTasks(nodeId) {assert.equal(nodeId, 'node-one'); return ['ended'];},
     async dispatcherNetworkReservations() {return {};},
     async dispatcherNetworkDnsRecords() {return [];},
     async issueNodeCertificate({ token }) {
@@ -67,8 +70,9 @@ test('Swarm control RPCs handle inactive managers and unauthenticated dispatcher
     request,
     getAuthContext() {return {};},
     getPeer() {return '';},
+    on() {},
     write() {},
-    destroy(error) {resolve(error);},
+    emit(_event, error) {resolve(error);},
   }));
 
   await control.stop();
@@ -107,7 +111,7 @@ test('Swarm control RPCs handle inactive managers and unauthenticated dispatcher
   const heartbeat = await unary(dispatcher.heartbeat, { sessionId: 'active' });
   assert.deepEqual(heartbeat.response, { period: { seconds: 5, nanos: 0 } });
   const taskStream = await new Promise((resolve) => dispatcher.tasks({ request: { sessionId: 'active' },
-    getAuthContext() {return {};}, write(value) {resolve(value);}, destroy(error) {resolve({ error });},
+    getAuthContext() {return {};}, write(value) {resolve(value);}, emit(_event, error) {resolve({ error });},
   }));
   assert.deepEqual(taskStream, { tasks: [] });
   const invalidState = await unary(dispatcher.updateTaskStatus, { sessionId: 'active', updates: [
@@ -140,13 +144,16 @@ test('Swarm control RPCs handle inactive managers and unauthenticated dispatcher
   let assignmentWrites = 0;
   const assignment = await new Promise((resolve) => dispatcher.assignments({ request: { sessionId: 'active' },
     getAuthContext() {return {};},
+    on() {},
     once(event, callback) {if (event === 'close') {closeAssignments = callback;}},
     write(value) {assignmentWrites++; resolve(value);},
-    destroy(error) {resolve({ error });},
+    emit(_event, error) {resolve({ error });},
   }));
   assert.equal(assignment.changes[0].assignment.task.id, 'task-one');
   assert.equal(assignment.changes[0].assignment.task.spec.container.image, 'example:latest');
   assert.equal(assignment.changes[0].assignment.task.serviceAnnotations.name, 'service-name');
+  assert.equal(JSON.parse(assignment.changes[0].assignment.task.runtimePayload).registryAuth, 'credentials');
+  assert.deepEqual(JSON.parse(assignment.runtimePayload).endedTasks, ['ended']);
   await delay(0);
   assignmentTick();
   await delay(0);
@@ -162,38 +169,21 @@ test('Swarm control RPCs handle inactive managers and unauthenticated dispatcher
   control.sessions.clear();
   managerIdentity = { nodeId: 'manager', clusterId: 'cluster', advertiseAddr: '127.0.0.1:2377', rootCACert: 'root' };
   const openSession = () => new Promise((resolve) => {
-    const listeners = new Map();
-    dispatcher.session({ request: { description: { name: 'worker' } }, getAuthContext() {return {};},
+    const calls = Object.assign(new EventEmitter(), { request: { description: { name: 'worker' } }, getAuthContext() {return {};},
       getPeer() {return 'ipv4:192.0.2.10:5000';},
-      once(event, callback) {listeners.set(event, callback);},
-      write(value) {resolve({ value, close() {listeners.get('close')?.();} });},
-      destroy(error) {resolve({ error });},
+      write(value) {resolve({ value, call: calls });},
     });
+    dispatcher.session(calls);
   });
-  const firstSession = await openSession();
-  const secondSession = await openSession();
-  assert.equal(firstSession.value.node.id, 'node-one');
-  assert.equal(firstSession.value.managers[0].peer.addr, '127.0.0.1:2377');
-  firstSession.close();
+  const opened = await openSession();
+  assert.equal(opened.value.node.id, 'node-one');
+  assert.equal(opened.value.managers[0].peer.addr, '127.0.0.1:2377');
+  // A node that loses its connection has the time of a heartbeat to come back.
+  opened.call.emit('error', new Error('connection lost'));
+  opened.call.emit('close');
   await delay(0);
   assert.deepEqual(disconnected, []);
-  secondSession.close();
-  await delay(0);
-  assert.deepEqual(disconnected, ['node-one']);
-  const markNodeDisconnected = swarm.markNodeDisconnected;
-  swarm.markNodeDisconnected = async () => {throw new Error('disconnect failed');};
-  const disconnectLogs = [];
-  const originalConsoleError = console.error;
-  console.error = (...args) => disconnectLogs.push(args);
-  try {
-    const failedSession = await openSession();
-    failedSession.close();
-    await delay(0);
-  } finally {
-    console.error = originalConsoleError;
-    swarm.markNodeDisconnected = markNodeDisconnected;
-  }
-  assert.match(disconnectLogs[0][1], /disconnect failed/);
+  control.sessions.clear();
 
   disconnected.length = 0;
   control.sessions.set('stale', { ...session, lastHeartbeatAt: 0 });
@@ -215,19 +205,13 @@ test('Swarm control RPCs handle inactive managers and unauthenticated dispatcher
     swarm.markNodeDisconnected = restoreMarkBeforeExpiry;
   }
   assert.match(expiryLogs[0][1], /expiry update failed/);
+  // The tasks of the nodes go on while the manager restarts.
+  disconnected.length = 0;
   control.sessions.set('shutdown-session', { ...session, nodeId: 'shutdown-node' });
   control.server = { tryShutdown(callback) {callback();}, forceShutdown() {} };
-  const restoreMarkNodeDisconnected = swarm.markNodeDisconnected;
-  swarm.markNodeDisconnected = async () => {throw new Error('shutdown update failed');};
-  const shutdownLogs = [];
-  const consoleErrorBeforeShutdown = console.error;
-  console.error = (...args) => shutdownLogs.push(args);
-  try {await control.stop();}
-  finally {
-    console.error = consoleErrorBeforeShutdown;
-    swarm.markNodeDisconnected = restoreMarkNodeDisconnected;
-  }
-  assert.match(shutdownLogs[0][1], /shutdown update failed/);
+  await control.stop();
+  assert.equal(control.sessions.size, 0);
+  assert.deepEqual(disconnected, []);
 
   control.server = {};
   let renewalCalls = 0;
@@ -284,7 +268,15 @@ test('A worker joins, receives a task, reports its status and renews its certifi
   await assert.rejects(requestJoinCertificate([address], token), /could not issue a certificate/);
   manager.nodeCertificateStatus = nodeCertificateStatus;
   await manager.removeNode(rejectedNodeId, true);
-  const nodeId = await worker.join({ JoinToken: token, RemoteAddrs: [address], AdvertiseAddr: address });
+  const { Manager: managerToken } = (await manager.inspect()).JoinTokens;
+  await assert.rejects(requestJoinCertificate([address], managerToken), { statusCode: 503, message: /^Manager node joins are unavailable/ });
+  assert.equal((await manager.listNodes({})).length, 1, 'a refused node leaves nothing behind');
+  const joinRequest = { JoinToken: token, RemoteAddrs: [address], AdvertiseAddr: address };
+  await assert.rejects(worker.join({ ...joinRequest, Availability: 'sometimes' }), { statusCode: 400, message: 'invalid Availability: "sometimes"' });
+  const nodeId = await worker.join({ ...joinRequest, Availability: 'pause' });
+  const waiting = await manager.inspectNode(nodeId);
+  assert.equal(waiting.Spec.Availability, 'pause');
+  await manager.updateNode(nodeId, waiting.Version.Index, { ...waiting.Spec, Availability: 'active' });
   const workerIdentity = await worker.workerControlConfiguration();
   for (const operation of [
     () => worker.dispatcherAssignments(nodeId),
@@ -342,9 +334,18 @@ test('A worker joins, receives a task, reports its status and renews its certifi
       return 'container-id';
     },
     async stop(id, container) {calls.push(['stop', id, container]);},
-    async removeStale(ids) {calls.push(['current', ...ids]);},
+    async removeStale(ids) {calls.push(['current', ...ids]); return [];},
     async refresh() {},
+    async importNetworks() {},
     async syncNetworks(networks, port) {assert.equal(port, 4789); assert.deepEqual(networks, []);},
+    async *logs(containerId, query, attributes, signal) {
+      calls.push(['logs', containerId, query.toString(), attributes]);
+      yield Buffer.from('first\n');
+      if (query.get('since')) {throw new Error('cannot read the log');}
+      if (!query.get('follow')) {return;}
+      await new Promise((resolve) => signal.addEventListener('abort', resolve, { once: true }));
+      calls.push(['logs ended']);
+    },
   });
   workerAgent.start();
   await waitFor(async () => (await manager.inspectNode(nodeId)).Status.State === 'ready');
@@ -372,9 +373,42 @@ test('A worker joins, receives a task, reports its status and renews its certifi
     { kind: 'secret', reference: secret.Id, name: 'task-token', data: 'sample token' },
     { kind: 'config', reference: configuration.Id, name: 'task-settings', data: '{{.Service.Name}}', templating: { Name: 'golang', Options: {} } },
   ]);
+
+  // The manager asks the worker for the logs of its tasks.
+  const readLogs = async function* (query, signal = new AbortController().signal) {
+    yield* swarmTaskLogs({ service: [ID] }, new URLSearchParams(query), false,
+      { containers: {}, swarm: manager, remote: control.logs }, signal);
+  };
+  const lines = [];
+  for await (const chunk of readLogs('stdout=1&details=1')) {lines.push(chunk.toString());}
+  assert.deepEqual(lines, ['first\n']);
+  assert.deepEqual(calls.find(([action]) => action === 'logs').slice(1), ['container-id', 'stdout=1&details=1', {
+    'com.docker.swarm.node.id': nodeId, 'com.docker.swarm.service.id': ID, 'com.docker.swarm.task.id': tasks[0].ID,
+  }]);
+  const reading = new AbortController();
+  for await (const chunk of readLogs('stdout=1&follow=1', reading.signal)) {
+    assert.equal(chunk.toString(), 'first\n');
+    reading.abort();
+  }
+  await waitFor(async () => calls.some(([action]) => action === 'logs ended'));
+  const logErrors = t.mock.method(console, 'error', () => {});
+  lines.length = 0;
+  for await (const chunk of readLogs('stdout=1&since=1')) {lines.push(chunk.toString());}
+  assert.deepEqual(lines, ['first\n']);
+  assert.deepEqual(logErrors.mock.calls[0].arguments, ['Swarm worker logs failed:', 'cannot read the log']);
+  logErrors.mock.restore();
+
+  // A manager that starts again finds the node and its task as they were.
+  await control.stop();
+  assert.equal((await manager.inspectNode(nodeId)).Status.State, 'ready');
+  await control.startIfActive();
+  await waitFor(async () => control.sessions.size > 1);
+  assert.deepEqual(await manager.reconcileTasks(), []);
+  assert.equal((await manager.inspectTask(tasks[0].ID)).Status.State, 'running');
+
   await manager.removeService(ID);
   await waitFor(async () => calls.some(([action, id, container]) => action === 'stop' && id === tasks[0].ID && container === 'container-id'));
-  await assert.rejects(manager.removeNode(nodeId, false), { statusCode: 409 });
+  await assert.rejects(manager.removeNode(nodeId, false), { statusCode: 400, message: /is not down and can't be removed$/ });
   await workerAgent.stop();
   const identity = await worker.workerControlConfiguration();
   await assert.rejects(renewWorkerCertificate({ ...identity, remoteAddrs: [] }), { statusCode: 503 });

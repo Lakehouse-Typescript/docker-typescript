@@ -63,13 +63,15 @@ test('Network connections update container records and preserve leases across fa
     await assert.rejects(engine.disconnectNetwork(first.Id, body), { statusCode: 400 });
   }
   const host = await create('hosted', 'host');
-  await assert.rejects(engine.connectNetwork(first.Id, { Container: host.Id }), { statusCode: 403 });
+  await assert.rejects(engine.connectNetwork(first.Id, { Container: host.Id }), { statusCode: 400, message: /cannot be connected to any other network/ });
   const inspect = engine.networks.inspectNetwork.bind(engine.networks);
   engine.networks.inspectNetwork = (reference) => reference === 'restricted'
     ? Promise.resolve({ Id: 'restricted', Scope: 'swarm', Attachable: false }) : inspect(reference);
   await assert.rejects(engine.connectNetwork('restricted', { Container: Id }), { statusCode: 403 });
-  await assert.rejects(engine.disconnectNetwork(first.Id, { Container: Id }), { statusCode: 403 });
-  await engine.disconnectNetwork(first.Id, { Container: Id, Force: true });
+  for (const [network, Force] of [[first.Id, false], [first.Id, true], ['first', true]]) {
+    await assert.rejects(engine.disconnectNetwork(network, { Container: Id, Force }), { statusCode: 500, message: /is not connected to the network first/ });
+  }
+  await assert.rejects(engine.disconnectNetwork('unknown', { Container: Id }), { statusCode: 500, message: /is not connected to the network unknown/ });
 
   await store.update(Id, (current) => ({ ...current, state: { ...current.state, running: true, status: 'running', pid: 12345 } }));
   const update = engine.runtime.updateNetworkPlan.bind(engine.runtime);
@@ -88,7 +90,7 @@ test('Network connections update container records and preserve leases across fa
   assert.equal(current.network.networkId, first.Id);
   assert.equal(current.network.secondaryEndpoints[0].interfaceName, 'eth1');
   assert.deepEqual(current.networkingConfig.EndpointsConfig.first.Aliases, ['worker']);
-  assert.match(await commands(), /nsenter --target 12345 --net ip link set lo up/);
+  assert.match(await commands(), /nsenter --target 12345 --net ip -batch -/);
 
   fail = true;
   await assert.rejects(engine.disconnectNetwork(first.Id, { Container: Id }), /plan failed/);
@@ -102,4 +104,37 @@ test('Network connections update container records and preserve leases across fa
   assert.equal((await store.get(Id)).network.mode, 'none');
   await engine.connectNetwork(first.Id, config);
   await engine.disconnectNetwork(first.Id, { Container: Id });
+});
+
+test('A stopped container can leave a network that was removed, and joins its successor', async (t) => {
+  const { engine, store, create } = await fixture(t);
+  engine.runtime.start = async (container) => container;
+  engine.syncPluginNetworkPlan = async (container) => container;
+  const network = (Name, third) => engine.createNetwork({ Name, IPAM: { Config: [{ Subnet: '172.29.' + third + '.0/24' }] } });
+  const names = async (id) => {
+    const { network: current } = await store.get(id);
+    return current.mode === 'bridge' ? [current.networkName, ...(current.secondaryEndpoints ?? []).map((endpoint) => endpoint.networkName)] : [];
+  };
+  await network('lost', 93);
+  const other = await network('other', 94);
+  const { Id: leaving } = await create('leaving', 'lost');
+  const { Id: staying } = await create('staying', 'lost');
+  const { Id: rejoining } = await create('rejoining', 'lost');
+  await engine.removeNetwork('lost');
+  await assert.rejects(engine.start(leaving), { statusCode: 404, message: 'failed to set up container networking: network lost not found' });
+
+  await engine.connectNetwork(other.Id, { Container: leaving });
+  await assert.rejects(engine.start(leaving), { statusCode: 404 });
+  await engine.disconnectNetwork('lost', { Container: leaving, Force: true });
+  assert.deepEqual(await names(leaving), ['other']);
+  await engine.start(leaving);
+
+  const successor = await network('lost', 95);
+  await engine.start(staying);
+  const { network: restored } = await store.get(staying);
+  assert.equal(restored.networkId, successor.Id);
+  assert.match(restored.ipAddress, /^172\.29\.95\./);
+  await engine.connectNetwork('lost', { Container: rejoining });
+  assert.deepEqual(await names(rejoining), ['lost'], 'the new endpoint takes the place of the old one');
+  assert.equal((await store.get(rejoining)).network.networkId, successor.Id);
 });

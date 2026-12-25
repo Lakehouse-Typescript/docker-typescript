@@ -10,7 +10,7 @@ import { GcpLogsTransport } from '../dist/containers/gcplogs.js';
 import { parseGcpLogsConfig } from '../dist/containers/gcplogs-config.js';
 import { parseLogConfig } from '../dist/containers/log-config.js';
 import { ContainerLogWriter } from '../dist/containers/log-writer.js';
-import { readLogBatch } from '../dist/containers/log-storage.js';
+import { readLogBatch } from './fixtures/log-batch.mjs';
 
 process.env.NO_PROXY = '127.0.0.1,localhost';
 process.env.METADATA_SERVER_DETECTION = 'none';

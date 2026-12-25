@@ -52,10 +52,8 @@ test('Image pull, push and build report failures after streaming progress', { ti
   const socketPath = join(root, 'engine.sock');
   engine = await startEngine({ ...defaultEngineConfig(), host: 'unix://' + socketPath, dataRoot, insecureRegistries: [host] });
   const pull = await call(socketPath, '/images/create?fromImage=' + encodeURIComponent(host + '/missing:latest'));
-  assert.equal(pull.status, 200);
-  assert.match(pull.events[0].status, /Pulling from/);
-  assert.ok(pull.events.at(-1).errorDetail.code >= 400);
-  assert.equal(pull.events.at(-1).error, pull.events.at(-1).errorDetail.message);
+  assert.equal(pull.status, 404, 'a pull that fails before any output has its own status');
+  assert.match(pull.events[0].message, /not found/);
 
   const push = await call(socketPath, '/images/' + encodeURIComponent(host + '/example') + '/push?tag=latest');
   assert.equal(push.status, 200);

@@ -1,16 +1,19 @@
-import { randomUUID } from 'node:crypto';
-import { createServer, isIP } from 'node:net';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { isIP } from 'node:net';
 import { mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
-import { spawn } from 'node:child_process';
 import { dirname, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import { isRootless } from '../engine/privileges.js';
 import { ImageEngineError } from '../images/errors.js';
+import { normalizePortBindings } from './port-bindings.js';
 import { defaultNetworkAttachment, networkAttachments, overlayVxlanInterfaceName, type ContainerNetwork, type ContainerNetworkEndpoint, type ContainerNetworkIPAMAddress, type ContainerNetworkIPAMPool, type JsonObject, type StoredContainer, type SwarmNetworkPeer } from './types.js';
 import { ContainerStore, isJsonObject } from './store.js';
-import { ensureSwarmNetworkBridge, hostVethName, removeRootlessBridge, removeSharedPortBindings, runNetworkCommand as runHookNetworkCommand, stopRootlessNetwork } from './network-hook.js';
+import { BRIDGE_MARK, ensureSwarmNetworkBridge, hostVethName, removeInterface, removeRootlessBridge, removeSharedPortBindings, runNetworkCommand, stopRootlessNetwork } from './network-hook.js';
 import { RootlessNamespaceManager } from './rootless-namespace.js';
+import { DEFAULT_BRIDGE_ID, publicNetworkId } from './network-ids.js';
+import { builtinEndpointId } from './network-settings.js';
+import { DEFAULT_SWARM_POOLS, SWARM_LOCKED, type SwarmAddressPools } from '../swarm/state.js';
 
-type PortBinding = Readonly<{ HostIp: string; HostPort: string }>;
 type LeaseFile = Readonly<{ addresses: readonly string[] }>;
 export type SwarmTaskNetworkReservation = Readonly<{
   IPv4Address?: string;
@@ -71,6 +74,9 @@ export class NetworkManager {
   private readonly recordsDirectory: string;
   private writeQueue: Promise<void> = Promise.resolve();
   private swarmRouteFingerprint = '';
+  /** The address families for which this daemon has set rules. */
+  private readonly swarmRuleFamilies = new Set<4 | 6>();
+  private readonly startedAt = new Date().toISOString();
   private pluginClient: NetworkPluginClient | undefined;
 
   constructor(private readonly containers: ContainerStore, private readonly ipv6 = false) {
@@ -90,17 +96,24 @@ export class NetworkManager {
   }
 
   async listNetworks(): Promise<readonly Record<string, unknown>[]> {
-    const networks = await this.networkRecords();
-    const containers = await this.containers.list();
-    return networks.map((network) => networkApiObject(network, containers.filter((container) =>
-      networkAttachments(container.network, container.id).some((endpoint) => endpoint.networkId === network.id)), false));
+    return (await this.networkRecords()).map(networkApiObject);
   }
 
   async inspectNetwork(reference: string): Promise<Record<string, unknown>> {
     const network = await this.findNetwork(reference);
-    const containers = await this.containers.list();
-    return networkApiObject(network, containers.filter((container) =>
-      networkAttachments(container.network, container.id).some((endpoint) => endpoint.networkId === network.id)), true);
+    const attached = await this.attachedContainers(network);
+    const { addresses } = await this.readLeases(network.id);
+    return { ...networkApiObject(network), Containers: Object.fromEntries(attached.map((container) => [container.id, networkMember(network, container)])),
+      Status: { IPAM: poolUsage(networkIPAMPools(network), [...addresses, ...network.reservedAddresses ?? []]) } };
+  }
+
+  /** The containers that have an endpoint in the network now. A stopped container has none, although it names the network. */
+  private async attachedContainers(network: NetworkRecord): Promise<readonly StoredContainer[]> {
+    const builtin = network.id === 'host' || network.id === 'none';
+    const candidates = (builtin ? undefined : await this.containers.listForNetwork?.(network.id)) ?? await this.containers.list();
+    return candidates.filter((container) => (container.state.running || container.state.restarting) && (builtin
+      ? container.network.mode === network.id
+      : networkAttachments(container.network, container.id).some((endpoint) => endpoint.networkId === network.id)));
   }
 
   async occupiedAddresses(reference: string): Promise<readonly string[]> {
@@ -145,6 +158,7 @@ export class NetworkManager {
     value: unknown,
     swarmState: 'active' | 'inactive' | 'locked' = 'inactive',
     swarmDataPathPort = 4789,
+    swarmPools = DEFAULT_SWARM_POOLS,
   ): Promise<Readonly<{ Id: string; Warning: string }>> {
     if (!isJsonObject(value)) {throw new ImageEngineError(400, 'Network configuration must be a JSON object');}
     const name = stringValue(value, 'Name');
@@ -219,7 +233,7 @@ export class NetworkManager {
       networkScope = requestedScope ?? (driverScope === 'global' ? 'swarm' : 'local');
     }
     if (networkScope === 'swarm') {
-      if (swarmState === 'locked') {throw new ImageEngineError(503, 'Swarm manager is locked; use POST /swarm/unlock');}
+      if (swarmState === 'locked') {throw new ImageEngineError(503, SWARM_LOCKED);}
       if (swarmState !== 'active') {throw new ImageEngineError(403, 'A swarm-scoped network requires an active swarm');}
     }
     const inherited = configFromName
@@ -241,8 +255,8 @@ export class NetworkManager {
     if (driver === 'overlay' && (!enableIPv4 || enableIPv6)) {
       throw new ImageEngineError(501, 'Overlay networks currently require IPv4-only addressing');
     }
-    if (driver === 'overlay' && (process.getuid?.() ?? 0) !== 0) {
-      throw new ImageEngineError(501, 'Overlay networks require a rootful daemon');
+    if (ingress && isRootless()) {
+      throw new ImageEngineError(501, 'Ingress networks require a rootful daemon');
     }
     const requestedOptions = stringRecord(value.Options);
     if (driver === 'overlay' && /^(?:true|1)$/i.test(requestedOptions.encrypted ?? '')) {
@@ -283,11 +297,11 @@ export class NetworkManager {
       if (!enableIPv6 && configuredPools.some((pool) => pool.family === 6)) {
         throw new ImageEngineError(400, 'IPAM IPv6 subnet requires EnableIPv6');
       }
-      const id = randomUUID().replaceAll('-', '');
+      const id = randomBytes(32).toString('hex');
       const activeNetworks = networks.filter((network) => !network.configOnly);
       const pools = [...configuredPools];
       if (!configOnly && enableIPv4 && !pools.some((pool) => pool.family === 4)) {
-        const automatic = chooseSubnet(activeNetworks);
+        const automatic = driver === 'overlay' ? chooseSwarmSubnet(activeNetworks, swarmPools, ingress) : chooseSubnet(activeNetworks);
         pools.push({ family: 4, subnet: automatic.subnet, gateway: automatic.gateway, prefixLength: automatic.prefixLength, auxiliaryAddresses: {} });
       }
       if (!configOnly && enableIPv6 && !pools.some((pool) => pool.family === 6)) {
@@ -296,17 +310,14 @@ export class NetworkManager {
       }
       for (let index = 0; index < pools.length; index += 1) {
         const pool = pools[index]!;
-        if (!configOnly && (process.getuid?.() ?? 0) !== 0 && ipamPoolsOverlap(pool, {
-          family: pool.family, subnet: pool.family === 4 ? '10.0.2.0/24' : 'fd00::/64',
-          gateway: '', prefixLength: pool.family === 4 ? 24 : 64, auxiliaryAddresses: {},
-        })) {
+        if (!configOnly && isRootless() && ipamPoolsOverlap(pool, ROOTLESS_TRANSPORT[pool.family])) {
           throw new ImageEngineError(409, 'IPAM subnet overlaps the rootless network transport');
         }
         if (pools.slice(index + 1).some((other) => ipamPoolsOverlap(pool, other))) {
           throw new ImageEngineError(400, 'IPAM pools on the same network cannot overlap');
         }
         if (!configOnly && activeNetworks.some((network) => networkIPAMPools(network).some((other) => ipamPoolsOverlap(pool, other)))) {
-          throw new ImageEngineError(409, 'IPAM subnet overlaps an existing network');
+          throw new ImageEngineError(403, 'invalid pool request: Pool overlaps with other one on this address space');
         }
       }
       const subnet = pools.find((pool) => pool.family === 4);
@@ -337,7 +348,8 @@ export class NetworkManager {
         scope: configOnly ? 'local' : networkScope,
         connectivityScope: configOnly ? 'local' : connectivityScope,
         ipamDriver: configFrom?.ipamDriver ?? requestedIpamDriver,
-        ipamOptions: configFrom?.ipamOptions ?? stringRecord(requestedIpam.Options),
+        ...(configFrom?.ipamOptions ? { ipamOptions: configFrom.ipamOptions }
+          : isJsonObject(requestedIpam.Options) ? { ipamOptions: stringRecord(requestedIpam.Options) } : {}),
         ipamPools: pools,
         subnet: subnet?.subnet ?? '',
         gateway: subnet?.gateway ?? '',
@@ -440,7 +452,7 @@ export class NetworkManager {
       scope: 'swarm',
       connectivityScope: driver === 'overlay' ? 'global' : 'local',
       ipamDriver: stringValue(ipam, 'Driver') ?? 'default',
-      ipamOptions: stringRecord(ipam.Options),
+      ...(isJsonObject(ipam.Options) ? { ipamOptions: stringRecord(ipam.Options) } : {}),
       ipamPools: pools,
       subnet: subnet?.subnet ?? '',
       gateway: subnet?.gateway ?? '',
@@ -501,15 +513,15 @@ export class NetworkManager {
       if (networks.some((network) => network.name === name)) {throw new ImageEngineError(409, 'Swarm network name conflicts with a local network: ' + name);}
       await this.writeNetwork(record);
     });
-    await this.syncSwarmNetworkRoutes(importedNetwork);
+    await this.syncSwarmNetworkRoutes();
   }
 
   private async syncOverlayPeers(network: NetworkRecord, peers: readonly SwarmNetworkPeer[]): Promise<void> {
-    if (network.driver !== 'overlay' || network.vxlanId === undefined) {return;}
+    if (network.driver !== 'overlay' || network.vxlanId === undefined || isRootless()) {return;}
     const vxlanName = overlayVxlanInterfaceName(network.id);
-    const interfaceState = await runNetworkCommand('ip', ['link', 'show', 'dev', vxlanName]);
+    const interfaceState = await runNetworkCommand('ip', ['link', 'show', 'dev', vxlanName], true);
     if (interfaceState.code !== 0) {return;}
-    const current = await runNetworkCommand('bridge', ['fdb', 'show', 'dev', vxlanName]);
+    const current = await runNetworkCommand('bridge', ['fdb', 'show', 'dev', vxlanName], true);
     const present = (address: string): boolean => current.stdout.split('\n').some((line) => line.includes('dst ' + address));
     const nextAddresses = new Set(peers.map((peer) => peer.address));
     for (const peer of network.peers ?? []) {
@@ -522,9 +534,12 @@ export class NetworkManager {
     }
   }
 
-  private async syncSwarmNetworkRoutes(_changedNetwork?: NetworkRecord): Promise<void> {
+  private async syncSwarmNetworkRoutes(): Promise<void> {
     const networks = (await this.networkRecords()).filter((network) => network.scope === 'swarm');
-    const fingerprint = JSON.stringify(networks.map((network) => ({
+    const namespace = isRootless() ? await this.rootlessNamespaces.current() : undefined;
+    // Without root the namespace exists as soon as a container uses it.
+    if (isRootless() && !namespace) {return;}
+    const fingerprint = JSON.stringify([namespace?.pid, networks.map((network) => ({
       id: network.id,
       driver: network.driver,
       bridgeName: network.bridgeName,
@@ -534,7 +549,7 @@ export class NetworkManager {
       subnet6: network.subnet6,
       ipamPools: networkIPAMPools(network),
       targets: network.routingTargets ?? [],
-    })));
+    }))]);
     if (fingerprint === this.swarmRouteFingerprint) {
       await this.syncBridgeIsolation();
       return;
@@ -542,20 +557,16 @@ export class NetworkManager {
 
     const routable = networks.filter((network) => (network.driver === 'bridge' || network.driver === 'overlay')
       && (network.routingTargets?.length ?? 0) > 0);
-    const routes = routable.flatMap((network) => network.routingTargets ?? []);
-
-    if ((process.getuid?.() ?? 0) === 0) {
-      for (const network of routable) {
-        await ensureSwarmNetworkBridge(networkRecordEndpoint(network));
-      }
-      await this.syncSwarmNetworkRules(routes, networks);
+    for (const network of routable) {
+      await ensureSwarmNetworkBridge(networkRecordEndpoint(network), namespace);
     }
+    await this.syncSwarmNetworkRules(networks, namespace?.pid);
     this.swarmRouteFingerprint = fingerprint;
     await this.syncBridgeIsolation();
   }
 
   private async syncBridgeIsolation(): Promise<void> {
-    if ((process.getuid?.() ?? 0) !== 0) {return;}
+    if (isRootless()) {return;}
     const networks = (await this.networkRecords()).filter((network) =>
       !network.configOnly && (network.driver === 'bridge' || network.driver === 'overlay') && Boolean(network.bridgeName));
     for (const family of [4, 6] as const) {
@@ -563,7 +574,7 @@ export class NetworkManager {
         .filter((network) => networkIPAMPools(network).some((pool) => pool.family === family))
         .map((network) => network.bridgeName))];
       const command = family === 4 ? 'iptables' : 'ip6tables';
-      await ensureSwarmRuleChain(command, 'filter', 'DTS-NET-ISO', 'FORWARD');
+      await runQuietly(command, ['-t', 'filter', '-N', 'DTS-NET-ISO']);
       await runQuietly(command, ['-t', 'filter', '-F', 'DTS-NET-ISO']);
       await runQuietly(command, ['-t', 'filter', '-A', 'DTS-NET-ISO', '-m', 'conntrack', '--ctstate', 'DNAT', '-j', 'RETURN']);
       for (const source of bridges) {
@@ -581,81 +592,103 @@ export class NetworkManager {
     network: NetworkRecord,
     activeIPv4: ReadonlySet<string>,
     activeIPv6: ReadonlySet<string>,
+    namespacePid?: number,
   ): Promise<void> {
     const pools = networkIPAMPools(network);
     const gateways4 = new Set(pools.filter((pool) => pool.family === 4).map((pool) => pool.gateway).filter(Boolean));
     const gateways6 = new Set(pools.filter((pool) => pool.family === 6).map((pool) => normalizeIPAMAddress(pool.gateway)).filter(Boolean));
-    const ipv4 = await runNetworkCommand('ip', ['-o', '-4', 'address', 'show', 'dev', network.bridgeName, 'scope', 'global']).catch(() => undefined);
+    const ipv4 = await runNetworkCommand(...inNetworkNamespace(namespacePid, 'ip', ['-o', '-4', 'address', 'show', 'dev', network.bridgeName, 'scope', 'global']), true).catch(() => undefined);
     for (const match of ipv4?.stdout.matchAll(/\binet\s+([0-9.]+\/\d+)/g) ?? []) {
       const cidr = match[1] ?? '';
       const address = cidr.split('/')[0] ?? '';
       if (address && !gateways4.has(address) && !activeIPv4.has(address)) {
-        await runQuietly('ip', ['address', 'del', cidr, 'dev', network.bridgeName]);
+        await runQuietly('ip', ['address', 'del', cidr, 'dev', network.bridgeName], namespacePid);
       }
     }
-    const ipv6 = await runNetworkCommand('ip', ['-o', '-6', 'address', 'show', 'dev', network.bridgeName, 'scope', 'global']).catch(() => undefined);
+    const ipv6 = await runNetworkCommand(...inNetworkNamespace(namespacePid, 'ip', ['-o', '-6', 'address', 'show', 'dev', network.bridgeName, 'scope', 'global']), true).catch(() => undefined);
     for (const match of ipv6?.stdout.matchAll(/\binet6\s+([0-9a-f:]+\/\d+)/gi) ?? []) {
       const cidr = match[1] ?? '';
       const address = cidr.split('/')[0] ?? '';
       if (address && !gateways6.has(normalizeIPAMAddress(address)) && !activeIPv6.has(normalizeIPAMAddress(address))) {
-        await runQuietly('ip', ['-6', 'address', 'del', cidr, 'dev', network.bridgeName]);
+        await runQuietly('ip', ['-6', 'address', 'del', cidr, 'dev', network.bridgeName], namespacePid);
       }
     }
     for (const address of activeIPv4) {
       if (pools.some((pool) => pool.family === 4 && isAddressInSubnet(address, pool.subnet))) {
-        await runQuietly('ip', ['address', 'replace', address + '/32', 'dev', network.bridgeName]);
+        await runQuietly('ip', ['address', 'replace', address + '/32', 'dev', network.bridgeName], namespacePid);
       }
     }
     for (const address of activeIPv6) {
       if (pools.some((pool) => pool.family === 6 && isAddressInSubnet(address, pool.subnet))) {
-        await runQuietly('ip', ['-6', 'address', 'replace', address + '/128', 'dev', network.bridgeName]);
+        await runQuietly('ip', ['-6', 'address', 'replace', address + '/128', 'dev', network.bridgeName], namespacePid);
       }
     }
   }
 
-  private async syncSwarmNetworkRules(
-    routes: readonly SwarmNetworkRoutingTarget[],
-    networks: readonly NetworkRecord[],
-  ): Promise<void> {
-    const allowedBackends = new Map<number, Set<string>>([[4, new Set()], [6, new Set()]]);
-    const rules = new Map<number, string[][]>([[4, []], [6, []]]);
-    for (const target of routes) {
-      const backends = [...new Set(target.backends ?? [])];
-      if (target.virtualIP) {
-        const family = isIP(target.virtualIP) as 4 | 6;
-        if (family !== 4 && family !== 6) {continue;}
-        const matching = backends.filter((address) => isIP(address) === family);
-        for (const backend of matching) {allowedBackends.get(family)!.add(backend);}
-        appendSwarmDnatRules(rules.get(family)!, ['-d', target.virtualIP], matching);
-      }
-      if (target.publishedPort && target.targetPort && target.protocol) {
-        const protocol = target.protocol.toLowerCase();
-        if (protocol !== 'tcp' && protocol !== 'udp' && protocol !== 'sctp') {continue;}
+  /** Spreads the connections to virtual addresses and published ports of services over their tasks. */
+  private async syncSwarmNetworkRules(networks: readonly NetworkRecord[], namespacePid?: number): Promise<void> {
+    const services: Record<4 | 6, string[][]> = { 4: [], 6: [] };
+    const replies: Record<4 | 6, string[][]> = { 4: [], 6: [] };
+    const backendsOfFamily: Record<4 | 6, Set<string>> = { 4: new Set(), 6: new Set() };
+    for (const network of networks) {
+      const pools = networkIPAMPools(network);
+      const local = new Set((await this.containers.listForNetwork?.(network.id) ?? await this.containers.list())
+        .flatMap((container) => networkAttachments(container.network, container.id))
+        .filter((endpoint) => endpoint.networkId === network.id)
+        .flatMap(endpointIPAMAddresses));
+      for (const target of network.routingTargets ?? []) {
+        const protocol = target.protocol?.toLowerCase() ?? '';
+        const published = target.publishedPort && target.targetPort && ['tcp', 'udp', 'sctp'].includes(protocol);
         for (const family of [4, 6] as const) {
-          const matching = backends.filter((address) => isIP(address) === family);
-          for (const backend of matching) {allowedBackends.get(family)!.add(backend);}
-          appendSwarmDnatRules(rules.get(family)!, ['-m', 'addrtype', '--dst-type', 'LOCAL', '-p', protocol, '--dport', String(target.publishedPort)], matching, target.targetPort);
+          const backends = [...new Set(target.backends ?? [])].filter((address) => isIP(address) === family);
+          for (const backend of backends) {backendsOfFamily[family].add(backend);}
+          const subnets = pools.filter((pool) => pool.family === family).map((pool) => pool.subnet);
+          if (target.virtualIP && isIP(target.virtualIP) === family) {
+            // Only the containers of a network reach its virtual addresses.
+            for (const subnet of subnets) {appendSwarmDnatRules(services[family], ['-s', subnet, '-d', target.virtualIP], backends);}
+          }
+          // Without root the daemon itself listens on published ports.
+          if (published && namespacePid === undefined) {
+            appendSwarmDnatRules(services[family], ['-p', protocol, '-m', 'addrtype', '--dst-type', 'LOCAL', '-m', protocol, '--dport', String(target.publishedPort)],
+              backends, target.targetPort);
+          }
+          // Containers on one bridge answer each other directly, past the translation of the address. The bridge must ask in their place.
+          for (const backend of backends.filter((address) => local.has(address))) {
+            for (const subnet of subnets) {
+              replies[family].push(['-s', subnet, '-d', backend, '-o', network.bridgeName, '-m', 'conntrack', '--ctstate', 'DNAT', '-j', 'MASQUERADE']);
+            }
+          }
         }
       }
     }
     for (const family of [4, 6] as const) {
+      if (!networks.some((network) => networkIPAMPools(network).some((pool) => pool.family === family)) && !this.swarmRuleFamilies.has(family)) {continue;}
+      this.swarmRuleFamilies.add(family);
       const command = family === 4 ? 'iptables' : 'ip6tables';
-      await ensureSwarmRuleChain(command, 'nat', 'DTS-SWARM-SVC', 'PREROUTING');
-      await ensureSwarmRuleChain(command, 'nat', 'DTS-SWARM-SVC', 'OUTPUT');
-      await ensureSwarmRuleChain(command, 'filter', 'DTS-SWARM-FWD', 'FORWARD');
-      await runQuietly(command, ['-t', 'nat', '-F', 'DTS-SWARM-SVC']);
-      await runQuietly(command, ['-t', 'filter', '-F', 'DTS-SWARM-FWD']);
-      for (const args of rules.get(family) ?? []) {
-        await runQuietly(command, ['-t', 'nat', '-A', 'DTS-SWARM-SVC', ...args]);
-      }
-      for (const backend of allowedBackends.get(family) ?? []) {
-        await runQuietly(command, ['-t', 'filter', '-A', 'DTS-SWARM-FWD', '-d', backend, '-j', 'ACCEPT']);
+      const forward = [...backendsOfFamily[family]].flatMap((backend) => [
+        ['-d', backend, '-m', 'conntrack', '--ctstate', 'DNAT', '-j', 'ACCEPT'],
+        ['-s', backend, '-m', 'conntrack', '--ctstate', 'DNAT', '--ctdir', 'REPLY', '-j', 'ACCEPT'],
+      ]);
+      const table = (name: string, chains: Readonly<Record<string, readonly (readonly string[])[]>>): string => ['*' + name,
+        ...Object.keys(chains).map((chain) => ':' + chain + ' - [0:0]'),
+        ...Object.entries(chains).flatMap(([chain, rules]) => [...new Set(rules.map((rule) => ['-A', chain, ...rule].join(' ')))]),
+        'COMMIT', ''].join('\n');
+      try {
+        // All rules change at once, so that no new connection meets a missing one.
+        await runNetworkCommand(...inNetworkNamespace(namespacePid, command + '-restore', ['-w', '--noflush']), false,
+          table('nat', { 'DTS-SWARM-SVC': services[family], 'DTS-SWARM-MASQ': replies[family] }) + table('filter', { 'DTS-SWARM-FWD': forward }));
+        for (const [name, chain, parent] of [['nat', 'DTS-SWARM-SVC', 'PREROUTING'], ['nat', 'DTS-SWARM-SVC', 'OUTPUT'],
+          ['nat', 'DTS-SWARM-MASQ', 'POSTROUTING'], ['filter', 'DTS-SWARM-FWD', 'FORWARD']] as const) {
+          await ensureRuleChainJump(command, name, chain, parent, namespacePid);
+        }
+      } catch (error) {
+        console.error('Swarm services have no virtual IPv' + family + ' addresses:', error instanceof Error ? error.message : String(error));
       }
     }
     for (const network of networks) {
-      const desired4 = new Set((network.routingTargets ?? []).flatMap((target) => target.virtualIP && isIP(target.virtualIP) === 4 ? [target.virtualIP] : []));
-      const desired6 = new Set((network.routingTargets ?? []).flatMap((target) => target.virtualIP && isIP(target.virtualIP) === 6 ? [target.virtualIP] : []));
-      await this.syncSwarmNetworkAddresses(network, desired4, desired6);
+      const addresses = (network.routingTargets ?? []).flatMap((target) => target.virtualIP ? [target.virtualIP] : []);
+      await this.syncSwarmNetworkAddresses(network, new Set(addresses.filter((address) => isIP(address) === 4)),
+        new Set(addresses.filter((address) => isIP(address) === 6)), namespacePid);
     }
   }
 
@@ -663,14 +696,16 @@ export class NetworkManager {
     await this.withWriteLock(async () => {
       const network = await this.findNetwork(reference);
       if (network.name === 'bridge' || network.name === 'host' || network.name === 'none') {
-        throw new ImageEngineError(403, 'Predefined networks cannot be removed');
+        throw new ImageEngineError(403, network.name + ' is a pre-defined network and cannot be removed');
       }
       if (network.configOnly && (await this.networkRecords()).some((item) => item.configFrom === network.name)) {
         throw new ImageEngineError(409, 'Configuration network is in use: ' + network.name);
       }
-      if ((await this.containers.list()).some((container) =>
-        networkAttachments(container.network, container.id).some((endpoint) => endpoint.networkId === network.id))) {
-        throw new ImageEngineError(409, 'network ' + network.name + ' has active endpoints');
+      // A stopped container does not hold its network. It fails to start until it is connected to another one.
+      const active = await this.attachedContainers(network);
+      if (active.length > 0) {
+        throw new ImageEngineError(403, 'error while removing network: network ' + network.name + ' has active endpoints ('
+          + active.map((container) => 'name:' + JSON.stringify(container.name) + ' id:' + JSON.stringify(container.id.slice(0, 12))).join(', ') + ')');
       }
       if (!network.configOnly && network.driver !== 'bridge' && network.driver !== 'overlay') {
         await this.requirePluginClient().callForCapability(network.driver, 'networkdriver', 'NetworkDriver.DeleteNetwork', {
@@ -679,9 +714,9 @@ export class NetworkManager {
       }
       await rm(this.recordPath(network.id), { force: true });
       await rm(join(this.recordsDirectory, network.id + '.leases.json'), { force: true });
-      if ((process.getuid?.() ?? 0) !== 0 && network.driver === 'bridge') {
+      if (isRootless() && (network.driver === 'bridge' || network.driver === 'overlay')) {
         const namespace = await this.rootlessNamespaces.current();
-        if (namespace) {await removeRootlessBridge(networkRecordEndpoint(network), namespace.pid);}
+        if (namespace) {await removeRootlessBridge(networkRecordEndpoint(network), namespace);}
         return;
       }
       for (const target of network.routingTargets ?? []) {
@@ -707,7 +742,10 @@ export class NetworkManager {
       if (network.driver === 'overlay') {
         await runQuietly('ip', ['link', 'del', overlayVxlanInterfaceName(network.id)]);
         await runQuietly('ip', ['link', 'del', network.bridgeName]);
-      } else if (network.driver === 'bridge') {await runQuietly('ip', ['link', 'del', network.bridgeName]);}
+      } else if (network.driver === 'bridge') {
+        const generated = network.options['com.docker.network.bridge.name'] === undefined;
+        if (generated || await isMarkedBridge(network.bridgeName)) {await runQuietly('ip', ['link', 'del', network.bridgeName]);}
+      }
     });
     await this.syncSwarmNetworkRoutes();
   }
@@ -716,8 +754,7 @@ export class NetworkManager {
     const network = await this.findNetwork(reference);
     if (network.ingress) {return true;}
     if (network.configOnly && (await this.networkRecords()).some((item) => item.configFrom === network.name)) {return true;}
-    return (await this.containers.list()).some((container) =>
-      networkAttachments(container.network, container.id).some((endpoint) => endpoint.networkId === network.id));
+    return (await this.attachedContainers(network)).length > 0;
   }
 
   async usesDriver(driver: string): Promise<boolean> {
@@ -759,9 +796,9 @@ export class NetworkManager {
     const network = await this.findNetwork(reference);
     if (network.configOnly) {throw new ImageEngineError(403, 'Cannot create an endpoint on a configuration-only network');}
     if (!isJsonObject(config)) {throw new ImageEngineError(400, 'EndpointConfig must be a JSON object');}
-    const rootless = (process.getuid?.() ?? 0) !== 0;
-    if (rootless && network.driver !== 'bridge') {
-      throw new ImageEngineError(501, 'This network driver requires a rootful daemon');
+    const rootless = isRootless();
+    if (rootless && network.driver !== 'bridge' && network.driver !== 'overlay') {
+      throw new ImageEngineError(501, 'Network driver plugins require a rootful daemon');
     }
     if (network.driver !== 'bridge' && network.driver !== 'overlay' && !this.pluginClient) {
       throw new ImageEngineError(501, 'Network driver plugins are not available');
@@ -777,6 +814,7 @@ export class NetworkManager {
     const requestedAddress6 = stringValue(ipamConfig, 'IPv6Address') ?? '';
     if (requestedAddress && !network.enableIPv4) {throw new ImageEngineError(400, 'EndpointConfig IPv4Address requires an IPv4-enabled network');}
     if (requestedAddress6 && !network.enableIPv6) {throw new ImageEngineError(400, 'EndpointConfig IPv6Address requires an IPv6-enabled network');}
+    const driverOptions = stringRecord(config.DriverOpts);
     const requestedMacAddress = stringValue(config, 'MacAddress') ?? '';
     if (requestedMacAddress && !/^(?:[0-9a-f]{2}:){5}[0-9a-f]{2}$/i.test(requestedMacAddress)) {
       throw new ImageEngineError(400, 'EndpointConfig.MacAddress must be a six-byte MAC address');
@@ -805,8 +843,8 @@ export class NetworkManager {
         if (!currentAddresses.includes(address)) {occupied.delete(address);}
       }
       const occupiedBeforeAllocation = new Set(occupied);
-      const ipv4Addresses = allocateAddressesFromPools(ipv4Pools, requestedAddress, occupied, 4, reservedIPv4);
-      const ipv6Addresses = allocateAddressesFromPools(ipv6Pools, requestedAddress6, occupied, 6, reservedIPv6);
+      const ipv4Addresses = allocateAddressesFromPools(ipv4Pools, requestedAddress, occupied, 4, network.name, reservedIPv4);
+      const ipv6Addresses = allocateAddressesFromPools(ipv6Pools, requestedAddress6, occupied, 6, network.name, reservedIPv6);
       const ipamAddresses: ContainerNetworkIPAMAddress[] = [...ipv4Addresses, ...ipv6Addresses];
       const primaryIPv4 = ipv4Addresses.find((assigned) => requestedAddress && assigned.address === normalizeIPAMAddress(requestedAddress)) ?? ipv4Addresses[0];
       const primaryIPv6 = ipv6Addresses.find((assigned) => requestedAddress6 && assigned.address === normalizeIPAMAddress(requestedAddress6)) ?? ipv6Addresses[0];
@@ -816,7 +854,7 @@ export class NetworkManager {
       await this.writeLeases(network.id, { addresses: [...occupied] });
       const macAddress = requestedMacAddress || (address ? macAddressFromIPv4(address) : macAddressFromIPv6(address6));
       const endpoint: ContainerNetworkEndpoint = {
-        endpointId: randomUUID().replaceAll('-', ''),
+        endpointId: randomBytes(32).toString('hex'),
         interfaceName,
         ...(network.driver === 'overlay' ? {
           driver: 'overlay',
@@ -844,9 +882,10 @@ export class NetworkManager {
         ipamAddresses,
         rootless,
         ports: {},
+        ...(isJsonObject(config.DriverOpts) ? { driverOptions } : {}),
+        ...(isJsonObject(config.IPAMConfig) ? { ipamConfig: config.IPAMConfig } : {}),
       };
       if (builtinDriver) {return endpoint;}
-      const driverOptions = stringRecord(config.DriverOpts);
       try {
         const response = await pluginClient!.callForCapability(network.driver, 'networkdriver', 'NetworkDriver.CreateEndpoint', {
           NetworkID: network.id,
@@ -910,19 +949,8 @@ export class NetworkManager {
       if (endpointNames.length > 0) {throw new ImageEngineError(400, 'Network endpoints cannot be configured with disabled networking');}
       return emptyNetwork('none');
     }
-    if (requested.startsWith('container:')) {
-      if (endpointNames.length > 0) {throw new ImageEngineError(400, 'Network endpoints cannot be configured with a shared container network namespace');}
-      const other = await this.containers.get(requested.slice('container:'.length));
-      if (!other.state.running || other.state.pid < 1) {
-        throw new ImageEngineError(400, 'The target container must be running to share its network namespace');
-      }
-      return {
-        ...other.network,
-        mode: 'container',
-        namespacePath: '/proc/' + other.state.pid + '/ns/net',
-        ports: {},
-      };
-    }
+    // The network of the other container is looked up at each start.
+    if (requested.startsWith('container:')) {return emptyNetwork('container');}
     const endpointReferences = endpointNames.length > 0 ? [...endpointNames] : [requested === 'bridge' || requested === 'default' ? 'bridge' : requested];
     if (requested !== 'bridge' && requested !== 'default' && !endpointReferences.includes(requested)) {
       endpointReferences.unshift(requested);
@@ -939,7 +967,7 @@ export class NetworkManager {
     }));
     configs.sort((left, right) => endpointGatewayPriority(right.config) - endpointGatewayPriority(left.config)
       || (left.reference < right.reference ? -1 : left.reference > right.reference ? 1 : 0));
-    const rootless = (process.getuid?.() ?? 0) !== 0;
+    const rootless = isRootless();
     for (const endpoint of configs) {
       const record = await this.findNetwork(endpoint.reference);
       if (record.configOnly) {throw new ImageEngineError(403, 'Cannot create an endpoint on a configuration-only network');}
@@ -949,8 +977,6 @@ export class NetworkManager {
       if (record.driver !== 'bridge' && record.driver !== 'overlay') {
         if (rootless) {throw new ImageEngineError(501, 'Network driver plugins require a rootful daemon');}
         if (!this.pluginClient) {throw new ImageEngineError(501, 'Network driver plugins are not available');}
-      } else if (rootless && record.driver !== 'bridge') {
-        throw new ImageEngineError(501, 'This network driver requires a rootful daemon');
       }
     }
     const portBindings = await normalizePortBindings(config, hostConfig);
@@ -996,6 +1022,7 @@ export class NetworkManager {
       ...(primary.vxlanPort !== undefined ? { vxlanPort: primary.vxlanPort } : {}),
       ...(primary.pluginSocketPath ? { pluginSocketPath: primary.pluginSocketPath } : {}),
       ...(primary.driverOptions ? { driverOptions: primary.driverOptions } : {}),
+      ...(primary.ipamConfig ? { ipamConfig: primary.ipamConfig } : {}),
       bridgeName: primary.bridgeName,
       subnet: primary.subnet,
       ...(primary.ipv6Subnet !== undefined ? { ipv6Subnet: primary.ipv6Subnet } : {}),
@@ -1045,9 +1072,7 @@ export class NetworkManager {
         const namespace = container.network.rootlessNamespace;
         for (const endpoint of networkAttachments(container.network, id)) {
           await removeSharedPortBindings(endpoint, namespace, pidPath).catch(() => undefined);
-          await runHookNetworkCommand('nsenter', [
-            '--target', String(namespace.pid), '--net', 'ip', 'link', 'del', hostVethName(id, endpoint.interfaceName),
-          ], true).catch(() => undefined);
+          await removeInterface(hostVethName(id, endpoint.interfaceName), namespace.pid).catch(() => undefined);
         }
         return;
       }
@@ -1056,13 +1081,13 @@ export class NetworkManager {
     }
     for (const endpoint of networkAttachments(container.network, id)) {
       if (endpoint.driver && endpoint.driver !== 'bridge' && endpoint.driver !== 'overlay') {continue;}
-      await runQuietly('ip', ['link', 'del', hostVethName(id, endpoint.interfaceName)]);
+      await removeInterface(hostVethName(id, endpoint.interfaceName));
       await removePortBindings(endpoint);
     }
   }
 
   private async readLeases(networkId: string): Promise<LeaseFile> {
-    const path = networkId === 'docker-typescript-bridge' ? this.leasePath : join(this.recordsDirectory, networkId + '.leases.json');
+    const path = networkId === DEFAULT_BRIDGE_ID ? this.leasePath : join(this.recordsDirectory, networkId + '.leases.json');
     try {
       const parsed: unknown = JSON.parse(await readFile(path, 'utf8')) as unknown;
       if (isJsonObject(parsed) && Array.isArray(parsed.addresses)
@@ -1076,7 +1101,7 @@ export class NetworkManager {
   }
 
   private async writeLeases(networkId: string, value: LeaseFile): Promise<void> {
-    const path = networkId === 'docker-typescript-bridge' ? this.leasePath : join(this.recordsDirectory, networkId + '.leases.json');
+    const path = networkId === DEFAULT_BRIDGE_ID ? this.leasePath : join(this.recordsDirectory, networkId + '.leases.json');
     await mkdir(dirname(path), { recursive: true, mode: 0o700 });
     const temporaryPath = path + '.tmp-' + process.pid + '-' + randomUUID();
     try {
@@ -1088,7 +1113,7 @@ export class NetworkManager {
   }
 
   private async networkRecords(): Promise<readonly NetworkRecord[]> {
-    const records: NetworkRecord[] = [...builtinNetworks(this.ipv6)];
+    const records: NetworkRecord[] = [...builtinNetworks(this.ipv6, this.startedAt)];
     let entries;
     try {entries = await readdir(this.recordsDirectory, { withFileTypes: true });}
     catch (error) {if (isMissingFile(error)) {return records;} throw error;}
@@ -1100,12 +1125,24 @@ export class NetworkManager {
     return records.sort((left, right) => left.name.localeCompare(right.name));
   }
 
+  /** Returns the endpoints of a container in networks that were removed. */
+  async missingEndpoints(container: StoredContainer): Promise<readonly ContainerNetworkEndpoint[]> {
+    if (container.network.mode !== 'bridge') {return [];}
+    const known = new Set((await this.networkRecords()).map((network) => network.id));
+    return networkAttachments(container.network, container.id)
+      .filter((endpoint) => endpoint.networkName !== 'bridge' && !known.has(endpoint.networkId));
+  }
+
   private async findNetwork(reference: string): Promise<NetworkRecord> {
     const networks = await this.networkRecords();
-    const matches = networks.filter((network) => network.name === reference || network.id === reference
-      || network.id.startsWith(reference));
+    const exact = networks.find((network) => network.id === reference || publicNetworkId(network.id) === reference)
+      ?? networks.find((network) => network.name === reference);
+    if (exact) {return exact;}
+    const matches = reference ? networks.filter((network) => publicNetworkId(network.id).startsWith(reference)) : [];
     if (matches.length === 1) {return matches[0]!;}
-    if (matches.length > 1) {throw new ImageEngineError(409, 'Network identifier is ambiguous: ' + reference);}
+    if (matches.length > 1) {
+      throw new ImageEngineError(400, 'network ' + reference + ' is ambiguous (' + matches.length + ' matches found based on ID prefix)');
+    }
     throw new ImageEngineError(404, 'network ' + reference + ' not found');
   }
 
@@ -1140,67 +1177,12 @@ export class NetworkManager {
   }
 }
 
-async function normalizePortBindings(config: JsonObject, hostConfig: JsonObject): Promise<Readonly<Record<string, readonly PortBinding[]>>> {
-  const requested = asObject(hostConfig.PortBindings);
-  const exposed = asObject(config.ExposedPorts);
-  const publishAll = booleanValue(hostConfig, 'PublishAllPorts', false);
-  const result: Record<string, readonly PortBinding[]> = {};
-  for (const [containerPort, rawBindings] of Object.entries(requested)) {
-    const bindings = Array.isArray(rawBindings) ? rawBindings : [];
-    result[containerPort] = await Promise.all(bindings.map(async (raw) => {
-      const entry = asObject(raw);
-      const hostIp = stringValue(entry, 'HostIp') || '0.0.0.0';
-      const requestedPort = stringValue(entry, 'HostPort') || '';
-      const hostPort = !requestedPort || requestedPort === '0' ? String(await reserveEphemeralPort(hostIp)) : requestedPort;
-      validatePort(containerPort, hostIp, hostPort);
-      if ((process.getuid?.() ?? 0) !== 0 && containerPort.endsWith('/sctp')) {
-        throw new ImageEngineError(400, 'Rootless port publishing supports TCP and UDP');
-      }
-      return { HostIp: hostIp, HostPort: hostPort };
-    }));
-  }
-  if (publishAll) {
-    for (const containerPort of Object.keys(exposed)) {
-      if (result[containerPort]) {continue;}
-      const hostPort = String(await reserveEphemeralPort('0.0.0.0'));
-      result[containerPort] = [{ HostIp: '0.0.0.0', HostPort: hostPort }];
-    }
-  }
-  return result;
-}
-
-function reserveEphemeralPort(host: string): Promise<number> {
-  return new Promise((resolvePort, reject) => {
-    const server = createServer();
-    server.once('error', reject);
-    server.listen(0, host, () => {
-      const address = server.address();
-      if (!address || typeof address === 'string') {
-        server.close();
-        reject(new ImageEngineError(500, 'Could not allocate an ephemeral host port'));
-        return;
-      }
-      const port = address.port;
-      server.close((error) => error ? reject(error) : resolvePort(port));
-    });
-  });
-}
-
-function validatePort(containerPort: string, hostIp: string, hostPort: string): void {
-  const port = Number(hostPort);
-  if (!/^\d+\/(tcp|udp|sctp)$/.test(containerPort) || !Number.isInteger(port) || port < 1 || port > 65535) {
-    throw new ImageEngineError(400, 'Port bindings must use a valid container port and host port');
-  }
-  if (hostIp !== '0.0.0.0' && hostIp !== '::' && !isIpAddress(hostIp)) {
-    throw new ImageEngineError(400, 'HostIp must be an IPv4 or IPv6 address');
-  }
-}
-
 function allocateAddressesFromPools(
   pools: readonly NetworkIPAMPool[],
   requested: string,
   occupied: Set<string>,
   family: 4 | 6,
+  networkName: string,
   reservedAddresses: readonly string[] = [],
 ): ContainerNetworkIPAMAddress[] {
   if (requested && isIP(requested) !== family) {
@@ -1208,7 +1190,8 @@ function allocateAddressesFromPools(
   }
   const normalizedRequested = requested ? normalizeIPAMAddress(requested) : '';
   if (normalizedRequested && !pools.some((pool) => isAddressInSubnet(normalizedRequested, pool.subnet))) {
-    throw new ImageEngineError(400, 'Requested IPv' + family + ' address must be inside a network subnet');
+    throw new ImageEngineError(400, 'invalid config for network ' + networkName
+      + ': invalid endpoint settings:\nno configured subnet contains IP address ' + requested);
   }
   const preferred = [...new Set([normalizedRequested, ...reservedAddresses.map(normalizeIPAMAddress)].filter(Boolean))];
   return pools.map((pool) => {
@@ -1443,6 +1426,28 @@ function chooseSubnet(networks: readonly NetworkRecord[]): Readonly<{ subnet: st
   throw new ImageEngineError(507, 'No automatic bridge subnet is available');
 }
 
+/** The networks that connect a rootless container to the outside. */
+const ROOTLESS_TRANSPORT = {
+  4: { family: 4, subnet: '10.0.2.0/24', gateway: '', prefixLength: 24, auxiliaryAddresses: {} },
+  6: { family: 6, subnet: 'fd00::/64', gateway: '', prefixLength: 64, auxiliaryAddresses: {} },
+} as const;
+
+/** All nodes use the network, so its addresses come from the pools of the swarm. The first subnet is for the ingress network. */
+function chooseSwarmSubnet(networks: readonly NetworkRecord[], { pools, prefixLength }: SwarmAddressPools, ingress: boolean): ReturnType<typeof parseSubnet> {
+  const occupied = [...networks.flatMap(networkIPAMPools).filter((pool) => pool.family === 4), ...(isRootless() ? [ROOTLESS_TRANSPORT[4]] : [])];
+  let isFirst = true;
+  for (const pool of pools.filter((value) => isIP(value.split('/')[0]!) === 4)) {
+    const { networkAddress, prefixLength: poolLength } = parseSubnet(pool);
+    for (let index = 0; index < 2 ** (prefixLength - poolLength); index += 1) {
+      const candidate = parseSubnet(numberToIp(ipToNumber(networkAddress) + index * 2 ** (32 - prefixLength)) + '/' + prefixLength);
+      const reserved = isFirst && !ingress;
+      isFirst = false;
+      if (!reserved && !occupied.some((other) => ipamPoolsOverlap(other, { ...ROOTLESS_TRANSPORT[4], ...candidate }))) {return candidate;}
+    }
+  }
+  throw new ImageEngineError(400, 'rpc error: code = InvalidArgument desc = could not find an available, non-overlapping IPv4 address pool among the defaults to assign to the network');
+}
+
 function chooseSubnet6(networks: readonly NetworkRecord[], networkId: string): ReturnType<typeof parseSubnet6> {
   const baseId = BigInt('0x' + networkId.slice(0, 10));
   const idMask = (1n << 40n) - 1n;
@@ -1601,27 +1606,28 @@ function numberToIp(value: number): string {
 /** Address of the host side of the default bridge, which `host-gateway` stands for. */
 export const DEFAULT_BRIDGE_GATEWAY = '172.31.0.1';
 
-function builtinNetworks(ipv6Enabled: boolean): readonly NetworkRecord[] {
-  const createdAt = '0001-01-01T00:00:00Z';
+function builtinNetworks(ipv6Enabled: boolean, createdAt: string): readonly NetworkRecord[] {
   const bridgeSubnet = parseSubnet('172.31.0.0/16', DEFAULT_BRIDGE_GATEWAY);
   const bridgeSubnet6 = ipv6Enabled
     ? parseSubnet6('fd00:dead:beef::/64')
     : undefined;
   return [
     {
-      id: 'docker-typescript-bridge', name: 'bridge', createdAt, driver: 'bridge', subnet: bridgeSubnet.subnet,
+      id: DEFAULT_BRIDGE_ID, name: 'bridge', createdAt, driver: 'bridge', subnet: bridgeSubnet.subnet,
       ...(bridgeSubnet6 ? { subnet6: bridgeSubnet6.subnet, gateway6: bridgeSubnet6.gateway, prefixLength6: bridgeSubnet6.prefixLength } : {}),
       gateway: bridgeSubnet.gateway, prefixLength: bridgeSubnet.prefixLength, bridgeName: 'dtsbr0', internal: false,
       enableIPv4: true, enableIPv6: Boolean(bridgeSubnet6), attachable: false, ingress: false, configOnly: false,
-      labels: {}, options: { 'com.docker.network.bridge.default_bridge': 'true', 'com.docker.network.bridge.name': 'dtsbr0' },
+      labels: {}, options: { 'com.docker.network.bridge.default_bridge': 'true', 'com.docker.network.bridge.enable_icc': 'true',
+        'com.docker.network.bridge.enable_ip_masquerade': 'true', 'com.docker.network.bridge.host_binding_ipv4': '0.0.0.0',
+        'com.docker.network.bridge.name': 'dtsbr0', 'com.docker.network.driver.mtu': '1500' },
     },
     {
       id: 'host', name: 'host', createdAt, driver: 'host', subnet: '', gateway: '', prefixLength: 0, bridgeName: '',
-      internal: false, enableIPv4: false, enableIPv6: false, attachable: false, ingress: false, configOnly: false, labels: {}, options: {},
+      internal: false, enableIPv4: true, enableIPv6: false, attachable: false, ingress: false, configOnly: false, labels: {}, options: {},
     },
     {
       id: 'none', name: 'none', createdAt, driver: 'null', subnet: '', gateway: '', prefixLength: 0, bridgeName: '',
-      internal: false, enableIPv4: false, enableIPv6: false, attachable: false, ingress: false, configOnly: false, labels: {}, options: {},
+      internal: false, enableIPv4: true, enableIPv6: false, attachable: false, ingress: false, configOnly: false, labels: {}, options: {},
     },
   ];
 }
@@ -1633,10 +1639,11 @@ function chooseVxlanId(networks: readonly NetworkRecord[], id: string): number {
   return candidate;
 }
 
-function networkApiObject(network: NetworkRecord, attached: readonly StoredContainer[], includeContainers: boolean): Record<string, unknown> {
-  const api: Record<string, unknown> = {
+function networkApiObject(network: NetworkRecord): Record<string, unknown> {
+  const pools = networkIPAMPools(network);
+  return {
     Name: network.name,
-    Id: network.id,
+    Id: publicNetworkId(network.id),
     Created: network.createdAt,
     Scope: network.scope === 'global' ? 'swarm' : network.scope ?? 'local',
     Driver: network.driver,
@@ -1649,26 +1656,57 @@ function networkApiObject(network: NetworkRecord, attached: readonly StoredConta
     ConfigOnly: network.configOnly,
     IPAM: {
       Driver: network.ipamDriver ?? 'default',
-      Options: network.ipamOptions && Object.keys(network.ipamOptions).length > 0 ? network.ipamOptions : null,
-      Config: networkIPAMPools(network).map(ipamPoolConfig),
+      Options: network.ipamOptions ?? null,
+      Config: pools.length ? pools.map(ipamPoolConfig) : null,
     },
     Options: network.options,
     Labels: network.labels,
     ...(network.driver === 'overlay' ? { Peers: (network.peers ?? []).map((peer) => ({ Name: peer.name, IP: peer.address, NodeID: peer.nodeId })) } : {}),
   };
-  if (includeContainers) {
-    api.Containers = Object.fromEntries(attached.flatMap((container) => {
-      const endpoint = networkAttachments(container.network, container.id).find((item) => item.networkId === network.id);
-      return endpoint ? [[container.id, {
-        Name: container.name,
-        EndpointID: endpoint.endpointId,
-        MacAddress: endpoint.macAddress,
-        IPv4Address: endpoint.ipAddress ? endpoint.ipAddress + '/' + endpoint.prefixLength : '',
-        IPv6Address: endpoint.ipv6Address ? endpoint.ipv6Address + '/' + (endpoint.ipv6PrefixLength ?? 0) : '',
-      }] as const] : [];
-    }));
-  }
-  return api;
+}
+
+function networkMember(network: NetworkRecord, container: StoredContainer): Record<string, string> {
+  const endpoint = networkAttachments(container.network, container.id).find((item) => item.networkId === network.id);
+  return {
+    Name: container.name,
+    EndpointID: endpoint?.endpointId ?? builtinEndpointId(container),
+    MacAddress: endpoint?.macAddress ?? '',
+    IPv4Address: endpoint?.ipAddress ? endpoint.ipAddress + '/' + endpoint.prefixLength : '',
+    IPv6Address: endpoint?.ipv6Address ? endpoint.ipv6Address + '/' + (endpoint.ipv6PrefixLength ?? 0) : '',
+  };
+}
+
+/** Counts the addresses of each subnet that are taken, and those that containers can still get. */
+function poolUsage(pools: readonly NetworkIPAMPool[], leases: readonly string[]): Record<string, unknown> {
+  if (!pools.length) {return {};}
+  return { Subnets: Object.fromEntries(pools.map((pool) => {
+    const [first, last] = subnetBounds(pool.subnet, pool.family);
+    const [rangeFirst, rangeLast] = subnetBounds(pool.ipRange ?? pool.subnet, pool.family);
+    // The first address stands for the subnet itself, and the last one of an IPv4 subnet is for broadcasts.
+    const taken = new Set([first, ...(pool.family === 4 ? [last] : []), ...[...leases, ...ipamPoolAddresses(pool)]
+      .filter((address) => isIP(address) === pool.family).map((address) => addressNumber(address, pool.family))
+      .filter((address) => address >= first && address <= last)]);
+    const free = rangeLast - rangeFirst + 1n - BigInt([...taken].filter((address) => address >= rangeFirst && address <= rangeLast).length);
+    return [pool.subnet, { IPsInUse: taken.size, DynamicIPsAvailable: jsonInteger(free < MAX_UINT64 ? free : MAX_UINT64) }];
+  })) };
+}
+
+const MAX_UINT64 = (1n << 64n) - 1n;
+
+/** JSON can hold integers that a JavaScript number cannot. */
+function jsonInteger(value: bigint): unknown {
+  return value <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(value) : (JSON as unknown as { rawJSON: (text: string) => unknown }).rawJSON(String(value));
+}
+
+function addressNumber(address: string, family: 4 | 6): bigint {
+  return family === 4 ? BigInt(ipToNumber(address)) : ipv6ToNumber(address);
+}
+
+function subnetBounds(subnet: string, family: 4 | 6): readonly [bigint, bigint] {
+  const [address = '', prefix] = subnet.split('/');
+  const hostBits = BigInt((family === 4 ? 32 : 128) - Number(prefix));
+  const first = (addressNumber(address, family) >> hostBits) << hostBits;
+  return [first, first + (1n << hostBits) - 1n];
 }
 
 function isNetworkRecord(value: unknown): value is NetworkRecord {
@@ -1707,7 +1745,7 @@ function isNetworkIPAMPool(value: unknown): value is NetworkIPAMPool {
     && Object.values(value.auxiliaryAddresses).every((address) => typeof address === 'string');
 }
 
-function emptyNetwork(mode: 'host' | 'none'): ContainerNetwork {
+function emptyNetwork(mode: 'host' | 'none' | 'container'): ContainerNetwork {
   return {
     mode,
     networkName: mode,
@@ -1723,10 +1761,6 @@ function emptyNetwork(mode: 'host' | 'none'): ContainerNetwork {
     namespacePath: '',
     ports: {},
   };
-}
-
-function isIpAddress(value: string): boolean {
-  return isIP(value) !== 0;
 }
 
 function asObject(value: unknown): JsonObject {
@@ -1829,10 +1863,13 @@ function networkRecordEndpoint(network: NetworkRecord): ContainerNetworkEndpoint
   };
 }
 
-async function ensureSwarmRuleChain(command: string, table: 'nat' | 'filter', chain: string, parent: string): Promise<void> {
-  await runQuietly(command, ['-t', table, '-N', chain]);
-  const present = await runNetworkCommand(command, ['-t', table, '-C', parent, '-j', chain]).catch(() => undefined);
-  if (present?.code !== 0) {await runQuietly(command, ['-t', table, '-I', parent, '1', '-j', chain]);}
+async function ensureRuleChainJump(command: string, table: 'nat' | 'filter', chain: string, parent: string, namespacePid?: number): Promise<void> {
+  const present = await runNetworkCommand(...inNetworkNamespace(namespacePid, command, ['-w', '-t', table, '-C', parent, '-j', chain]), true);
+  if (present.code !== 0) {await runNetworkCommand(...inNetworkNamespace(namespacePid, command, ['-w', '-t', table, '-I', parent, '1', '-j', chain]));}
+}
+
+function inNetworkNamespace(pid: number | undefined, command: string, args: readonly string[]): [string, readonly string[]] {
+  return pid === undefined ? [command, args] : ['nsenter', ['--target', String(pid), '--net', command, ...args]];
 }
 
 function appendSwarmDnatRules(
@@ -1881,22 +1918,13 @@ function isMissingFile(error: unknown): boolean {
     && (error as NodeJS.ErrnoException).code === 'ENOENT';
 }
 
-function runQuietly(command: string, args: readonly string[]): Promise<void> {
-  return new Promise((resolveResult) => {
-    const child = spawn(command, args, { stdio: 'ignore' });
-    child.once('error', () => resolveResult());
-    child.once('close', () => resolveResult());
-  });
+async function isMarkedBridge(name: string): Promise<boolean> {
+  const shown = await runNetworkCommand('ip', ['link', 'show', 'dev', name], true).catch(() => undefined);
+  return shown !== undefined && shown.stdout.split('\n').some((line) => line.trim() === 'alias ' + BRIDGE_MARK);
 }
 
-function runNetworkCommand(command: string, args: readonly string[]): Promise<Readonly<{ code: number; stdout: string }>> {
-  return new Promise((resolveResult, reject) => {
-    const child = spawn(command, args, { stdio: ['ignore', 'pipe', 'ignore'] });
-    let stdout = '';
-    child.stdout?.on('data', (chunk: Buffer) => {stdout += chunk.toString('utf8');});
-    child.once('error', reject);
-    child.once('close', (code) => resolveResult({ code: code ?? -1, stdout }));
-  });
+async function runQuietly(command: string, args: readonly string[], namespacePid?: number): Promise<void> {
+  await runNetworkCommand(...inNetworkNamespace(namespacePid, command, args), true).catch(() => undefined);
 }
 
 async function removePortBindings(endpoint: ContainerNetworkEndpoint): Promise<void> {

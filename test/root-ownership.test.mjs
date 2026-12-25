@@ -8,7 +8,8 @@ import { Readable } from 'node:stream';
 import test from 'node:test';
 import { applyArchiveOwnership, applyLayerOwnership, applyTarOwnership, copyOwnership, ownedTar,
   hasOwnership, readOwnership, removeOwnershipFile, setOwnership, writeOwnership } from '../dist/images/root-ownership.js';
-import { exportContainer, getContainerPathArchive, putContainerArchive } from '../dist/containers/archive.js';
+import { exportContainer, getContainerPathArchive } from '../dist/containers/archive.js';
+import { putContainerArchive } from '../dist/containers/archive-upload.js';
 import { applySnapshotLayer } from '../dist/daemon/buildkit-snapshot.js';
 import { BuildkitControl } from '../dist/daemon/buildkit-control.js';
 import { defaultEngineConfig } from '../dist/daemon/config.js';
@@ -168,10 +169,13 @@ test('Rootless ownership survives copies, exports, uploads and commits', { skip:
   const bytes = await collect(fileArchive.source);
   await fileArchive.finished;
   assert.deepEqual(tarOwners(bytes).file, [1234, 4321]);
-  await putContainerArchive(container, '/', Readable.from([bytes]), images.dataRoot, false, false);
-  assert.equal((await readOwnership(writable)).has('file'), false);
-  await putContainerArchive(container, '/', Readable.from([bytes]), images.dataRoot, true, false);
-  assert.deepEqual((await readOwnership(writable)).get('file'), { uid: 1234, gid: 4321 });
+  const owner = async () => (await readOwnership(writable)).get('file');
+  await putContainerArchive({ ...container, config: { User: '0' } }, '/', Readable.from([bytes]), images.dataRoot, { copyUidGid: true });
+  assert.equal(await owner(), undefined);
+  await putContainerArchive(container, '/', Readable.from([bytes]), images.dataRoot, { copyUidGid: true });
+  assert.deepEqual(await owner(), { uid: 1234, gid: 4321 });
+  await putContainerArchive(container, '/', Readable.from([bytes]), images.dataRoot);
+  assert.deepEqual(await owner(), { uid: 1234, gid: 4321 });
   const owners = await readOwnership(writable);
   setOwnership(owners, 'file', { uid: 77, gid: 88 });
   await writeOwnership(writable, owners);
@@ -227,7 +231,7 @@ test('Rootless ADD preserves archive ownership and limits chown to extracted ent
   await images.initialize();
   const image = await buildImage(images, {}, defaultEngineConfig(), createReadStream(archive), {
     dockerfile: 'Dockerfile', dockerfileContent: 'FROM scratch\nCOPY keep /dest/keep\nADD --chown=1234:4321 files.tar /dest/\nADD files.tar /plain/\n',
-    tags: [], quiet: true, buildArgs: {}, labels: {}, pull: false, onProgress() {},
+    tags: [], quiet: true, buildArgs: {}, labels: {}, pull: false, buildkit: true, onProgress() {},
   });
   const output = join(root, 'output');
   await prepareContainerRootfs(images, image, output);

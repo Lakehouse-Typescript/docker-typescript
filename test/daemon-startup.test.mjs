@@ -6,10 +6,10 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { generate } from 'selfsigned';
 import { defaultEngineConfig } from '../dist/daemon/config.js';
 import { startEngine } from '../dist/daemon/server.js';
 import { ContainerdSnapshotter } from '../dist/containers/containerd-snapshotter.js';
+import { localhostCertificate } from './fixtures/certificates.mjs';
 
 async function temporaryRoot() {
   return mkdtemp(join(tmpdir(), 'docker-ts-startup-'));
@@ -68,15 +68,7 @@ test('Mutual TLS listener accepts same-origin requests and closes cleanly', { ti
   const root = await temporaryRoot();
   let engine;
   t.after(async () => {await engine?.close(); await rm(root, { recursive: true, force: true });});
-  const certificate = await generate([{ name: 'commonName', value: 'localhost' }], {
-    keyType: 'ec', curve: 'P-256', algorithm: 'sha256',
-    extensions: [
-      { name: 'basicConstraints', cA: true },
-      { name: 'keyUsage', digitalSignature: true, keyCertSign: true },
-      { name: 'extKeyUsage', serverAuth: true, clientAuth: true },
-      { name: 'subjectAltName', altNames: [{ type: 7, ip: '127.0.0.1' }] },
-    ],
-  });
+  const certificate = await localhostCertificate();
   const caCertPath = join(root, 'ca.pem');
   const certPath = join(root, 'cert.pem');
   const keyPath = join(root, 'key.pem');

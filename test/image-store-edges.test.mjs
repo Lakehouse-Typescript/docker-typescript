@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -179,24 +179,60 @@ test('Image removal keeps explicitly retained records and tolerates snapshot cle
   }), /progress callback failed/);
 });
 
-test('Blob collection waits for active transactions and reopens its barrier', async (t) => {
-  const { root, store } = await fixture(t);
-  let releaseTransaction;
-  let transactionStarted;
-  const started = new Promise((resolve) => {transactionStarted = resolve;});
-  const transaction = store.withBlobTransaction(async () => {
-    transactionStarted();
-    await new Promise((resolve) => {releaseTransaction = resolve;});
+const blob = (text) => {
+  const bytes = Buffer.from(text);
+  return { bytes, digest: 'sha256:' + createHash('sha256').update(bytes).digest('hex') };
+};
+const settled = async (promise) => await Promise.race([promise.then(() => true), new Promise((resolve) => {setTimeout(resolve, 20, false);})]);
+
+test('Blob collection does not hold up other operations while one is running', async (t) => {
+  const { store } = await fixture(t);
+  const old = blob('unused before the download started');
+  await store.putBlobBuffer(old.digest, old.bytes);
+  const downloaded = blob('written by the download');
+  let finish;
+  const download = store.withBlobTransaction(async () => {
+    await store.putBlobBuffer(downloaded.digest, downloaded.bytes);
+    await new Promise((resolve) => {finish = resolve;});
+    return store.hasBlob(downloaded.digest);
   });
-  await started;
+  await new Promise((resolve) => {setTimeout(resolve, 20);});
   const collection = store.garbageCollectBlobs();
-  await new Promise((resolve) => setImmediate(resolve));
-  let followupStarted = false;
-  const followup = store.withBlobTransaction(async () => {followupStarted = true;});
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(followupStarted, false);
-  releaseTransaction();
-  await Promise.all([transaction, collection, followup]);
-  assert.equal(followupStarted, true);
+  assert.equal(await settled(store.withBlobTransaction(async () => undefined)), true);
+  assert.equal(await collection, 0);
+  assert.equal(await store.hasBlob(old.digest), true);
+  finish();
+  assert.equal(await download, true);
+});
+
+test('Blobs in use are collected once the operations end', async (t) => {
+  const { store } = await fixture(t);
+  const unused = blob('unused');
+  await store.putBlobBuffer(unused.digest, unused.bytes);
+  let finish;
+  const running = store.withBlobTransaction(async () => {await new Promise((resolve) => {finish = resolve;});});
   assert.equal(await store.garbageCollectBlobs(), 0);
+  await access(store.blobPath(unused.digest));
+  const path = store.blobPath(unused.digest);
+  finish();
+  await running;
+  await store.garbageCollectBlobs();
+  await assert.rejects(access(path), { code: 'ENOENT' });
+});
+
+test('Blob collection reports what it removes when running operations end quickly', async (t) => {
+  const { store } = await fixture(t);
+  const unused = blob('0123456789');
+  await store.putBlobBuffer(unused.digest, unused.bytes);
+  const running = store.withBlobTransaction(async () => {await new Promise((resolve) => {setTimeout(resolve, 50);});});
+  assert.equal(await store.garbageCollectBlobs(), 10);
+  await running;
+});
+
+test('A descriptor with a wrong size does not remove a valid blob', async (t) => {
+  const { store } = await fixture(t);
+  const valid = blob('shared layer');
+  await store.putBlobBuffer(valid.digest, valid.bytes);
+  assert.equal(await store.hasBlob(valid.digest, 5), false);
+  assert.equal(await store.hasBlob(valid.digest, valid.bytes.length), true);
 });

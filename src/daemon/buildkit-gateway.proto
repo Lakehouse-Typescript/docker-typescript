@@ -15,6 +15,7 @@ service LLBBridge {
   rpc Warn(WarnRequest) returns (Empty);
 }
 
+service StatusCodec { rpc Encode(RpcStatus) returns (RpcStatus); }
 service PolicyCodec { rpc CheckPolicy(PolicyCheckRequest) returns (PolicyCheckResponse); }
 service ContentCodec {
   rpc Info(ContentInfoRequest) returns (ContentInfoResponse);
@@ -80,7 +81,8 @@ message RefMapDeprecated { map<string, string> refs = 1; }
 message RefMap { map<string, Ref> refs = 1; }
 message Result { string refDeprecated = 1; RefMapDeprecated refsDeprecated = 2; Ref ref = 3; RefMap refs = 4; map<string, bytes> metadata = 10; }
 message SolveResponse { string ref = 1; Result result = 3; }
-message RpcStatus { int32 code = 1; string message = 2; }
+message RpcDetail { string typeUrl = 1; bytes value = 2; }
+message RpcStatus { int32 code = 1; string message = 2; repeated RpcDetail details = 3; }
 message ReturnRequest { Result result = 1; RpcStatus error = 2; }
 message Platform { string architecture = 1; string os = 2; string variant = 3; string osVersion = 4; }
 message ResolveImageConfigRequest {

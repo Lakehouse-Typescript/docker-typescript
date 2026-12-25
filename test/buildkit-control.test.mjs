@@ -319,8 +319,8 @@ test('BuildKit Dockerfile frontend builds a local image through a session', { ti
       assert.match(warnings[0].short.toString(), /FromAsCasing/);
       assert.equal(warnings[0].ranges[0].start.line, 1);
       dockerfile = '# check=error=true\n' + dockerfile;
-      await unary('control', 'Solve', { ref: 'lint-error-build', session: 'fixture-session', frontend: 'dockerfile.v0' }, '', '3');
-      dockerfile = '# check=skip=FromAsCasing;error=true\nfrom scratch AS base\nCOPY . /app/\n';
+      await unary('control', 'Solve', { ref: 'lint-error-build', session: 'fixture-session', frontend: 'dockerfile.v0' }, '', '2');
+      dockerfile = '# check=skip=FromAsCasing,ConsistentInstructionCasing;error=true\nfrom scratch AS base\nCOPY . /app/\n';
       await unary('control', 'Solve', { ref: 'lint-skip-build', session: 'fixture-session', frontend: 'dockerfile.v0' });
       assert.deepEqual(await statusWarnings('lint-skip-build'), []);
     } finally {dockerfile = originalDefinition;}

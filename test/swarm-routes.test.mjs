@@ -59,12 +59,16 @@ test('Service creation cleans up when its network cannot be resolved', async (t)
   const rejected = await update(original.Version.Index, { ...spec, Networks: [{ Target: 'missing' }] });
   assert.equal(rejected.status, 404);
   assert.deepEqual(await (await fetch(base + '/services/' + ID)).json(), original);
-  const changed = await update(original.Version.Index, { ...spec, Name: 'updated', Networks: [{ Target: 'host' }] });
+  const changed = await update(original.Version.Index, { ...spec, Labels: { updated: 'yes' }, Networks: [{ Target: 'host' }] });
   assert.equal(changed.status, 200);
   const updated = await (await fetch(base + '/services/' + ID)).json();
-  assert.equal(updated.Spec.Name, 'updated');
+  assert.deepEqual(updated.Spec.Labels, { updated: 'yes' });
+  assert.deepEqual(updated.PreviousSpec, original.Spec);
+  assert.equal((await update(updated.Version.Index, { ...spec, Name: 'renamed' })).status, 501);
   assert.equal((await update(updated.Version.Index, {}, '&rollback=previous')).status, 200);
-  assert.equal((await (await fetch(base + '/services/' + ID)).json()).Spec.Name, 'app');
+  const rolledBack = await (await fetch(base + '/services/' + ID)).json();
+  assert.deepEqual(rolledBack.Spec, original.Spec);
+  assert.equal(rolledBack.UpdateStatus.State, 'rollback_started');
   assert.equal((await fetch(base + '/services/' + ID, { method: 'DELETE' })).status, 200);
   assert.deepEqual(await (await fetch(base + '/services')).json(), []);
 });
@@ -92,17 +96,14 @@ test('Swarm API manages resources, nodes, task status and service logs', { timeo
       if (!states.has(id)) {throw new ImageEngineError(404, 'container missing');}
       return { State: states.get(id) };
     },
-    async hasTerminal(id) {
-      if (!states.has(id)) {throw new ImageEngineError(404, 'container missing');}
-      return false;
-    },
-    async logs(id) {
-      if (!states.has(id)) {throw new ImageEngineError(404, 'container missing');}
-      return Buffer.from(id + '\n');
-    },
     async *streamLogs(id, _query, signal) {
+      if (!states.has(id)) {throw new ImageEngineError(404, 'container missing');}
       if (!signal.aborted) {yield Buffer.from(id + ':first\n');}
       if (!signal.aborted) {yield Buffer.from(id + ':second\n');}
+    },
+    async list() {
+      return [...states.keys()].map((Id) => ({ Id, Labels: { 'com.docker.swarm.node.id': nodeId, 'com.docker.swarm.task.id': 'task-' + Id } }))
+        .concat({ Id: 'other', Labels: {} });
     },
     async stop(id) {removed.push('stop:' + id);},
     async remove(id) {removed.push('remove:' + id);},
@@ -111,8 +112,9 @@ test('Swarm API manages resources, nodes, task status and service logs', { timeo
     async refreshNetworkPeers() {controls.push('refresh');},
     async stop() {controls.push('stop');},
   };
-  const worker = { refresh() {controls.push('worker');} };
-  const server = createServer(createEngineRequestHandler(config, {}, {}, containers, swarm, control, worker, {}, {}));
+  const worker = { refresh() {controls.push('worker');}, async leave() {controls.push('left');} };
+  const plugins = { async releaseSwarmTask() {}, async releaseStaleSwarmTasks() {} };
+  const server = createServer(createEngineRequestHandler(config, {}, {}, containers, swarm, control, worker, plugins, {}));
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   t.after(() => new Promise((resolve) => server.close(resolve)));
@@ -135,14 +137,14 @@ test('Swarm API manages resources, nodes, task status and service logs', { timeo
   await json('POST', '/swarm/update?version=' + cluster.Version.Index + '&rotateManagerUnlockKey=1', cluster.Spec);
   assert.notEqual((await json('GET', '/swarm/unlockkey')).UnlockKey, key.UnlockKey);
   await json('POST', '/swarm/unlock', {}, 400);
-  await json('POST', '/swarm/unlock', key, 503);
+  await json('POST', '/swarm/unlock', key, 409);
 
   const node = await json('GET', '/nodes/' + nodeId);
   await json('POST', '/nodes/' + nodeId + '/update?version=' + node.Version.Index, { Labels: { zone: 'west' } });
   assert.deepEqual((await json('GET', '/nodes' + filters({ 'node.label': ['zone=west'] }))).map((item) => item.ID), [nodeId]);
   await json('GET', '/nodes/missing', undefined, 404);
   await json('GET', '/nodes' + filters({ role: ['invalid'] }), undefined, 400);
-  await json('DELETE', '/nodes/' + nodeId, undefined, 409);
+  await json('DELETE', '/nodes/' + nodeId + '?force=1', undefined, 400);
   assert.deepEqual(controls, ['refresh']);
 
   const data = Buffer.from('sample').toString('base64');
@@ -180,24 +182,21 @@ test('Swarm API manages resources, nodes, task status and service logs', { timeo
   assert.equal((await json('GET', '/services?status=1'))[0].ServiceStatus.RunningTasks, 2);
   assert.equal((await json('GET', '/tasks' + filters({ service: [service.ID] }))).length, 2);
   assert.equal((await json('GET', '/tasks/' + tasks[0].ID)).Status.State, 'running');
-  assert.equal(await (await api('GET', '/services/' + service.ID + '/logs')).text(), 'container-a\ncontainer-b\n');
-  assert.equal(await (await api('GET', '/tasks/' + tasks[0].ID + '/logs')).text(), 'container-a\n');
-  const followed = await api('GET', '/services/' + service.ID + '/logs?follow=1');
-  assert.deepEqual((await followed.text()).trim().split('\n').sort(), [
-    'container-a:first', 'container-a:second', 'container-b:first', 'container-b:second',
-  ]);
-  states.set('container-a', { Running: false, ExitCode: 7, Error: 'exited' });
-  const failed = await json('GET', '/tasks/' + tasks[0].ID);
-  assert.equal(failed.Status.State, 'failed');
-  assert.equal(failed.Status.ContainerStatus.ExitCode, 7);
+  const logs = async (path) => (await (await api('GET', path)).text()).trim().split('\n').sort();
+  assert.deepEqual(await logs('/services/app/logs?stdout=1'), ['container-a:first', 'container-a:second', 'container-b:first', 'container-b:second']);
+  assert.deepEqual(await logs('/tasks/' + tasks[0].ID + '/logs?stdout=1'), ['container-a:first', 'container-a:second']);
   states.delete('container-b');
-  assert.equal((await json('GET', '/tasks/' + tasks[1].ID)).Status.State, 'failed');
-  assert.equal((await api('GET', '/services/' + service.ID + '/logs')).status, 200);
+  assert.deepEqual(await logs('/services/' + service.ID + '/logs?stdout=1'), ['container-a:first', 'container-a:second']);
+  assert.match((await json('GET', '/services/' + service.ID + '/logs', undefined, 400)).message, /at least one of 'stdout' or 'stderr'/);
+  await json('GET', '/services/' + service.ID + '/logs?stdout=1&tail=few', undefined, 400);
   await json('DELETE', '/services/' + service.ID);
-  assert.deepEqual(removed, ['stop:container-a', 'remove:container-a', 'stop:container-b', 'remove:container-b']);
+  await json('GET', '/services/' + service.ID, undefined, 404);
+  // The tasks stay until their containers have stopped.
+  assert.deepEqual((await json('GET', '/tasks')).map((task) => task.DesiredState), ['remove', 'remove']);
   await json('GET', '/tasks/missing/logs', undefined, 404);
   await json('GET', '/services/missing/logs', undefined, 404);
-  await json('POST', '/swarm/leave', undefined, 409);
+  await json('POST', '/swarm/leave', undefined, 503);
   await json('POST', '/swarm/leave?force=1');
-  assert.deepEqual(controls, ['refresh', 'worker', 'stop']);
+  assert.deepEqual(controls, ['refresh', 'left', 'stop']);
+  assert.deepEqual(removed, ['stop:container-a', 'remove:container-a']);
 });

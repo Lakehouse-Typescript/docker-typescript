@@ -48,7 +48,7 @@ test('BuildKit exports gzip, uncompressed and zstd layers with matching digests'
       try {
         const { index, manifest, config } = await readOutput(output);
         assert.equal(index.manifests[0].digest, output.digest);
-        assert.equal(index.manifests[0].annotations['org.opencontainers.image.ref.name'], 'example:export');
+        assert.equal(index.manifests[0].annotations['org.opencontainers.image.ref.name'], 'export');
         assert.equal(hash(await readFile(blob(output.directory, output.digest))), output.digest);
         const layer = manifest.layers[0];
         const bytes = await readFile(blob(output.directory, layer.digest));

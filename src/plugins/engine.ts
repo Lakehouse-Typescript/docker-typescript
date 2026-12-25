@@ -10,6 +10,7 @@ import { createGzip } from 'node:zlib';
 import { tmpdir } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
 import { type EngineConfig } from '../daemon/config.js';
+import { LOG_DRIVERS, NETWORK_DRIVERS } from '../engine/built-in-drivers.js';
 import { EngineEventBus } from '../engine/events.js';
 import { ImageEngineError } from '../images/errors.js';
 import { decodeRegistryAuthHeader } from '../images/registry-auth.js';
@@ -19,6 +20,7 @@ import { getRegistryOrigin, imageReferenceDigest, imageReferenceTag, normalizeDi
 import { ImageStore } from '../images/store.js';
 import { ensureRootfsDestination, prepareContainerRootfs } from '../containers/rootfs.js';
 import { type OciDescriptor, type OciManifest, type StoredImage } from '../images/types.js';
+import { linuxDeviceNumbers } from '../containers/device-numbers.js';
 
 const PLUGIN_CONFIG_MEDIA_TYPE = 'application/vnd.docker.plugin.v1+json';
 const DOCKER_MANIFEST_MEDIA_TYPE = 'application/vnd.docker.distribution.manifest.v2+json';
@@ -564,8 +566,7 @@ export class PluginEngine {
 
   info(): Record<string, readonly string[]> {
     const groups: Record<string, string[]> = {
-      Volume: ['local'], Network: ['bridge', 'host', 'null'], Authorization: [],
-      Log: ['awslogs', 'fluentd', 'gcplogs', 'gelf', 'journald', 'json-file', 'local', 'splunk', 'syslog'],
+      Volume: ['local'], Network: [...NETWORK_DRIVERS], Authorization: [], Log: [...LOG_DRIVERS],
     };
     for (const record of this.records.values()) {
       if (!record.plugin.Enabled) {continue;}
@@ -750,9 +751,9 @@ export class PluginEngine {
     }
     let name: string;
     try {name = normalizePluginName(normalized);}
-    catch {throw new ImageEngineError(404, 'Plugin not found: ' + reference);}
+    catch {throw new ImageEngineError(404, 'plugin "' + reference + '" not found');}
     const match = [...this.records.values()].find((record) => record.plugin.Name === name);
-    if (!match) {throw new ImageEngineError(404, 'Plugin not found: ' + reference);}
+    if (!match) {throw new ImageEngineError(404, 'plugin "' + reference + '" not found');}
     return match;
   }
 
@@ -1547,12 +1548,6 @@ function runCommand(binary: string, args: readonly string[]): Promise<string> {
       ? resolvePromise(Buffer.concat(stdout).toString('utf8'))
       : rejectPromise(new ImageEngineError(500, Buffer.concat(stderr).toString('utf8').trim() || binary + ' exited with code ' + code)));
   });
-}
-
-function linuxDeviceNumbers(device: number): Readonly<{ major: number; minor: number }> {
-  const major = (device >> 8) & 0xfff;
-  const minor = (device & 0xff) | ((device >> 12) & 0xfffff00);
-  return { major, minor };
 }
 
 function normalizeCapability(value: string): string {

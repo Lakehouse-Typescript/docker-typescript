@@ -1,5 +1,6 @@
 import { readFile, stat } from 'node:fs/promises';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
+import { daemonHostUid, isRootless } from '../engine/privileges.js';
 
 type CgroupMount = Readonly<{
   version: '1' | '2';
@@ -20,6 +21,8 @@ export type CgroupInfo = Readonly<{
   cpuSet: boolean;
   pidsLimit: boolean;
   oomKillDisable: boolean;
+  /** Weights and limits for block devices. */
+  io: boolean;
 }>;
 
 export async function detectCgroups(): Promise<CgroupInfo> {
@@ -31,21 +34,31 @@ export async function detectCgroups(): Promise<CgroupInfo> {
   // A hybrid hierarchy also mounts cgroup2 below /sys/fs/cgroup/unified.
   // The runtime uses the hierarchy mounted at /sys/fs/cgroup itself.
   const unified = mounts.find((mount) => mount.version === '2' && mount.point === '/sys/fs/cgroup');
-  const rootless = (process.getuid?.() ?? 0) !== 0;
+  const rootless = isRootless();
   if (unified) {
     const processGroup = cgroupPath(unified, processCgroupPath(processCgroup, new Set()));
-    const controllerGroup = rootless ? processGroup : unified.point;
-    const controllersText = controllerGroup === undefined ? ''
-      : await readFile(joinPath(controllerGroup, 'cgroup.controllers'), 'utf8').catch(() => '');
+    const driver = rootless && !await runsSystemd() ? 'none' : await cgroupDriver();
+    // systemd puts the containers of a user below this group, wherever the daemon itself runs.
+    const userGroup = driver === 'systemd' ? 'user.slice/user-' + daemonHostUid() + '.slice/user@' + daemonHostUid() + '.service' : undefined;
+    const candidates = !rootless ? [unified.point] : [...(userGroup ? [joinPath(unified.point, userGroup)] : []), ...(processGroup ? [processGroup] : [])];
+    let controllersText = '';
+    let limitedGroup = processGroup;
+    for (const group of candidates) {
+      controllersText = await readFile(joinPath(group, 'cgroup.controllers'), 'utf8').catch(() => '');
+      if (!controllersText) {continue;}
+      // The root of the hierarchy has no limits of its own.
+      if (rootless) {limitedGroup = group;}
+      break;
+    }
     const controllers = new Set(controllersText.trim().split(/\s+/).filter(Boolean));
     const memoryLimit = controllers.has('memory');
     const pidsLimit = controllers.has('pids');
     return {
       version: '2',
-      driver: await cgroupDriver(rootless),
+      driver,
       memoryLimit,
-      swapLimit: memoryLimit && processGroup !== undefined
-        && await fileExists(joinPath(processGroup, 'memory.swap.max')),
+      swapLimit: memoryLimit && limitedGroup !== undefined
+        && await fileExists(joinPath(limitedGroup, 'memory.swap.max')),
       kernelMemory: false,
       kernelMemoryTCP: false,
       cpuCfs: controllers.has('cpu'),
@@ -53,6 +66,7 @@ export async function detectCgroups(): Promise<CgroupInfo> {
       cpuSet: controllers.has('cpuset'),
       pidsLimit,
       oomKillDisable: false,
+      io: controllers.has('io'),
     };
   }
 
@@ -60,7 +74,7 @@ export async function detectCgroups(): Promise<CgroupInfo> {
   if (cgroupV1.length === 0) {
     return {
       driver: 'none', memoryLimit: false, swapLimit: false, kernelMemory: false, kernelMemoryTCP: false,
-      cpuCfs: false, cpuShares: false, cpuSet: false, pidsLimit: false, oomKillDisable: false,
+      cpuCfs: false, cpuShares: false, cpuSet: false, pidsLimit: false, oomKillDisable: false, io: false,
     };
   }
   const controllerMount = (name: string): string | undefined => cgroupV1
@@ -70,7 +84,7 @@ export async function detectCgroups(): Promise<CgroupInfo> {
   const cpuset = controllerMount('cpuset');
   const pids = controllerMount('pids');
   const [memoryLimit, swapLimit, kernelMemory, kernelMemoryTCP, oomKillDisable,
-    cpuPeriod, cpuQuota, cpuShares, cpuSet, pidsLimit] = await Promise.all([
+    cpuPeriod, cpuQuota, cpuShares, cpuSet, pidsLimit, io] = await Promise.all([
     hasControllerFile(memory, 'memory.limit_in_bytes'),
     hasControllerFile(memory, 'memory.memsw.limit_in_bytes'),
     hasControllerFile(memory, 'memory.kmem.limit_in_bytes'),
@@ -81,10 +95,11 @@ export async function detectCgroups(): Promise<CgroupInfo> {
     hasControllerFile(cpu, 'cpu.shares'),
     await hasControllerFile(cpuset, 'cpuset.cpus') && await hasControllerFile(cpuset, 'cpuset.mems'),
     hasControllerFile(pids, 'pids.max'),
+    hasControllerFile(controllerMount('blkio'), 'blkio.throttle.read_bps_device'),
   ]);
   return {
     version: '1',
-    driver: await cgroupDriver(rootless),
+    driver: rootless ? 'none' : await cgroupDriver(),
     memoryLimit,
     swapLimit,
     kernelMemory,
@@ -94,6 +109,7 @@ export async function detectCgroups(): Promise<CgroupInfo> {
     cpuSet,
     pidsLimit,
     oomKillDisable,
+    io,
   };
 }
 
@@ -141,10 +157,12 @@ function cgroupPath(mount: CgroupMount, processPath: string | undefined): string
   return fromMount === '' || (fromMount !== '..' && !fromMount.startsWith('..' + sep)) ? path : undefined;
 }
 
-async function cgroupDriver(rootless: boolean): Promise<CgroupInfo['driver']> {
-  if (rootless) {return 'none';}
-  const systemd = await stat('/run/systemd/system').then((info) => info.isDirectory()).catch(() => false);
-  return systemd ? 'systemd' : 'cgroupfs';
+export async function runsSystemd(): Promise<boolean> {
+  return stat('/run/systemd/system').then((info) => info.isDirectory(), () => false);
+}
+
+async function cgroupDriver(): Promise<CgroupInfo['driver']> {
+  return await runsSystemd() ? 'systemd' : 'cgroupfs';
 }
 
 async function hasControllerFile(directory: string | undefined, file: string): Promise<boolean> {

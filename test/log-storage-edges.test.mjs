@@ -6,9 +6,10 @@ import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import test from 'node:test';
 import { gzipSync } from 'node:zlib';
-import { containerLogEventsPath, logCursors, logSegment, logSegmentsDirectory, readLogBatch } from '../dist/containers/log-storage.js';
+import { containerLogEventsPath, LogFiles, logSegment, logSegmentsDirectory } from '../dist/containers/log-storage.js';
 import { readLogIndex } from '../dist/containers/log-index.js';
 import { ContainerLogWriter } from '../dist/containers/log-writer.js';
+import { readLogBatch } from './fixtures/log-batch.mjs';
 
 async function fixture(t) {
   const root = await mkdtemp(join(tmpdir(), 'docker-ts-log-storage-'));
@@ -16,34 +17,36 @@ async function fixture(t) {
   return { stdoutPath: join(root, 'stdout.log'), stderrPath: join(root, 'stderr.log') };
 }
 
-test('Legacy log cursors read only appended bytes until a journal appears', async (t) => {
+async function filesAtEnd(t, paths) {
+  const files = await LogFiles.open(paths);
+  t.after(() => files.close());
+  await readLogBatch(paths, [], files);
+  return files;
+}
+
+test('Legacy logs are read on with appended bytes until a journal appears', async (t) => {
   const paths = await fixture(t);
   await writeFile(paths.stdoutPath, 'old stdout\n');
-  const cursors = await logCursors(paths);
-  assert.equal(cursors.get(-1), 11);
-  assert.equal(cursors.get(-2), 0);
+  const files = await filesAtEnd(t, paths);
   await appendFile(paths.stdoutPath, 'new stdout\n');
   await writeFile(paths.stderrPath, 'new stderr\n');
-  const added = await readLogBatch(paths, [1, 2], cursors);
+  const added = await readLogBatch(paths, [1, 2], files);
   assert.deepEqual(added.map(({ stream, content }) => [stream, content.toString()]), [[1, 'new stdout\n'], [2, 'new stderr\n']]);
-  assert.deepEqual(await readLogBatch(paths, [1, 2], cursors), []);
+  assert.deepEqual(await readLogBatch(paths, [1, 2], files), []);
   const journal = [{ version: 1, base: { stdout: 22, stderr: 11 } }, { stream: 1, time: 1234, offset: 22, length: 5 }];
   await appendFile(paths.stdoutPath, 'next\n');
   await writeFile(containerLogEventsPath(paths.stdoutPath), journal.map(JSON.stringify).join('\n') + '\n');
-  const indexed = await readLogBatch(paths, [1, 2], cursors);
+  const indexed = await readLogBatch(paths, [1, 2], files);
   assert.deepEqual(indexed.map(({ time, content }) => [time, content.toString()]), [[1234, 'next\n']]);
 });
 
-test('Empty log journals initialize missing legacy cursors and skip absent streams', async (t) => {
+test('An empty log journal without streams has nothing to read', async (t) => {
   const paths = await fixture(t);
   await writeFile(containerLogEventsPath(paths.stdoutPath), '');
-  const cursors = await logCursors(paths);
-  assert.deepEqual([...cursors], [[0, 0], [-1, 0], [-2, 0]]);
-  const replay = await readLogBatch(paths, [1, 2], new Map([[0, 0]]), false);
-  assert.deepEqual(replay, []);
+  assert.deepEqual(await readLogBatch(paths, [1, 2]), []);
 });
 
-test('Log replay reads compressed rotated segments and drops expired cursors', async (t) => {
+test('Log replay reads compressed rotated segments and forgets those that are gone', async (t) => {
   const paths = await fixture(t);
   const first = logSegment(paths.stdoutPath, 1);
   const second = logSegment(paths.stdoutPath, 2);
@@ -61,10 +64,10 @@ test('Log replay reads compressed rotated segments and drops expired cursors', a
   const replay = await readLogBatch(paths, [1, 2]);
   assert.deepEqual(replay.map(({ stream, content }) => [stream, content.toString()]),
     [[1, 'old\n'], [2, 'error\n'], [1, 'first\n'], [1, 'second\n']]);
-  const cursors = await logCursors(paths);
+  const files = await filesAtEnd(t, paths);
   await rm(dirname(first.stdoutPath), { recursive: true });
-  assert.deepEqual(await readLogBatch(paths, [1, 2], cursors), []);
-  assert.equal(cursors.has(1), false);
+  assert.deepEqual(await readLogBatch(paths, [1, 2], files), []);
+  assert.deepEqual(files.files.map(({ id }) => id), [2]);
   assert.ok(logSegmentsDirectory(paths.stdoutPath).endsWith('.segments'));
 });
 
@@ -116,25 +119,25 @@ test('Legacy log replay reports unexpected errors while reading offsets', async 
   await writeFile(paths.stdoutPath, 'legacy\n');
   await writeFile(containerLogEventsPath(paths.stdoutPath), '');
   paths.stderrPath = '\0';
-  await assert.rejects(readLogBatch(paths, [1], new Map([[0, 0]]), true), { code: 'ERR_INVALID_ARG_VALUE' });
+  await assert.rejects(readLogBatch(paths, [1]), { code: 'ERR_INVALID_ARG_VALUE' });
 });
 
 test('Legacy log replay reports unexpected stream open errors', async (t) => {
   const paths = await fixture(t);
   await writeFile(containerLogEventsPath(paths.stdoutPath), '');
   paths.stderrPath = '\0';
-  await assert.rejects(readLogBatch(paths, [2], new Map([[0, 0]])), { code: 'ERR_INVALID_ARG_VALUE' });
+  await assert.rejects(readLogBatch(paths, [2]), { code: 'ERR_INVALID_ARG_VALUE' });
 });
 
 test('Log replay tolerates short indexed files and reports unreadable rotated files', async (t) => {
   const paths = await fixture(t);
   await writeFile(paths.stdoutPath, 'short');
   await writeFile(containerLogEventsPath(paths.stdoutPath), JSON.stringify({ stream: 1, time: 1234, offset: 100, length: 2 }) + '\n');
-  assert.deepEqual(await readLogBatch(paths, [1], new Map([[0, 0]]), false), []);
+  assert.deepEqual((await readLogBatch(paths, [1])).map(({ content }) => content.toString()), ['short']);
 
   await rm(paths.stdoutPath);
   await mkdir(paths.stdoutPath + '.gz');
-  await assert.rejects(readLogBatch(paths, [1], new Map([[0, 0]]), false), { code: 'EISDIR' });
+  await assert.rejects(readLogBatch(paths, [1]), { code: 'EISDIR' });
 });
 
 test('A client that is attached while a container starts keeps its first output', async (t) => {
@@ -152,11 +155,12 @@ test('A client that is attached while a container starts keeps its first output'
   };
   syncBuiltinESMExports();
   t.after(() => {fs.promises.open = original; syncBuiltinESMExports();});
-  const cursors = new Map();
-  assert.deepEqual(await readLogBatch(paths, [1, 2], cursors), []);
+  const files = await LogFiles.open(paths);
+  t.after(() => files.close());
   assert.equal(raced, true);
+  assert.deepEqual(files.files, []);
   writer.stdout.write('first output\n');
   await writer.close();
-  assert.equal(Buffer.concat((await readLogBatch(paths, [1, 2], cursors)).map(({ content }) => content)).toString(), 'first output\n');
-  assert.deepEqual(await readLogBatch(paths, [1, 2], cursors), []);
+  assert.equal(Buffer.concat((await readLogBatch(paths, [1, 2], files)).map(({ content }) => content)).toString(), 'first output\n');
+  assert.deepEqual(await readLogBatch(paths, [1, 2], files), []);
 });

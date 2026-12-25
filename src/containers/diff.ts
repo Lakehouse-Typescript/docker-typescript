@@ -4,17 +4,22 @@ import { inspectFilesystemDiff } from '../images/layer-diff.js';
 import { type ImageStore } from '../images/store.js';
 import { resolveImageRootfsSubpath } from './rootfs.js';
 import { containerImage } from './image.js';
+import { lstatOrUndefined, RUNTIME_PATHS } from './rootfs-path.js';
 import { type StoredContainer } from './types.js';
 
-export function containerDiffExclusions(container: Pick<StoredContainer, 'mounts'>): string[] {
-  return ['/proc', '/dev', '/sys', '/etc/hosts', '/etc/hostname', '/etc/resolv.conf',
-    ...container.mounts.map((mount) => mount.destination)];
+/** Paths of a container that differ from its image, whose files are in `lower`, only because of the daemon. */
+export async function containerDiffExclusions(container: Pick<StoredContainer, 'mounts' | 'rootfsPath'>, lower: string): Promise<string[]> {
+  const paths = [...RUNTIME_PATHS, ...container.mounts.map((mount) => mount.destination)];
+  // An image without /etc gets one for the files of the daemon.
+  if (await lstatOrUndefined(join(lower, 'etc'))) {return paths;}
+  const files = await readdir(join(container.rootfsPath, 'etc')).catch(() => ['unreadable']);
+  return files.every((name) => RUNTIME_PATHS.includes('/etc/' + name)) ? ['/etc', ...paths] : paths;
 }
 
 export async function containerFilesystemChanges(images: ImageStore, container: StoredContainer): Promise<readonly Readonly<{ Path: string; Kind: 0 | 1 | 2 }>[]> {
   const image = await containerImage(images, container);
   const lower = await resolveImageRootfsSubpath(images, image, '.');
-  const { changed, added, removed } = await inspectFilesystemDiff(lower, container.rootfsPath, containerDiffExclusions(container));
+  const { changed, added, removed } = await inspectFilesystemDiff(lower, container.rootfsPath, await containerDiffExclusions(container, lower));
   const changes = new Map<string, 0 | 1 | 2>();
   for (const path of removed) {changes.set(path, 2);}
   for (const path of changed) {changes.set(path, added.has(path) ? 1 : 0);}
@@ -32,7 +37,7 @@ export async function containerFilesystemChanges(images: ImageStore, container: 
 export async function containerFilesystemSizes(images: ImageStore, container: StoredContainer): Promise<Readonly<{ SizeRw: number; SizeRootFs: number }>> {
   const image = await containerImage(images, container);
   const lower = await resolveImageRootfsSubpath(images, image, '.');
-  const excluded = containerDiffExclusions(container).map((path) => posix.normalize('/' + path).slice(1)).filter(Boolean);
+  const excluded = (await containerDiffExclusions(container, lower)).map((path) => posix.normalize('/' + path).slice(1)).filter(Boolean);
   const { changed } = await inspectFilesystemDiff(lower, container.rootfsPath, excluded);
   const measure = async (paths?: ReadonlySet<string>): Promise<number> => {
     const inodes = new Set<string>();

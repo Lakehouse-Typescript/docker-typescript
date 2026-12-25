@@ -1,7 +1,14 @@
 import { posix } from 'node:path';
 
 export type FileOwner = Readonly<{ uid: number; gid: number }>;
-export type TarEntry = Readonly<{ path: string; type: string; link: string; owner: FileOwner }>;
+export type TarEntry = Readonly<{
+  path: string;
+  type: string;
+  link: string;
+  owner: FileOwner;
+  /** Whether the entry has extended attributes. */
+  attributes?: true;
+}>;
 
 // Read tar records without buffering file contents. PAX records are bounded separately.
 export class TarReader {
@@ -135,15 +142,17 @@ function updatePax(data: Buffer, owner: FileOwner): Buffer {
   return Buffer.concat(records);
 }
 
+/** Names an entry below the directory that the archive is for. As in tar, a leading slash says nothing. */
 export function tarPath(path: string): string {
-  if (path.includes('\0') || path.startsWith('/') || path.split('/').includes('..')) {throw new Error('Invalid tar path');}
-  const normalized = posix.normalize(path).replace(/\/$/, '');
+  if (path.includes('\0') || path.split('/').includes('..')) {throw new Error('invalid entry name ' + JSON.stringify(path));}
+  const normalized = posix.normalize(path).replace(/^\/+|\/$/g, '');
   return normalized === '.' ? '' : normalized;
 }
 
-// The callback may return an owner to write into the archive. Other metadata is preserved.
+// The callback may return an owner to write into the archive. Other metadata is preserved. Without `finish`, another
+// archive can follow.
 export async function* tarMetadata(source: AsyncIterable<Buffer>, visit: (entry: TarEntry) => FileOwner | void,
-  concatenated = true): AsyncGenerator<Buffer> {
+  concatenated = true, finish = true): AsyncGenerator<Buffer> {
   const reader = new TarReader(source);
   let local = new Map<string, string>();
   const global = new Map<string, string>();
@@ -154,12 +163,17 @@ export async function* tarMetadata(source: AsyncIterable<Buffer>, visit: (entry:
   while (true) {
     const header = await reader.header();
     if (!header) {
-      if (!ended || pending) {throw new Error('Truncated tar archive');}
+      if (pending || (concatenated && !ended)) {throw new Error('Truncated tar archive');}
+      if (!concatenated && finish) {yield Buffer.alloc(1024);}
       return;
     }
     if (header.every((byte) => byte === 0)) {
       if (pending) {throw new Error('Orphaned PAX header');}
-      if (!concatenated) {await reader.drain(); yield Buffer.alloc(1024); return;}
+      if (!concatenated) {
+        await reader.drain();
+        if (finish) {yield Buffer.alloc(1024);}
+        return;
+      }
       ended = true;
       yield header;
       continue;
@@ -198,7 +212,8 @@ export async function* tarMetadata(source: AsyncIterable<Buffer>, visit: (entry:
       if (!Number.isSafeInteger(id) || id < 0 || id > 0xfffffffe) {throw new Error('Invalid tar owner');}
       return id;
     };
-    const owner = visit({ path, type, link, owner: { uid: readId('uid', 108), gid: readId('gid', 116) } });
+    const attributes = [...local.keys()].some((key) => key.startsWith('SCHILY.xattr.') || key.startsWith('LIBARCHIVE.xattr.'));
+    const owner = visit({ path, type, link, owner: { uid: readId('uid', 108), gid: readId('gid', 116) }, ...(attributes ? { attributes } : {}) });
     if (owner) {
       setNumber(header, 108, 8, owner.uid);
       setNumber(header, 116, 8, owner.gid);

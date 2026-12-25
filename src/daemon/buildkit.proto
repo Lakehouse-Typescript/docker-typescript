@@ -65,6 +65,10 @@ message UsageRecord {
 message StatusRequest { string ref = 1; }
 message Timestamp { int64 seconds = 1; int32 nanos = 2; }
 message Vertex { string digest = 1; repeated string inputs = 2; string name = 3; bool cached = 4; Timestamp started = 5; Timestamp completed = 6; string error = 7; }
+message VertexStatus {
+  string ID = 1; string vertex = 2; string name = 3; int64 current = 4; int64 total = 5;
+  Timestamp timestamp = 6; Timestamp started = 7; Timestamp completed = 8;
+}
 message VertexLog { string vertex = 1; Timestamp timestamp = 2; int64 stream = 3; bytes msg = 4; }
 message WarningSourceInfo { string filename = 1; bytes data = 2; bytes definition = 3; string language = 4; }
 message WarningPosition { int32 line = 1; int32 character = 2; }
@@ -73,7 +77,7 @@ message VertexWarning {
   string vertex = 1; int64 level = 2; bytes short = 3; repeated bytes detail = 4; string url = 5;
   WarningSourceInfo info = 6; repeated WarningRange ranges = 7;
 }
-message StatusResponse { repeated Vertex vertexes = 1; repeated VertexLog logs = 3; repeated VertexWarning warnings = 4; }
+message StatusResponse { repeated Vertex vertexes = 1; repeated VertexStatus statuses = 2; repeated VertexLog logs = 3; repeated VertexWarning warnings = 4; }
 
 message FileStat {
   string path = 1;

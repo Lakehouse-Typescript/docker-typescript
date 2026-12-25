@@ -5,6 +5,8 @@ On this page
 - [Build a local image](#build-a-local-image)
 - [Build with Compose](#build-with-compose)
 - [Build with Buildx](#build-with-buildx)
+- [Dockerfile rules](#dockerfile-rules)
+- [Dockerfile checks](#dockerfile-checks)
 - [Platforms and exports](#platforms-and-exports)
 - [Build caches and attestations](#build-caches-and-attestations)
 
@@ -50,13 +52,61 @@ options. Named build contexts support local directories, images, HTTP sources,
 and Git repositories through `--build-context`. Use `docker buildx build --load -t example .` to load
 an image or `docker buildx build --call=targets .` to list its stages. `docker buildx du` lists the build cache, and
 `docker buildx prune` removes entries from it.
-OCI frontend images can be selected with a Dockerfile `# syntax=example/frontend:tag`
+The built-in frontend also stands in for the stable `docker/dockerfile` syntax images, such as `docker/dockerfile:1`, which
+are not downloaded. Other OCI
+frontend images can be selected with a Dockerfile `# syntax=example/frontend:tag`
 directive or the `BUILDKIT_SYNTAX` build argument. The gateway also accepts
 `gateway.v0` requests and resolves named frontend contexts and registry credentials.
 Buildx also supports stage outlines and filesystem or image archives through
 `--call=outline`, `--output type=local,dest=./out`,
 `--output type=tar,dest=./out.tar`, `--output type=oci,dest=./image.tar`, and
 `--output type=docker,dest=./docker.tar`.
+
+## Dockerfile rules
+
+The builder checks the whole Dockerfile and finds the base images of the needed stages before it runs the first step. A
+mistake in the last line stops the build at once.
+
+`COPY` and `ADD` follow BuildKit:
+
+- New files belong to root, or to the user of `--chown`. An existing target directory keeps its owner and mode.
+- Links inside a copied directory are copied as links. A source that is itself a link is followed.
+- A pattern that matches nothing is accepted. `COPY package.json yarn.lock* ./` works without a `yarn.lock`. The classic
+  builder refuses a `COPY` in which no source matches.
+- A directory cannot replace a file, or the other way round. The classic builder replaces it, as Docker does.
+- Hard links, FIFOs, extended attributes, and the set-user-ID bits of files from other stages and images are kept.
+- With `--link`, the copied files replace what the layers below have at the same path.
+
+Variables from `--build-arg` count in `FROM` only when an `ARG` before the first `FROM` declares them.
+
+Clients send only the files that a build uses. A rebuild after a change of other files starts from the cache.
+
+A step runs again when something that it uses has changed: the files below it, its instruction, the variables in scope of a
+`RUN`, or the content, owners, and modes of its sources. Changed labels, commands, exposed ports, timestamps, and secrets do
+not run later steps again. `ADD <url>` downloads the file on every build and compares its content.
+
+The proxy settings of the client, such as `HTTP_PROXY` and `NO_PROXY`, reach `RUN` steps as environment variables. They are
+not part of the image, and a change of them does not run a step again.
+
+`docker commit --change` and `docker import --change` accept `CMD`, `ENTRYPOINT`, `ENV`, `EXPOSE`, `HEALTHCHECK`, `LABEL`,
+`ONBUILD`, `STOPSIGNAL`, `USER`, `VOLUME`, and `WORKDIR`. Variables expand, and a relative `WORKDIR` continues the one of
+the image.
+
+## Dockerfile checks
+
+`docker build --check .` reports problems without building. All other builds print them as warnings, also when the build
+fails. The daemon knows the 22 checks of BuildKit, such as `UndefinedVar` and `SecretsUsedInArgOrEnv`.
+
+Choose checks at the top of a Dockerfile:
+
+```dockerfile
+# check=skip=JSONArgsRecommended,StageNameCasing;error=true
+FROM alpine:3.22
+```
+
+`skip` turns checks off, and `skip=all` turns all of them off. `error=true` fails the build on a warning, and
+`experimental=all` turns on the checks that are off by default. `--build-arg BUILDKIT_DOCKERFILE_CHECK=...` takes precedence
+over the line.
 
 ## Platforms and exports
 

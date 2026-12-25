@@ -58,12 +58,13 @@ test('Runtime launch errors preserve diagnostics and release resources', { timeo
 });
 
 test('Runtime recovers observed state and escalates a timed-out stop', { timeout: 10000 }, async (t) => {
-  const { binary, status, commands, store, container } = await fixture(t, (path) => [
+  const { root, binary, status, commands, store, container } = await fixture(t, (path) => [
     'case " $* " in',
     '  *" state "*) /bin/cat "' + path + '" ;;',
     '  *" kill "*" SIGKILL "*) printf \'{"status":"stopped","pid":0}\' > "' + path + '" ;;',
     'esac',
   ].join('\n'));
+  await mkdir(join(root, 'runc', container.id), { recursive: true });
   const running = { ...container, state: { ...container.state, status: 'running', running: true, pid: 123,
     startedAt: new Date().toISOString() } };
   await store.save(running);

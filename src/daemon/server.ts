@@ -10,21 +10,19 @@ import { createConnection, createServer as createNetServer, Socket } from 'node:
 import {
   createEngineRequestHandler,
   createEngineUpgradeHandler,
-  removeStaleAssignedSwarmTasks,
-  refreshAssignedSwarmTask,
-  resumeSwarmTasks,
-  startAssignedSwarmTask,
-  startSwarmTaskReconciler,
-  stopAssignedSwarmTask,
 } from './routes.js';
 import { type EngineConfig, parseListenTarget } from './config.js';
 import { openEngineState } from './state.js';
+import { prepareIdMapping } from './id-mapping.js';
 import { lockDataRoot } from './data-root-lock.js';
 import { ImageStore } from '../images/store.js';
 import { ContainerStore } from '../containers/store.js';
 import { cleanupOrphanedContainerFiles } from '../containers/recovery.js';
 import { ContainerEngine } from '../containers/engine.js';
 import { ContainerdSnapshotter } from '../containers/containerd-snapshotter.js';
+import { importAssignedNetworks, refreshAssignedSwarmTask, removeStaleAssignedSwarmTasks, resumeSwarmTasks, startAssignedSwarmTask, stopAssignedSwarmTask } from './swarm-tasks.js';
+import { readTaskLog } from './swarm-logs.js';
+import { SwarmTaskRunner } from './swarm-task-runner.js';
 import { SwarmEngine } from '../swarm/engine.js';
 import { SwarmControlServer } from '../swarm/control-server.js';
 import { SwarmWorkerAgent } from '../swarm/worker-agent.js';
@@ -75,6 +73,7 @@ async function startLockedEngine(
   target: ReturnType<typeof parseListenTarget>,
   tlsOptions: { ca: Buffer; cert: Buffer; key: Buffer; requestCert: boolean; rejectUnauthorized: boolean } | undefined,
 ): Promise<RunningEngine> {
+  await prepareIdMapping(config.dataRoot);
   const state = await openEngineState(config.dataRoot);
   const snapshotter = config.containerd ? new ContainerdSnapshotter(config.containerd, config.dataRoot) : undefined;
   if (snapshotter) {await snapshotter.initialize();}
@@ -111,10 +110,12 @@ async function startLockedEngine(
   const swarm = new SwarmEngine(config.dataRoot, config);
   const swarmControl = new SwarmControlServer(swarm, containers);
   const swarmWorker = new SwarmWorkerAgent(swarm, {
-    start: (envelope, report) => startAssignedSwarmTask(envelope, swarm, images, containers, plugins, config, report),
-    stop: (taskId, containerId) => stopAssignedSwarmTask(taskId, containerId, containers, plugins),
+    start: (envelope, report, isWanted) => startAssignedSwarmTask(envelope, swarm, images, containers, plugins, config, report, isWanted),
+    stop: (taskId, containerId, keep) => stopAssignedSwarmTask(taskId, containerId, containers, plugins, keep),
     removeStale: (assignedTaskIds) => removeStaleAssignedSwarmTasks(assignedTaskIds, swarm, containers, plugins),
-    refresh: (envelope, containerId, report) => refreshAssignedSwarmTask(envelope, containerId, swarm, containers, plugins, report),
+    refresh: (envelope, containerId, report) => refreshAssignedSwarmTask(envelope, containerId, containers, plugins, report),
+    importNetworks: (envelope) => importAssignedNetworks(envelope, swarm, containers),
+    logs: (...args) => readTaskLog(containers, ...args),
     syncNetworks: async (networks, dataPathPort) => {
       const localNodeId = String((await swarm.info()).swarm.NodeID ?? '');
       for (const network of networks) {
@@ -124,7 +125,7 @@ async function startLockedEngine(
   });
   try {
     await swarm.initialize();
-    await resumeSwarmTasks(config, images, containers, swarm, plugins);
+    await resumeSwarmTasks(containers, swarm);
     await swarmControl.startIfActive();
     swarmWorker.start();
   } catch (error) {await swarmWorker.stop().catch(() => undefined); await swarmControl.stop().catch(() => undefined); await plugins.shutdown(); throw error;}
@@ -220,17 +221,18 @@ async function startLockedEngine(
     throw error;
   }
 
-  const stopSwarmTaskReconciler = startSwarmTaskReconciler(config, images, containers, swarm, plugins);
+  const swarmTasks = new SwarmTaskRunner({ config, images, containers, swarm, plugins });
+  swarmTasks.start();
   const stopContainerReconciliation = containers.startReconciliation();
   let closing: Promise<void> | undefined;
 
   return {
     server,
     close: () => closing ??= (async () => {
-      stopSwarmTaskReconciler();
       buildSessions.closeAll();
       buildkit.close();
       try {
+        await swarmTasks.stop();
         await stopContainerReconciliation();
         await swarmWorker.stop();
       } finally {

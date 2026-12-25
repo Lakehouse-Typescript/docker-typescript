@@ -93,7 +93,8 @@ test('Pulls nested indexes, keeps matching attestations and reuses stored layers
   const repeated = [];
   await pullImage(f.store, reference + ':latest', { platform: 'linux/amd64', onProgress: (event) => {repeated.push(event);} });
   assert.ok(f.requests.slice(before).every((path) => !path.includes('/blobs/')));
-  assert.equal(repeated.filter((event) => event.status === 'Already exists').length, 2);
+  assert.deepEqual(repeated.map((event) => event.status), ['Pulling from ' + reference, 'Digest: ' + outer.digest,
+    'Status: Image is up to date for ' + reference + ':latest']);
   await f.store.garbageCollectBlobs();
   assert.ok(await f.store.hasBlob(inner.digest, inner.size), 'nested index must survive collection');
   const complete = await completeImageIndex(f.store, outer.digest, new Set([f.manifest.digest]));
@@ -215,7 +216,16 @@ test('Parses OCI documents and platform aliases with useful errors', () => {
   assert.equal(selectPlatformManifest(parsed, parsePlatform('linux/aarch64/v8'), 'example').digest, descriptor.digest);
   assert.deepEqual(parsePlatform('linux/x86_64'), platform);
   assert.deepEqual(parsePlatform('linux/i686'), { os: 'linux', architecture: '386' });
-  assert.throws(() => parsePlatform('linux'), /Platform must use/);
+  assert.deepEqual(parsePlatform('linux'), { os: 'linux', architecture: platform.architecture });
+  assert.deepEqual(parsePlatform('arm64'), { os: 'linux', architecture: 'arm64' });
+  assert.deepEqual(parsePlatform('armhf'), { os: 'linux', architecture: 'arm', variant: 'v7' });
+  assert.deepEqual(parsePlatform('linux/arm64/v8'), { os: 'linux', architecture: 'arm64', variant: 'v8' });
+  for (const [value, message] of [['nonsense', '"nonsense": unknown operating system or architecture: invalid argument'],
+    ['linux/amd64/v1/x', '"linux/amd64/v1/x": cannot parse platform specifier: invalid argument'],
+    ['linux/am*', '"linux/am*": wildcards not yet supported: invalid argument'],
+    ['linux/', '"" is an invalid component of "linux/": platform specifier component must match "^[A-Za-z0-9_.-]+$": invalid argument']]) {
+    assert.throws(() => parsePlatform(value), { statusCode: 400, message });
+  }
   assert.throws(() => assertPlatformMatches(platform, { ...platform, variant: 'v2' }, 'example'), /does not provide platform/);
   assert.throws(() => selectPlatformManifest(parsed, platform, 'example'), /No matching manifest/);
   for (const [value, error] of [

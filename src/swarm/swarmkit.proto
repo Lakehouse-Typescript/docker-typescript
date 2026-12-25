@@ -19,6 +19,11 @@ service Dispatcher {
   rpc Assignments(AssignmentsRequest) returns (stream AssignmentsMessage);
 }
 
+service LogBroker {
+  rpc ListenSubscriptions(ListenSubscriptionsRequest) returns (stream SubscriptionMessage);
+  rpc PublishLogs(stream PublishLogsMessage) returns (PublishLogsResponse);
+}
+
 enum NodeRole {
   WORKER = 0;
   MANAGER = 1;
@@ -152,3 +157,24 @@ message AssignmentsMessage {
   repeated AssignmentChange changes = 4;
   bytes runtime_payload = 1000;
 }
+
+message ListenSubscriptionsRequest {}
+message LogSelector {
+  repeated string service_ids = 1;
+  repeated string node_ids = 2;
+  repeated string task_ids = 3;
+}
+message SubscriptionMessage {
+  string id = 1;
+  LogSelector selector = 2;
+  bool close = 4;
+  // The container and the query of the client, as JSON.
+  bytes runtime_payload = 1000;
+}
+message PublishLogsMessage {
+  string subscription_id = 1;
+  bool close = 3;
+  // Log lines in the format of the API.
+  bytes runtime_payload = 1000;
+}
+message PublishLogsResponse {}

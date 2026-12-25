@@ -4,6 +4,9 @@ On this page
 
 - [Requirements](#requirements)
 - [Start the daemon](#start-the-daemon)
+- [Run without root](#run-without-root)
+- [Networks and ports](#networks-and-ports)
+- [Swarm](#swarm)
 - [Native containerd snapshots](#native-containerd-snapshots)
 - [TCP listeners](#tcp-listeners)
 - [Local volume driver options](#local-volume-driver-options)
@@ -22,7 +25,8 @@ On this page
 - Git for remote Git contexts and BuildKit Git sources
 - OpenSSH for Git sources that use SSH forwarding
 - `slirp4netns` and `unshare` for rootless bridge networking
-- `iproute2`, `nsenter`, `iptables`, and `ip6tables` for bridge networking
+- `newuidmap` and `newgidmap` for rootless containers with several users. Debian and Ubuntu have them in the `uidmap` package
+- `iproute2`, `nsenter`, `iptables`, `ip6tables`, `iptables-restore`, and `ip6tables-restore` for bridge networking
 - `containerd` and `ctr` for the optional native snapshotter
 - `zstd` for zstd-compressed image layers and exports
 
@@ -97,11 +101,90 @@ docker run --security-opt no-new-privileges=false example
 The daemon also accepts `seccomp=unconfined`, `seccomp=<profile.json>`, `apparmor=<profile>`,
 `writable-cgroups=true`, and `label=disable`. The older `name:value` form also works. It rejects unknown options and SELinux labels.
 
-A rootless daemon maps only its own user into containers, so container processes run as UID 0. Containers and
-exec commands that select another user, for example with `--user 1000`, fail to start.
-
 `host-gateway` in `--add-host` stands for the gateway of the default bridge network. A rootless daemon keeps containers
 away from services on the host's loopback and bridge addresses, so use another address of the host to reach them.
+
+## Run without root
+
+Start the daemon as an ordinary user. It creates a user namespace in which that user is root, so root in a
+container has the rights of the daemon user on the host.
+
+Other users in containers, such as the ones that `--user`, `USER`, or `COPY --chown` select, need subordinate IDs. Most
+distributions assign them when they create a user. Check the entries for your user:
+
+```sh
+grep "^$(id -un):" /etc/subuid /etc/subgid
+```
+
+If there are none, add a range and restart the daemon:
+
+```sh
+sudo usermod --add-subuids 100000-165535 --add-subgids 100000-165535 "$(id -un)"
+```
+
+Without subordinate IDs, or with `--no-subordinate-ids`, containers can only run as root, and the daemon says so when it
+starts. It then keeps the file owners that an image asks for in a file next to each root filesystem. A data directory
+from such a daemon can move on to subordinate IDs. The other direction is refused, because the files already belong to
+subordinate users.
+
+A program that starts the engine itself with `startEngine()` as an ordinary user stays in its own namespaces. Its containers can
+only run as root, and they cannot share memory with `--ipc container:<name>`.
+
+Containers of a daemon that was killed keep running, and the next daemon takes them over. Stop them before you switch
+between the two modes.
+
+Files of subordinate users cannot be deleted by the daemon user directly. Remove a data directory from inside a user
+namespace:
+
+```sh
+unshare --user --map-root-user --map-auto rm -rf ~/.local/share/docker-typescript
+```
+
+A rootless daemon cannot use network driver plugins, the shared ingress network of a Swarm, or device nodes in image layers.
+
+## Networks and ports
+
+Published ports accept ranges, such as `-p 8000-8010:80`, and IPv6 addresses, such as `-p '[::1]:8080:80'`. Without an
+address, a rootless daemon publishes on IPv4 and IPv6, and a rootful daemon on IPv4.
+
+`docker network rm` deletes only bridges that the daemon created. A bridge of your own that a network uses through
+`com.docker.network.bridge.name` stays. Networks that only stopped containers use count as unused for `docker network rm`
+and `docker network prune`, as in Docker. Such a container starts again once a network with the same name exists, or after
+`docker network disconnect` has removed the missing network from it.
+
+Containers can share the network of another container with `--network container:<name>`. They then use its hostname, its
+`/etc/hosts`, and its DNS servers. `--pid container:<name>` and `--ipc container:<name>` share the other namespaces.
+
+## Swarm
+
+`docker swarm`, `docker service`, `docker stack`, `docker node`, `docker secret`, and `docker config` work with and without
+root. The manager is a single node, and other nodes join it as workers.
+
+- Updates and rollbacks follow `--update-*` and `--rollback-*`: a few tasks at a time, with a delay, a monitoring time, and
+  the chosen action after a failure.
+- A failed or unhealthy task is replaced under its restart policy, and `docker service ps` shows the earlier ones.
+- Draining a node moves its tasks: each new task starts when the old one has ended. The tasks of a node that sends no
+  heartbeat for 15 seconds start on other nodes. A manager that restarts within that time finds the tasks of its workers
+  unchanged, and learns what happened to them meanwhile.
+- Workers receive the registry credentials of `--with-registry-auth`.
+- `docker service logs` reads the logs from all nodes and names the ones that it cannot reach. Nodes keep the containers of
+  ended tasks, and with them the logs, as long as `docker service ps` lists the tasks.
+- Overlay networks take their subnets from `--default-addr-pool`, or from `10.0.0.0/8`.
+- `docker swarm init --force-new-cluster` keeps services, secrets, workers, and join tokens, and takes over new addresses.
+- With `--autolock`, a manager that restarts runs no tasks until `docker swarm unlock`.
+- `docker swarm leave` removes the containers and networks of the swarm from the node.
+
+Services get a virtual IP address on each of their networks. Containers on another node reach it only when bridged traffic
+passes through the packet filter. Run this on every node with root:
+
+```sh
+sudo modprobe br_netfilter
+sudo sysctl net.bridge.bridge-nf-call-iptables=1
+```
+
+Without root, overlay networks work on one node and do not reach the other nodes of the swarm. The daemon itself listens on
+the published ports of services and spreads the connections over the tasks on its node. A rootless worker publishes ports
+only with `mode=host`.
 
 ## Native containerd snapshots
 

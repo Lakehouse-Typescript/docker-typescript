@@ -10,6 +10,9 @@ import { buildImage } from '../dist/images/build.js';
 import { saveFilesystemImage } from '../dist/images/create.js';
 import { ImageStore } from '../dist/images/store.js';
 import { prepareContainerRootfs } from '../dist/containers/rootfs.js';
+import { buildContainers } from './fixtures/build-containers.mjs';
+
+const DEFAULT_PATH = 'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin';
 
 async function fixture(t, dockerfile) {
   const root = await mkdtemp(join(tmpdir(), 'docker-ts-dockerfile-'));
@@ -47,7 +50,7 @@ ONBUILD COPY value /value
   pack();
   const image = await build({ buildArgs: { VERSION: 'v2' }, labels: { release: 'stable' } });
   const config = image.config.config;
-  assert.deepEqual(config.Env, ['NAME=example', 'VERSION=v2']);
+  assert.deepEqual(config.Env, [DEFAULT_PATH, 'NAME=example', 'VERSION=v2']);
   assert.deepEqual(config.Labels, { owner: 'example', version: 'v2', release: 'stable' });
   assert.equal(config.WorkingDir, '/app');
   assert.equal(config.User, '123:456');
@@ -124,43 +127,27 @@ RUN --network=none --mount=type=bind,source=value,target=/source --mount=type=ca
 `);
   await writeFile(join(context, 'value'), 'context');
   pack();
-  const records = new Map();
-  const bodies = [];
-  const removed = [];
-  const containers = {
-    containers: { async get(id) {return records.get(id);} },
-    async create(body) {
-      bodies.push(body);
-      const rootfsPath = await mkdtemp(join(root, 'runner-'));
-      await prepareContainerRootfs(images, await images.find(body.Image), rootfsPath);
-      const id = String(records.size + 1);
-      records.set(id, { rootfsPath });
-      return { Id: id };
-    },
-    async start(id) {
-      const body = bodies[Number(id) - 1];
-      const mounts = body.HostConfig.Mounts;
-      assert.equal(body.HostConfig.NetworkMode, 'none');
-      assert.ok(body.Env.includes('TOKEN=secret-value'));
-      assert.equal(await readFile(mounts.find((mount) => mount.Target === '/source').Source, 'utf8'), 'context');
-      assert.equal(await readFile(mounts.find((mount) => mount.Target === '/run/token').Source, 'utf8'), 'secret-value');
-      assert.deepEqual(mounts.find((mount) => mount.Target === '/tmp').TmpfsOptions, { SizeBytes: 2097152, Options: [['exec']] });
-      await writeFile(join(mounts.find((mount) => mount.Target === '/cache').Source, 'cached'), 'cache');
-      await writeFile(join(records.get(id).rootfsPath, 'result'), 'done');
-    },
-    async wait() {return { StatusCode: 0 };}, async logs() {return Buffer.alloc(0);}, async kill() {},
-    async remove(id) {removed.push(id); await rm(records.get(id).rootfsPath, { recursive: true, force: true });},
-  };
+  const containers = buildContainers(async ({ body, rootfs }) => {
+    const mounts = body.HostConfig.Mounts;
+    assert.equal(body.HostConfig.NetworkMode, 'none');
+    assert.ok(body.Env.includes('TOKEN=secret-value'));
+    assert.equal(await readFile(mounts.find((mount) => mount.Target === '/source').Source, 'utf8'), 'context');
+    assert.equal(await readFile(mounts.find((mount) => mount.Target === '/run/token').Source, 'utf8'), 'secret-value');
+    assert.deepEqual(mounts.find((mount) => mount.Target === '/tmp').TmpfsOptions, { SizeBytes: 2097152, Options: [['exec']] });
+    await writeFile(join(mounts.find((mount) => mount.Target === '/cache').Source, 'cached'), 'cache');
+    await writeFile(join(rootfs, 'result'), 'done');
+  });
   const session = { async getSecret(id) {assert.equal(id, 'token'); return Buffer.from('secret-value');}, async listenSshAgent() {} };
   const image = await build({ buildSession: session }, containers);
   const output = join(root, 'output');
   await prepareContainerRootfs(images, image, output);
   assert.equal(await readFile(join(output, 'result'), 'utf8'), 'done');
-  assert.deepEqual(removed, ['1']);
-  for (const mount of bodies[0].HostConfig.Mounts.filter((entry) => ['/source', '/run/token'].includes(entry.Target))) {
+  assert.deepEqual(containers.removals, [{ force: true, volumes: true }]);
+  const [{ HostConfig: { Mounts: mounts } }] = containers.requests;
+  for (const mount of mounts.filter((entry) => ['/source', '/run/token'].includes(entry.Target))) {
     await assert.rejects(stat(mount.Source), { code: 'ENOENT' });
   }
-  assert.equal(await readFile(join(bodies[0].HostConfig.Mounts.find((mount) => mount.Target === '/cache').Source, 'cached'), 'utf8'), 'cache');
+  assert.equal(await readFile(join(mounts.find((mount) => mount.Target === '/cache').Source, 'cached'), 'utf8'), 'cache');
   assert.ok(!(await readdir(images.dataRoot)).some((name) => name.startsWith('.build-run-secret-')));
 });
 
@@ -188,33 +175,21 @@ COPY --from=base /value /original
   await writeFile(join(imageRoot, 'value'), 'image');
   await saveFilesystemImage(images, { rootfsPath: imageRoot, platform: { os: 'linux', architecture: process.arch === 'x64' ? 'amd64' : process.arch },
     config: {}, tags: ['mount-base:latest'], history: [], createdBy: 'base' });
-  let body, runner;
   const sources = [];
-  const containers = {
-    containers: { async get() {return { rootfsPath: runner };} },
-    async create(value) {
-      body = value;
-      runner = await mkdtemp(join(root, 'runner-'));
-      await prepareContainerRootfs(images, await images.find(value.Image), runner);
-      return { Id: 'runner' };
-    },
-    async start() {
-      const mounts = body.HostConfig.Mounts;
-      const stage = mounts.find(({ Target }) => Target === '/stage');
-      const image = mounts.find(({ Target }) => Target === '/image');
-      const empty = mounts.find(({ Target }) => Target === '/empty');
-      assert.equal(stage.ReadOnly, false);
-      assert.equal(image.ReadOnly, true);
-      assert.equal(await readFile(stage.Source, 'utf8'), 'stage');
-      assert.equal(await readFile(image.Source, 'utf8'), 'image');
-      assert.deepEqual(await readdir(empty.Source), []);
-      sources.push(stage.Source, image.Source, empty.Source);
-      await writeFile(stage.Source, 'changed');
-      await writeFile(join(runner, 'result'), 'ready');
-    },
-    async wait() {return { StatusCode: 0 };}, async logs() {return Buffer.alloc(0);}, async kill() {},
-    async remove() {await rm(runner, { recursive: true, force: true });},
-  };
+  const containers = buildContainers(async ({ body, rootfs }) => {
+    const mounts = body.HostConfig.Mounts;
+    const stage = mounts.find(({ Target }) => Target === '/stage');
+    const image = mounts.find(({ Target }) => Target === '/image');
+    const empty = mounts.find(({ Target }) => Target === '/empty');
+    assert.equal(stage.ReadOnly, false);
+    assert.equal(image.ReadOnly, true);
+    assert.equal(await readFile(stage.Source, 'utf8'), 'stage');
+    assert.equal(await readFile(image.Source, 'utf8'), 'image');
+    assert.deepEqual(await readdir(empty.Source), []);
+    sources.push(stage.Source, image.Source, empty.Source);
+    await writeFile(stage.Source, 'changed');
+    await writeFile(join(rootfs, 'result'), 'ready');
+  });
   const image = await build({}, containers);
   const output = join(root, 'output');
   await prepareContainerRootfs(images, image, output);
@@ -236,23 +211,12 @@ RUN --mount=type=bind,from=context:latest,source=/value,target=/input echo ready
   const namedRoot = join(root, 'named');
   await mkdir(namedRoot);
   await writeFile(join(namedRoot, 'value'), 'named content');
-  let loads = 0, body, runner;
-  const containers = {
-    containers: { async get() {return { rootfsPath: runner };} },
-    async create(value) {
-      body = value;
-      runner = await mkdtemp(join(root, 'runner-'));
-      await prepareContainerRootfs(images, await images.find(value.Image), runner);
-      return { Id: 'runner' };
-    },
-    async start() {
-      const mount = body.HostConfig.Mounts.find(({ Target }) => Target === '/input');
-      assert.equal(await readFile(mount.Source, 'utf8'), 'named content');
-      assert.equal(mount.ReadOnly, true);
-    },
-    async wait() {return { StatusCode: 0 };}, async logs() {return Buffer.alloc(0);}, async kill() {},
-    async remove() {await rm(runner, { recursive: true, force: true });},
-  };
+  let loads = 0;
+  const containers = buildContainers(async ({ body }) => {
+    const mount = body.HostConfig.Mounts.find(({ Target }) => Target === '/input');
+    assert.equal(await readFile(mount.Source, 'utf8'), 'named content');
+    assert.equal(mount.ReadOnly, true);
+  });
   const image = await build({ namedContexts: { context: async () => {loads++; return { root: namedRoot };} }, pruneStages: true }, containers);
   const output = join(root, 'output');
   await prepareContainerRootfs(images, image, output);
@@ -264,25 +228,14 @@ test('A failed RUN cache seed is retried and successful caches are reused', asyn
   const definition = 'FROM scratch\nRUN --mount=type=cache,id=seeded,from=context,source=/seed,target=/cache,sharing=locked echo ready\n';
   const { root, context, images, pack, build } = await fixture(t, definition);
   pack();
-  let body, runner, cachePath;
+  let cachePath;
   const seen = [];
-  const containers = {
-    containers: { async get() {return { rootfsPath: runner };} },
-    async create(value) {
-      body = value;
-      runner = await mkdtemp(join(root, 'runner-'));
-      await prepareContainerRootfs(images, await images.find(value.Image), runner);
-      return { Id: 'runner' };
-    },
-    async start() {
-      cachePath = body.HostConfig.Mounts.find(({ Target }) => Target === '/cache').Source;
-      seen.push(await readFile(join(cachePath, 'value'), 'utf8'));
-      await writeFile(join(cachePath, 'value'), 'cached');
-    },
-    async wait() {return { StatusCode: 0 };}, async logs() {return Buffer.alloc(0);}, async kill() {},
-    async remove() {await rm(runner, { recursive: true, force: true });},
-  };
-  await assert.rejects(build({}, containers), /cache mount source does not exist/);
+  const containers = buildContainers(async ({ body }) => {
+    cachePath = body.HostConfig.Mounts.find(({ Target }) => Target === '/cache').Source;
+    seen.push(await readFile(join(cachePath, 'value'), 'utf8'));
+    await writeFile(join(cachePath, 'value'), 'cached');
+  });
+  await assert.rejects(build({}, containers), /failed to compute cache key: "\/seed": not found/);
   await mkdir(join(context, 'seed'));
   await writeFile(join(context, 'seed', 'value'), 'seed');
   pack();
@@ -378,7 +331,30 @@ test('WORKDIR and COPY follow linked directories in the image without replacing 
   assert.ok((await lstat(join(output, 'tree', 'latest.jar'))).isSymbolicLink());
   assert.equal(await readFile(join(output, 'parents', 'lib', 'one.jar'), 'utf8'), 'one');
   await assert.rejects(build({ dockerfileContent: 'FROM scratch AS base\nCOPY value /value\nFROM scratch\nCOPY --from=base /*.jar /\n' }),
-    /COPY source does not exist: \/\*\.jar/);
+    /COPY failed: no source files were specified/);
+});
+
+test('COPY patterns that match nothing are optional', async (t) => {
+  const { root, context, images, pack, build } = await fixture(t, 'FROM scratch AS base\nCOPY package.json yarn.lock* ./\n'
+    + 'FROM scratch\nCOPY --from=base /package.json /*.lock /app/\n');
+  await writeFile(join(context, 'package.json'), '{}');
+  pack();
+  for (const buildkit of [true, false]) {
+    const output = join(root, 'output-' + buildkit);
+    await prepareContainerRootfs(images, await build({ buildkit }), output);
+    assert.deepEqual(await readdir(output), ['app']);
+    assert.deepEqual(await readdir(join(output, 'app')), ['package.json']);
+  }
+  for (const source of ['*.lock', '--from=base /*.lock']) {
+    const dockerfileContent = 'FROM scratch AS base\nCOPY package.json /\nFROM scratch\nCOPY ' + source + ' /app/\n';
+    // BuildKit builds an empty layer. The classic builder needs at least one file.
+    assert.ok((await build({ dockerfileContent, buildkit: true })).id);
+    await assert.rejects(build({ dockerfileContent }), /COPY failed: no source files were specified/);
+  }
+  await assert.rejects(build({ dockerfileContent: 'FROM scratch\nCOPY locks/*.lock package.json /app/\n', buildkit: true }),
+    /lstat \/locks: no such file or directory/);
+  await assert.rejects(build({ dockerfileContent: 'FROM scratch\nCOPY yarn.lock package.json /app/\n', buildkit: true }),
+    /failed to compute cache key: "\/yarn.lock": not found/);
 });
 
 test('COPY copies the target of a linked context source and tracks changes to it', async (t) => {
@@ -408,7 +384,7 @@ test('COPY copies the target of a linked context source and tracks changes to it
     }
   }
   for (const source of ['to-hidden', 'escape', 'hidden']) {
-    await assert.rejects(build({ dockerfileContent: 'FROM scratch\nCOPY ' + source + ' /\n' }), /did not match any files/, source);
+    await assert.rejects(build({ dockerfileContent: 'FROM scratch\nCOPY ' + source + ' /\n' }), /file not found in build context/, source);
   }
 });
 

@@ -34,6 +34,7 @@ export function parseImageReference(value: string, tagOverride?: string): Parsed
     || firstComponent.includes(':')
     || firstComponent === 'localhost'
     || firstComponent.startsWith('[')
+    || firstComponent !== firstComponent.toLowerCase()
   );
 
   let registry = hasRegistry ? firstComponent : 'docker.io';
@@ -74,6 +75,22 @@ export function parseImageReference(value: string, tagOverride?: string): Parsed
     : registry + '/' + repository;
 
   return { registry, registryHost, repository, familiarName, tag, digest };
+}
+
+/** Says in Docker's words what is wrong with the name of an image. Returns nothing for a valid one. */
+export function imageNameProblem(name: string): string | undefined {
+  if (/^[a-f0-9]{64}$/.test(name)) {return 'invalid repository name (' + name + '), cannot specify 64-byte hexadecimal strings';}
+  try {
+    parseImageReference(name);
+    return undefined;
+  } catch (error) {
+    if (!(error instanceof InvalidImageReferenceError)) {throw error;}
+    const [first = '', ...rest] = name.split('/');
+    const domain = rest.length > 0 && (/[.:]/.test(first) || first === 'localhost' || first !== first.toLowerCase());
+    const path = domain ? rest.join('/') : rest.length ? name : 'library/' + name;
+    const repository = path.split(':', 1)[0]!;
+    return 'invalid reference format' + (repository === repository.toLowerCase() ? '' : ': repository name (' + repository + ') must be lowercase');
+  }
 }
 
 export function normalizeDigest(value: string, reference = value): string {

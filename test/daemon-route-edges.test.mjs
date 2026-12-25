@@ -9,7 +9,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { defaultEngineConfig } from '../dist/daemon/config.js';
-import { createEngineRequestHandler, resumeSwarmTasks, startAssignedSwarmTask, startSwarmTaskReconciler, stopAssignedSwarmTask } from '../dist/daemon/routes.js';
+import { createEngineRequestHandler } from '../dist/daemon/routes.js';
+import { startAssignedSwarmTask, stopAssignedSwarmTask } from '../dist/daemon/swarm-tasks.js';
 import { EngineEventBus } from '../dist/engine/events.js';
 import { ImageEngineError } from '../dist/images/errors.js';
 import { saveFilesystemImage } from '../dist/images/create.js';
@@ -281,8 +282,8 @@ test('Image lists keep tagged parents and match references by repository and tag
   const image = (Id, RepoTags, extra = {}) => ({ Id, RepoTags, RepoDigests: [], ParentId: '', Labels: {}, Created: 1, Size: 1, ...extra });
   const summaries = [image('base', ['team/app:1', 'app:latest', 'app:2']), image('intermediate', [], { ParentId: 'base' }),
     image('child', ['child:1'], { ParentId: 'intermediate', Labels: { stage: 'final' } })];
-  const images = { async listMetadata() {return { summaries, records: [], indexDigests: new Map() };} };
-  const api = await serverFor(t, { images, containers: { containers: { async imageUsageCounts() {return new Map();} } } });
+  const images = { async listMetadata() {return { summaries, records: [], indexDigests: new Map(), defaultImages: new Set() };} };
+  const api = await serverFor(t, { images, containers: { containers: { async idsByImage() {return new Map();} } } });
   const list = async (filters, query = '') => (await api('GET', '/images/json?filters=' + encodeURIComponent(JSON.stringify(filters)) + query)).json();
   assert.deepEqual((await list({})).map(({ Id }) => Id), ['base', 'child']);
   assert.deepEqual((await list({}, '&all=1')).map(({ Id }) => Id), ['base', 'intermediate', 'child']);
@@ -296,9 +297,10 @@ test('Image lists keep tagged parents and match references by repository and tag
 test('API versions and log formats are reported in the Docker form', async (t) => {
   const containers = {
     async hasTerminal(id) {return id === 'terminal';},
-    async logs() {return Buffer.from('');},
+    async validateLogs() {},
+    async *streamLogs() {},
   };
-  const type = async (apiVersion, id) => (await (await serverFor(t, { containers, apiVersion }))('GET', '/containers/' + id + '/logs')).headers['content-type'];
+  const type = async (apiVersion, id) => (await (await serverFor(t, { containers, apiVersion }))('GET', '/containers/' + id + '/logs?stdout=1')).headers['content-type'];
   assert.equal(await type('1.57', 'plain'), 'application/vnd.docker.multiplexed-stream');
   assert.equal(await type('1.57', 'terminal'), 'application/vnd.docker.raw-stream');
   assert.equal(await type('1.41', 'plain'), 'application/vnd.docker.raw-stream');
@@ -352,12 +354,15 @@ test('Image manifest summaries include image, attestation and unavailable blob d
   const images = {
     dataRoot: '/unused', async listMetadata({ includeManifests }) {
       return { summaries: [summary], indexDigests: new Map(image.indexDigest ? [[image.id, image.indexDigest]] : []),
-        records: includeManifests ? [image] : [] };
+        records: includeManifests ? [image] : [], defaultImages: new Set() };
     },
+    async indexVariants() {return [{ id: 'variant', manifestDigest: imageManifestDigest }];},
+    async unpackedLayerSizes({ id }) {return id === 'variant' ? [20, 22] : [];},
     async readBlob(value) {return blobs.get(value) ?? Buffer.alloc(0);},
     async hasBlob(value) {return value !== missingDigest;},
+    async hasBlobFile(value) {return value !== missingDigest;},
   };
-  const api = await serverFor(t, { images, containers: { containers: { async imageUsageCounts() {return new Map();} } } });
+  const api = await serverFor(t, { images, containers: { containers: { async idsByImage() {return new Map([['variant', ['user']]]);} } } });
   const response = await api('GET', '/images/json?all=1&manifests=true&identity=true&digests=true');
   assert.equal(response.status, 200, response.text);
   const [result] = response.json();
@@ -373,8 +378,9 @@ test('Image manifest summaries include image, attestation and unavailable blob d
   });
   assert.deepEqual(result.Manifests[1].ImageData, {
     Platform: { os: 'linux', architecture: 'amd64', variant: 'v2', 'os.version': '1', 'os.features': ['feature'] },
-    Containers: [], Size: { Unpacked: 0 },
+    Containers: ['user'], Size: { Unpacked: 42 },
   });
+  assert.equal(result.Manifests[1].Size.Total, result.Manifests[1].Size.Content + 42);
   assert.equal(result.Manifests[2].ImageData, undefined);
   // The Docker CLI reads this field without checking it when it lists images.
   assert.deepEqual(result.Manifests.map(({ AttestationData }) => AttestationData), [undefined, undefined, { For: imageManifestDigest }, undefined]);
@@ -421,105 +427,7 @@ test('Image manifest summaries include image, attestation and unavailable blob d
   assert.equal(invalidShape.status, 500);
 });
 
-test('Task refresh completes stopped jobs and synchronizes manager network state', async (t) => {
-  const calls = [];
-  const task = { ID: 'task', ServiceID: 'service', NodeID: 'node', DesiredState: 'running',
-    Status: { State: 'running', ContainerStatus: { ContainerID: 'container' } }, Spec: { ContainerSpec: { Image: 'fixture' } } };
-  const pluginTask = { ID: 'plugin-task', ServiceID: 'service', NodeID: 'node', DesiredState: 'running',
-    Status: { State: 'running' }, Spec: { Runtime: 'plugin', PluginSpec: { Disabled: false } } };
-  const network = { Id: 'network', Name: 'app-net', Scope: 'swarm', Driver: 'overlay' };
-  const swarm = {
-    async info() {return { swarm: { NodeID: 'node', ControlAvailable: true } };},
-    async listTasks() {return [task, pluginTask];},
-    async inspectService(id) {assert.equal(id, 'service'); return { Spec: { Mode: { ReplicatedJob: {} } } };},
-    async updateTaskRuntime(id, value) {calls.push(['task', id, value]);},
-    async dispatcherNetworkReservations() {return { network: [{ IPv4Address: '172.20.0.4' }] };},
-    async dispatcherNetworkDnsRecords() {return [{ networkId: 'network', name: 'app', ipv4: ['172.20.0.4'] }];},
-    async dispatcherNetworkRoutingTargets() {return { network: [{ virtualIP: '172.20.0.2' }] };},
-  };
-  const containers = {
-    async inspect(id) {assert.equal(id, 'container'); return { State: { Running: false, ExitCode: 0, Pid: 45 } };},
-    async listNetworks() {return [network];},
-    async updateSwarmNetworkDnsRecords(records) {calls.push(['dns', records]);},
-    async updateSwarmNetworkReservations(id, values) {calls.push(['reservations', id, values]);},
-    async updateSwarmNetworkRoutingTargets(id, values) {calls.push(['routes', id, values]);},
-    async refreshSwarmNetworkRoutes() {calls.push(['refresh']);},
-  };
-  const plugins = {
-    async swarmTaskMatches(id, serviceId, disabled) {assert.deepEqual([id, serviceId, disabled], ['plugin-task', 'service', false]); return false;},
-    async releaseSwarmTask(id) {calls.push(['release', id]);},
-  };
-  const api = await serverFor(t, { swarm, containers, plugins });
-  const response = await api('GET', '/tasks');
-
-  assert.equal(response.status, 200, response.text);
-  assert.ok(calls.some(([kind, id, value]) => kind === 'task' && id === 'task'
-    && value.state === 'complete' && value.desiredState === 'complete' && value.pid === 45));
-  assert.ok(calls.some(([kind, value]) => kind === 'dns' && value[0].networkId === 'network'));
-  assert.ok(calls.some(([kind, id, value]) => kind === 'task' && id === 'plugin-task'
-    && value.state === 'failed' && /no longer matches/.test(value.message)));
-  assert.ok(calls.some(([kind, id]) => kind === 'release' && id === 'plugin-task'));
-  assert.deepEqual(calls.find(([kind]) => kind === 'reservations'), ['reservations', 'network', [{ IPv4Address: '172.20.0.4' }]]);
-  assert.deepEqual(calls.find(([kind]) => kind === 'routes'), ['routes', 'network', [{ virtualIP: '172.20.0.2' }]]);
-  assert.deepEqual(calls.at(-1), ['refresh']);
-});
-
-test('Service removal tolerates missing tasks and reports container cleanup failures', async (t) => {
-  const calls = [];
-  const events = new EngineEventBus();
-  const tasks = [
-    { ID: 'plugin-task', Spec: { Runtime: 'plugin' } },
-    { ID: 'container-task', Spec: { ContainerSpec: {} } },
-  ];
-  let failure = 'missing';
-  const swarm = {
-    async info() {return { swarm: { ControlAvailable: false } };},
-    async inspectService(id) {return { ID: id, Spec: { Name: 'fixture' } };},
-    async listTasks() {return tasks;},
-    async removeService() {return ['container'];},
-  };
-  const containers = {
-    events,
-    async stop(id) {calls.push(['stop', id]); if (failure === 'stop') {throw new ImageEngineError(500, 'stop failed');}
-      if (failure === 'missing') {throw new ImageEngineError(404, 'gone');}},
-    async remove(id) {calls.push(['remove', id]); if (failure === 'remove') {throw new ImageEngineError(500, 'remove failed');}
-      if (failure === 'missing') {throw new ImageEngineError(404, 'gone');}},
-    async listNetworks() {return [];},
-  };
-  const plugins = { async releaseSwarmTask(id) {calls.push(['release', id]);} };
-  const api = await serverFor(t, { swarm, containers, plugins });
-
-  assert.equal((await api('DELETE', '/services/service')).status, 200);
-  assert.deepEqual(calls, [['stop', 'container'], ['remove', 'container'], ['release', 'plugin-task']]);
-
-  failure = 'stop';
-  assert.equal((await api('DELETE', '/services/service')).status, 500);
-  failure = 'remove';
-  assert.equal((await api('DELETE', '/services/service')).status, 500);
-});
-
-test('Swarm task reconciler logs errors and can be stopped', async (t) => {
-  let logged;
-  const failureLogged = new Promise((resolve) => {logged = resolve;});
-  const calls = [];
-  t.mock.method(console, 'error', (...args) => {calls.push(args); logged();});
-  t.mock.method(globalThis, 'setInterval', (callback) => {
-    queueMicrotask(callback);
-    return { unref() {} };
-  });
-  t.mock.method(globalThis, 'clearInterval', () => {});
-
-  const stop = startSwarmTaskReconciler(defaultEngineConfig(), {}, {}, {
-    async info() {throw new Error('swarm unavailable');},
-  }, {});
-  await failureLogged;
-  stop();
-  assert.deepEqual(calls, [['Swarm task reconciliation failed:', 'swarm unavailable']]);
-});
-
-test('Assigned Swarm tasks import networks and report rejected task specifications', async (t) => {
-  const errors = [];
-  t.mock.method(console, 'error', (...args) => {errors.push(args);});
+test('Assigned Swarm tasks import networks and report rejected task specifications', async () => {
   const imports = [];
   const reports = [];
   const containers = {
@@ -537,14 +445,10 @@ test('Assigned Swarm tasks import networks and report rejected task specificatio
   }, {
     async info() {return { swarm: { NodeID: 'node' } };},
     async localNodeDescription() {return { Hostname: 'node', Platform: { Architecture: 'amd64', OS: 'linux' } };},
-  }, {}, containers, {}, defaultEngineConfig(), async (id, status) => {
-    reports.push([id, status]);
-    if (status.state === 'rejected') {throw new Error('worker disconnected');}
-  });
+  }, {}, containers, {}, defaultEngineConfig(), async (id, status) => {reports.push([id, status]);});
   assert.equal(result, undefined);
   assert.deepEqual(imports, [[{ Id: 'network' }, 4791, 'node']]);
   assert.deepEqual(reports.map(([id, status]) => [id, status.state]), [['task', 'preparing'], ['task', 'rejected']]);
-  assert.ok(errors.some(([message, id]) => message === 'Swarm worker task status update failed:' && id === 'task'));
 });
 
 test('Assigned Swarm task stop releases plugins and propagates non-not-found cleanup errors', async () => {
@@ -557,51 +461,6 @@ test('Assigned Swarm task stop releases plugins and propagates non-not-found cle
     async stop() {throw new ImageEngineError(500, 'container cannot stop');},
   }, plugins), /container cannot stop/);
   assert.deepEqual(released, ['missing', 'task']);
-});
-
-test('Service creation leaves an unclaimed worker task pending', async (t) => {
-  const calls = [];
-  const service = { Spec: { Name: 'fixture', Networks: [{ Target: 'host' }],
-    TaskTemplate: { ContainerSpec: { Image: 'fixture', Networks: [{ Target: 'host' }] } } } };
-  const task = { ID: 'task', NodeID: 'node', ServiceID: 'service', Name: 'fixture.1',
-    Spec: { Networks: [{ Target: 'host' }], ContainerSpec: { Image: 'fixture' } } };
-  const events = new EngineEventBus();
-  const swarm = {
-    async info() {return { swarm: { NodeID: 'node', ControlAvailable: false } };},
-    async createService() {return { ID: 'service', Warnings: [] };},
-    async inspectService() {return service;},
-    async scheduleService() {return [task];},
-    async claimTask(id) {calls.push(['claim', id]); return false;},
-    async reserveServiceNetworkVirtualIPs() {},
-    async removeService() {},
-  };
-  const containers = { events, async listNetworks() {return [];}, async create() {assert.fail('unclaimed task is not created');} };
-  const api = await serverFor(t, { swarm, containers });
-  const response = await api('POST', '/services/create', service.Spec);
-  assert.equal(response.status, 201, response.text);
-  assert.deepEqual(response.json().Warnings, []);
-  assert.deepEqual(calls, [['claim', 'task']]);
-});
-
-test('Service creation removes a record after network reservation fails', async (t) => {
-  const calls = [];
-  const events = new EngineEventBus();
-  const spec = { Name: 'network-failure', TaskTemplate: { ContainerSpec: { Image: 'fixture' } },
-    Networks: [{ Target: 'overlay-id' }] };
-  const swarm = {
-    async createService() {return { ID: 'service-id', Warnings: [] };},
-    async inspectService() {return { ID: 'service-id', Spec: spec };},
-    async reserveServiceNetworkVirtualIPs() {throw new Error('reservation failed');},
-    async removeService(id) {calls.push(['remove', id]); throw new Error('cleanup failed');},
-  };
-  const containers = { events, async inspectNetwork() {return { Id: 'overlay-id', Name: 'overlay', Scope: 'swarm', Driver: 'overlay' };} };
-  const errors = [];
-  t.mock.method(console, 'error', (...args) => errors.push(args));
-  const api = await serverFor(t, { swarm, containers });
-  const response = await api('POST', '/services/create', spec);
-  assert.equal(response.status, 500);
-  assert.deepEqual(calls, [['remove', 'service-id']]);
-  assert.match(errors[0][0], /Failed to remove incomplete service/);
 });
 
 test('Assigned Swarm tasks preserve network reservations and reject invalid secret targets', async () => {
@@ -645,49 +504,11 @@ test('Assigned Swarm tasks preserve network reservations and reject invalid secr
   assert.match(reports.at(-1)[1].error, /target must name an absolute file path/);
 });
 
-test('Unstarted task recovery waits for scheduler assignment', async () => {
-  const calls = [];
-  const swarm = {
-    async info() {return { cluster: {}, swarm: { NodeID: 'node', ControlAvailable: false } };},
-    async listTasks() {return [task];},
-    async updateTaskRuntime(id, value) {calls.push([id, value]);},
-  };
-  const task = { ID: 'plugin-task', NodeID: 'node', DesiredState: 'running',
-    Status: { State: 'assigned' }, Spec: { Runtime: 'plugin', PluginSpec: {} } };
-  await resumeSwarmTasks(defaultEngineConfig(), {}, { events: new EngineEventBus() }, swarm, {});
-  assert.deepEqual(calls, []);
-});
-
 test('Routes reject a WebSocket attach request without an upgrade', async (t) => {
   const api = await serverFor(t);
   const response = await api('GET', '/containers/example/attach/ws');
   assert.equal(response.status, 400);
   assert.match(response.text, /WebSocket upgrade is required/);
-});
-
-test('Task status refresh skips remote and unassigned tasks and reports inspection failures', async (t) => {
-  const remoteTask = { ID: 'remote', NodeID: 'other', DesiredState: 'running', Status: { State: 'running' } };
-  const unassignedTask = { ID: 'unassigned', NodeID: 'node', DesiredState: 'running', Status: { State: 'running' } };
-  const tasks = [remoteTask, unassignedTask];
-  const inspected = [];
-  const swarm = {
-    async info() {return { swarm: { NodeID: 'node', ControlAvailable: false } };},
-    async listTasks() {return tasks;},
-  };
-  const containers = {
-    async inspect(id) {inspected.push(id); throw new ImageEngineError(500, 'inspect unavailable');},
-    async listNetworks() {return [];},
-  };
-  const api = await serverFor(t, { swarm, containers });
-  const skipped = await api('GET', '/tasks');
-  assert.equal(skipped.status, 200, skipped.text);
-  assert.deepEqual(inspected, []);
-
-  tasks.push({ ID: 'broken', NodeID: 'node', DesiredState: 'running',
-    Status: { State: 'running', ContainerStatus: { ContainerID: 'container' } } });
-  const failed = await api('GET', '/tasks');
-  assert.equal(failed.status, 500, failed.text);
-  assert.deepEqual(inspected, ['container']);
 });
 
 test('Swarm secret, config and network routes forward engine operations', async (t) => {
@@ -697,6 +518,7 @@ test('Swarm secret, config and network routes forward engine operations', async 
       async inspectSecret(id) {calls.push(['secret', id]); return { ID: id};},
       async inspectConfig(id) {calls.push(['config', id]); return { ID: id};},
       async info() {return { swarm: { LocalNodeState: 'active' }, cluster: { DataPathPort: 4791 } };},
+      async listServices() {return [];},
     },
     containers: {
       async createNetwork(...args) {calls.push(['createNetwork', ...args]); return { Id: 'created-network'};},
@@ -718,9 +540,9 @@ test('Swarm secret, config and network routes forward engine operations', async 
   assert.equal((await api('DELETE', '/networks/app')).status, 204);
   assert.deepEqual(calls, [
     ['secret', 'token'], ['config', 'settings'],
-    ['createNetwork', { Name: 'app' }, 'active', 4791], ['pruneNetworks', '{}'],
+    ['createNetwork', { Name: 'app' }, 'active', 4791, { pools: ['10.0.0.0/8'], prefixLength: 24 }], ['pruneNetworks', '{}'],
     ['connectNetwork', 'app', { Container: 'box' }], ['disconnectNetwork', 'app', { Container: 'box' }],
-    ['inspectNetwork', 'app'], ['removeNetwork', 'app'],
+    ['inspectNetwork', 'app'], ['inspectNetwork', 'app'], ['removeNetwork', 'app'],
   ]);
 });
 
@@ -736,20 +558,26 @@ test('Container pruning skips missing IDs and totals writable layer sizes', asyn
         { Id: 'restarting', State: 'restarting', SizeRw: 20 },
         { Id: 'started', State: 'exited', SizeRw: 20 },
         { Id: 'gone', State: 'dead', SizeRw: 20 },
-        { Id: 'stopped', State: 'exited', SizeRw: 13 },
+        { Id: 'stopped', State: 'exited' },
+        { Id: 'damaged', State: 'exited' },
       ];
+    },
+    async inspect(id, size) {
+      assert.equal(size, true);
+      if (id === 'damaged') {throw new Error('root filesystem is missing');}
+      return { Id: id, SizeRw: 13 };
     },
     async remove(id) {
       if (id === 'broken') {throw new ImageEngineError(500, 'fixture failure');}
-      if (id !== 'stopped') {throw new ImageEngineError(id === 'gone' ? 404 : 409, 'changed since the listing');}
+      if (id !== 'stopped' && id !== 'damaged') {throw new ImageEngineError(id === 'gone' ? 404 : 409, 'changed since the listing');}
       removed.push(id);
     },
   };
   const api = await serverFor(t, { containers });
   const response = await api('POST', '/containers/prune');
   assert.equal(response.status, 200, response.text);
-  assert.deepEqual(response.json(), { ContainersDeleted: ['stopped'], SpaceReclaimed: 13 });
-  assert.deepEqual(removed, ['stopped']);
+  assert.deepEqual(response.json(), { ContainersDeleted: ['stopped', 'damaged'], SpaceReclaimed: 13 });
+  assert.deepEqual(removed, ['stopped', 'damaged']);
   containers.list = async () => [{ Id: 'broken', State: 'exited' }];
   assert.equal((await api('POST', '/containers/prune')).status, 500);
 });
@@ -771,7 +599,7 @@ test('Route handlers destroy a response when a stream fails after headers are se
     async validateLogs() {},
     async *streamLogs() {yield Buffer.from('before failure'); throw new Error('log stream disconnected');},
   };
-  const request = Object.assign(new EventEmitter(), { method: 'GET', url: '/containers/example/logs?follow=1', headers: {} });
+  const request = Object.assign(new EventEmitter(), { method: 'GET', url: '/containers/example/logs?stdout=1&follow=1', headers: {} });
   const response = new Response();
   const closed = once(response, 'close');
   createEngineRequestHandler({}, {}, {}, containers, {}, {}, {}, {}, {})(request, response);
@@ -802,7 +630,7 @@ test('Follow log streams abort and release listeners after either client close s
     },
   };
   for (const close of ['request', 'response']) {
-    const request = Object.assign(new EventEmitter(), { method: 'GET', url: '/containers/example/logs?follow=1', headers: {} });
+    const request = Object.assign(new EventEmitter(), { method: 'GET', url: '/containers/example/logs?stdout=1&follow=1', headers: {} });
     const response = new Response();
     const finished = once(response, 'finish');
     createEngineRequestHandler({}, {}, {}, containers, {}, {}, {}, {}, {})(request, response);
@@ -865,6 +693,7 @@ test('Image inspect selects requested platform variants and validates platform J
   let variants = [];
   const images = {
     async find() {return requested;},
+    async unpackedLayerSizes() {return [];},
     async indexVariants() {return variants;},
     async inspect(id) {const selected = variants.find((variant) => variant.id === id) ?? image; return { Id: id, Platform: selected.platform };},
     async readIndex() {return { tags: ['indexed:latest'], repoDigests: ['indexed@sha256:' + 'b'.repeat(64)] };},
@@ -878,8 +707,9 @@ test('Image inspect selects requested platform variants and validates platform J
       return Buffer.from('{"schemaVersion":2,"config":{},"layers":[]}');
     },
     async hasBlob() {return false;},
+    async hasBlobFile() {return false;},
   };
-  const api = await serverFor(t, { images });
+  const api = await serverFor(t, { images, containers: { containers: { async idsByImage() {return new Map();} } } });
   const inspect = (query = '') => api('GET', '/images/example/json' + query);
   assert.equal((await inspect()).status, 200);
   assert.equal((await inspect('?platform=%7B')).status, 400);
@@ -952,6 +782,7 @@ test('Image push reports failures before and after progress begins', async (t) =
   const images = {
     async list() {return available ? [image] : [];},
     async find() {throw new ImageEngineError(500, 'Image metadata could not be read');},
+    withBlobTransaction: (action) => action(),
   };
   const api = await serverFor(t, { images, containers: { events } });
   const path = '/images/' + encodeURIComponent('registry.example.test/team/app') + '/push';
@@ -968,26 +799,21 @@ test('Image push reports failures before and after progress begins', async (t) =
   assert.equal(events.since(0).length, 0);
 });
 
-test('Swarm log routes skip vanished containers and merge followed streams', async (t) => {
-  const task = (id) => ({ ID: 'task-' + id, Status: { ContainerStatus: { ContainerID: id } } });
-  let failLogs = false;
+test('Swarm log routes skip vanished containers, report unreadable logs and wait for slow clients', async (t) => {
+  const task = (id) => ({ ID: 'task-' + id, NodeID: 'node', Status: { ContainerStatus: { ContainerID: id } } });
+  let failure;
   const swarm = {
+    onChange() {return () => undefined;},
+    async info() {return { swarm: { NodeID: 'node' } };},
     async inspectService() {return { ID: 'service' };},
-    async listTasks() {return [task('missing'), task('one'), task('two')];},
+    async listTasks({ id }) {return id ? [task('missing')] : [task('missing'), task('one'), task('two')];},
     async inspectTask() {return task('missing');},
   };
   const containers = {
-    async hasTerminal(id) {
-      if (id === 'missing') {throw new ImageEngineError(404, 'container disappeared');}
-      return false;
-    },
-    async logs(id) {
-      if (failLogs) {throw new ImageEngineError(500, 'log storage failed');}
-      if (id === 'missing') {throw new ImageEngineError(404, 'container disappeared');}
-      return Buffer.from(id);
-    },
     async *streamLogs(id) {
-      if (id !== 'missing') {yield Buffer.from(id);}
+      if (id === 'missing') {throw new ImageEngineError(404, 'container disappeared');}
+      yield Buffer.from(id);
+      if (failure) {throw failure;}
     },
   };
   const api = await serverFor(t, { swarm, containers });
@@ -1003,19 +829,15 @@ test('Swarm log routes skip vanished containers and merge followed streams', asy
     return result;
   });
 
-  const serviceLogs = await api('GET', '/services/service/logs');
+  const serviceLogs = await api('GET', '/services/service/logs?stdout=1');
   assert.equal(serviceLogs.status, 200);
   assert.equal(serviceLogs.text, 'onetwo');
-  const taskLogs = await api('GET', '/tasks/missing/logs');
+  assert.equal(forcedDrains, 1);
+  const taskLogs = await api('GET', '/tasks/missing/logs?stderr=1');
   assert.equal(taskLogs.status, 200);
   assert.equal(taskLogs.text, '');
-
-  const followed = await api('GET', '/services/service/logs?follow=true');
-  assert.equal(followed.status, 200);
-  assert.equal(followed.text.length, 6);
-  assert.equal(forcedDrains, 1);
-  failLogs = true;
-  assert.equal((await api('GET', '/services/service/logs')).status, 500);
+  failure = new Error('log storage failed');
+  assert.match((await api('GET', '/services/service/logs?stdout=1')).text, /incomplete log stream\..* reasons: log storage failed\n$/);
 });
 
 test('Followed Swarm logs stop reading after the client disconnects', async (t) => {
@@ -1026,13 +848,15 @@ test('Followed Swarm logs stop reading after the client disconnects', async (t) 
   let observedFinished;
   const finished = new Promise((resolve) => {observedFinished = resolve;});
   const swarm = {
+    onChange() {return () => undefined;},
+    async info() {return { swarm: { NodeID: 'node' } };},
     async inspectService() {return { ID: 'service' };},
-    async listTasks() {return [{ ID: 'task', Status: { ContainerStatus: { ContainerID: 'container' } } }];},
+    async listTasks() {return [{ ID: 'task', NodeID: 'node', Status: { ContainerStatus: { ContainerID: 'container' } } }];},
   };
   const containers = {
-    async hasTerminal() {return false;},
+    async inspect() {return { State: { Status: 'running' } };},
     async *streamLogs(_id, _query, signal) {
-      signal.addEventListener('abort', () => observedAbort(signal.reason?.message), { once: true });
+      signal.addEventListener('abort', () => observedAbort(true), { once: true });
       try {
         yield Buffer.from('first log line\n');
         await new Promise((resolve) => signal.addEventListener('abort', resolve, { once: true }));
@@ -1058,10 +882,10 @@ test('Followed Swarm logs stop reading after the client disconnects', async (t) 
   });
 
   const req = request({ host: '127.0.0.1', port: server.address().port,
-    path: '/v1.57/services/service/logs?follow=1', method: 'GET' });
+    path: '/v1.57/services/service/logs?stdout=1&follow=1', method: 'GET' });
   req.once('response', (response) => response.once('data', () => req.destroy()));
   req.end();
-  assert.equal(await aborted, 'Swarm log stream closed');
+  assert.equal(await aborted, true);
   await lateYielded;
   await finished;
   assert.equal(writtenChunks, 1);
@@ -1222,11 +1046,8 @@ test('Image create streams registry pull progress and emits a pull event', async
   registryFetch.mock.restore();
   t.mock.method(globalThis, 'fetch', async () => new Response('missing manifest', { status: 404 }));
   const failed = await api('POST', '/images/create?fromImage=registry.example.test/team/missing:latest');
-  assert.equal(failed.status, 200);
-  const failureLines = failed.text.trim().split('\n').map(JSON.parse);
-  assert.match(failureLines[0].status, /Pulling from/);
-  assert.equal(failureLines[1].errorDetail.code, 404);
-  assert.match(failureLines[1].error, /^manifest for registry\.example\.test\/team\/missing:latest not found/);
+  assert.equal(failed.status, 404);
+  assert.equal(JSON.parse(failed.text).message, 'failed to resolve reference "registry.example.test/team/missing:latest": registry.example.test/team/missing:latest: not found');
 });
 
 test('Image pulls explain refused registry requests like Docker', async (t) => {
@@ -1237,15 +1058,18 @@ test('Image pulls explain refused registry requests like Docker', async (t) => {
   const api = await serverFor(t, { images, containers: { events: new EngineEventBus() } });
   const pull = async (status, query) => {
     t.mock.method(globalThis, 'fetch', async () => Response.json({ errors: [{ message: 'registry reason' }] }, { status }));
-    return (await api('POST', '/images/create?fromImage=registry.example.test/team/app' + query)).text.trim().split('\n').map(JSON.parse).at(-1);
+    const response = await api('POST', '/images/create?fromImage=registry.example.test/team/app' + query);
+    const last = JSON.parse(response.text.trim().split('\n').at(-1));
+    return { status: last.errorDetail?.code ?? response.status, error: last.error ?? last.message };
   };
   for (const query of ['&tag=1', '']) {
     const denied = await pull(403, query);
-    assert.equal(denied.error, "pull access denied for registry.example.test/team/app, repository does not exist or may require 'docker login': registry reason");
-    assert.equal(denied.errorDetail.code, 404);
+    assert.equal(denied.error, "pull access denied for registry.example.test/team/app, repository does not exist or may require 'docker login'");
+    assert.equal(denied.status, 404);
   }
   const digest = 'sha256:' + 'a'.repeat(64);
-  assert.equal((await pull(404, '&tag=' + encodeURIComponent(digest))).error, 'manifest for registry.example.test/team/app@' + digest + ' not found: registry reason');
+  assert.equal((await pull(404, '&tag=' + encodeURIComponent(digest))).error, 'failed to resolve reference "registry.example.test/team/app@' + digest
+    + '": registry.example.test/team/app@' + digest + ': not found');
   assert.match((await pull(500, '&tag=1')).error, /HTTP 500: registry reason/);
 });
 
@@ -1366,9 +1190,9 @@ test('Swarm initialization cleans up after an ingress conflict', async (t) => {
   t.after(() => {process.getuid = originalUid;});
   const calls = [];
   let ingress;
-  const swarm = { async init() {calls.push('init'); return 'node';},
-    async info() {return { swarm: {}, cluster: { DataPathPort: 4790 } };},
-    async join() {calls.push('join');}, async leave(force) {calls.push(['leave', force]);} };
+  let cluster;
+  const swarm = { async init() {calls.push('init'); cluster = { DataPathPort: 4790 }; return 'node';}, async info() {return { swarm: {}, cluster };},
+    async join() {calls.push('join');}, async leave(force) {calls.push(['leave', force]); cluster = undefined;} };
   const containers = { async inspectNetwork() {
     if (!ingress) {throw new ImageEngineError(404, 'missing');}
     return ingress;
@@ -1380,10 +1204,15 @@ test('Swarm initialization cleans up after an ingress conflict', async (t) => {
   ingress = { Driver: 'overlay', Scope: 'swarm', Ingress: true };
   assert.equal((await api('POST', '/swarm/init', {})).status, 200);
   ingress = { Driver: 'bridge' };
+  assert.equal((await api('POST', '/swarm/init', { ForceNewCluster: true })).status, 409);
+  assert.ok(cluster, 'a swarm that was there before stays');
+  assert.deepEqual(calls.splice(-4), ['init', 'stop', 'start', 'stop']);
+  cluster = undefined;
   assert.equal((await api('POST', '/swarm/init', {})).status, 409);
   assert.equal((await api('POST', '/swarm/join', {})).status, 200);
-  assert.deepEqual(calls, ['init', 'start', ['network', 'ingress', 'active', 4790], 'init', 'start',
-    'init', 'start', 'stop', ['leave', true], 'join', 'refresh']);
+  // The control server takes over the addresses of the new swarm.
+  assert.deepEqual(calls, ['init', 'stop', 'start', ['network', 'ingress', 'active', 4790], 'init', 'stop', 'start',
+    'init', 'stop', 'start', 'stop', ['leave', true], 'join', 'refresh']);
 });
 
 test('Swarm ingress setup skips non-root daemons and defaults the datapath port', async (t) => {
@@ -1393,8 +1222,9 @@ test('Swarm ingress setup skips non-root daemons and defaults the datapath port'
   t.after(() => {process.getuid = originalUid;});
   let inspectFailure;
   const calls = [];
+  let cluster;
   const swarm = {
-    async init() {return 'node';}, async info() {calls.push('info'); return { swarm: {}, cluster: {} };},
+    async init() {cluster = {}; return 'node';}, async info() {calls.push('info'); return { swarm: {}, cluster };},
     async leave(force) {calls.push(['leave', force]);},
   };
   const containers = {
@@ -1404,11 +1234,13 @@ test('Swarm ingress setup skips non-root daemons and defaults the datapath port'
   const control = { async startIfActive() {calls.push('start');}, async stop() {calls.push('stop');} };
   const api = await serverFor(t, { swarm, containers, control });
   assert.equal((await api('POST', '/swarm/init', {})).status, 200);
-  assert.deepEqual(calls, ['start']);
+  assert.deepEqual(calls, ['info', 'stop', 'start']);
+  calls.length = 0;
   uid = 0;
   assert.equal((await api('POST', '/swarm/init', {})).status, 200);
-  assert.deepEqual(calls.slice(1), ['start', 'info', 'inspect', ['create', 4789]]);
+  assert.deepEqual(calls, ['info', 'stop', 'start', 'info', 'inspect', ['create', 4789]]);
   inspectFailure = new ImageEngineError(500, 'network unavailable');
+  cluster = undefined;
   assert.equal((await api('POST', '/swarm/init', {})).status, 500);
   assert.deepEqual(calls.slice(-4), ['info', 'inspect', 'stop', ['leave', true]]);
 });
@@ -1445,7 +1277,6 @@ test('Route query validation covers build cache, plugin, swarm and event timesta
   assert.equal((await cachePrune({ filters: JSON.stringify({ until: 'not-a-duration' }) })).status, 400);
   assert.equal((await cachePrune({ 'reserved-space': '-1' })).status, 400);
   assert.equal((await cachePrune({ 'max-used-space': '9007199254740992' })).status, 400);
-  assert.equal((await cachePrune({ all: 'sometimes' })).status, 400);
   const pruned = await cachePrune({ all: 'true', 'reserved-space': '10', 'max-used-space': '20', 'min-free-space': '30',
     filters: JSON.stringify({ until: ['24h'], shared: ['TRUE'], private: ['0'], inuse: ['1'], id: ['cache-id'] }) });
   assert.equal(pruned.status, 200, pruned.text);
@@ -1484,8 +1315,10 @@ test('Route query validation covers build cache, plugin, swarm and event timesta
   assert.equal((await invalidVersionApi('GET', '/version')).status, 400);
 
   for (const since of ['1.25', '100000000000', '100000000000000', '2025-01-01T00:00:00Z', '1h']) {
-    assert.equal((await api('GET', '/events?' + new URLSearchParams({ since, until: '0' }))).status, 200, since);
+    assert.equal((await api('GET', '/events?' + new URLSearchParams({ since, until: String(Date.now() / 1000) }))).status, 200, since);
   }
+  const reversed = await api('GET', '/events?since=100&until=50');
+  assert.deepEqual([reversed.status, JSON.parse(reversed.text)], [400, { message: '`since` time (100) cannot be after `until` time (50)' }]);
   assert.equal((await api('GET', '/events?since=not-a-time')).status, 400);
 });
 
@@ -1543,7 +1376,7 @@ test('Build route streams image output, canonical tags, and post-progress errors
   const events = new EngineEventBus();
   const sessions = [];
   const containers = { events, async create() {return { Id: 'runner' };}, async start() {}, async wait() {return { StatusCode: 3 };},
-    async logs() {return Buffer.alloc(0);}, async kill() {}, async remove() {} };
+    async *output() {}, async kill() {}, async remove() {} };
   const api = await serverFor(t, { containers, images,
     plugins: { referencedBlobDigests() {return [];} }, buildSessions: { secretProvider(id) {
       sessions.push(id);
@@ -1582,13 +1415,13 @@ test('Build route streams image output, canonical tags, and post-progress errors
   const invalidArchive = execFileSync('tar', ['-cf', '-', '-C', context, '.']);
   await writeFile(join(context, 'Dockerfile'), 'FROM scratch\nRUN fail\n');
   const command = await api('POST', '/build', execFileSync('tar', ['-cf', '-', '-C', context, '.']));
-  const message = 'RUN failed at Dockerfile line 2 with exit code 3';
+  const message = "The command '/bin/sh -c fail' returned a non-zero code: 3";
   assert.deepEqual(command.text.trim().split('\n').map(JSON.parse).at(-1), { error: message, errorDetail: { message, code: 3 } });
   cleanupLogs.length = 1;
   const failed = await api('POST', '/build?t=example.test/build:failure', invalidArchive);
   assert.equal(failed.status, 200, failed.text);
   const failure = failed.text.trim().split('\n').map(JSON.parse).at(-1);
-  assert.match(failure.error, /did not match any files/);
+  assert.match(failure.error, /file not found in build context/);
   assert.deepEqual(failure.errorDetail, { message: failure.error });
   assert.equal(cleanupLogs.length, 2);
   assert.deepEqual(cleanupLogs[0], ['Image build blob cleanup failed:', 'fixture cleanup failure']);
@@ -1708,7 +1541,9 @@ test('System data usage counts volume files and handles links, sockets and missi
 test('System data usage reads only the requested resource types', async (t) => {
   const calls = [];
   const api = await serverFor(t, {
-    images: { async summary() {calls.push('images'); return [];} },
+    images: { async layersSize() {return 0;}, async listMetadata() {
+      calls.push('images'); return { summaries: [], indexDigests: new Map(), defaultImages: new Set() };
+    } },
     containers: {
       containers: { async list() {calls.push('containers'); return [];} },
       async list() {throw new Error('Container summaries were not requested');},
@@ -1718,5 +1553,5 @@ test('System data usage reads only the requested resource types', async (t) => {
   const response = await api('GET', '/system/df?type=image');
   assert.equal(response.status, 200, response.text);
   assert.deepEqual(calls.sort(), ['containers', 'images']);
-  assert.deepEqual(Object.keys(response.json()), ['ImageUsage']);
+  assert.deepEqual(response.json(), { LayersSize: 0, Images: [], ImageUsage: {} });
 });

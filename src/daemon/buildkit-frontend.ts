@@ -2,11 +2,17 @@ import { randomUUID } from 'node:crypto';
 import { performServerHandshake, type ServerHttp2Session, type ServerHttp2Stream, type IncomingHttpHeaders } from 'node:http2';
 import { Duplex, PassThrough } from 'node:stream';
 import type { ContainerEngine } from '../containers/engine.js';
-import { subscribeLiveLogs } from '../containers/log-writer.js';
+import { subscribeLiveOutput } from '../containers/live-output.js';
 import type { StoredImage } from '../images/types.js';
 import { supportedBuildPlatforms } from '../containers/build-platform.js';
 
 type FrontendStreamHandler = (stream: ServerHttp2Stream, headers: IncomingHttpHeaders) => void;
+
+/**
+ * The release tags of the official Dockerfile frontend. The built-in one reads the same language, and it can use the build cache
+ * without a download. A digest, a `-labs` tag or BUILDKIT_SYNTAX still selects the image itself.
+ */
+const OFFICIAL_FRONTEND = /^(?:docker\.io\/)?docker\/dockerfile(?::(?:latest|1(?:\.\d+){0,2}))?$/;
 
 export function missingFrontendCapability(requested: string | undefined, labels: Readonly<Record<string, string>> | undefined,
   digest: string): string | undefined {
@@ -29,18 +35,24 @@ export function dockerfileFrontend(source: string, options: Readonly<Record<stri
     return trimmed ? { source: trimmed.split(' ', 1)[0]!, cmdline: trimmed } : undefined;
   };
   if (Object.hasOwn(options, 'build-arg:BUILDKIT_SYNTAX')) {return result(options['build-arg:BUILDKIT_SYNTAX']!);}
+  const frontend = dockerfileDirective(source);
+  return frontend !== undefined && !OFFICIAL_FRONTEND.test(frontend.trim()) ? result(frontend) : undefined;
+}
+
+/** Finds the frontend that the first lines of a Dockerfile ask for. */
+function dockerfileDirective(source: string): string | undefined {
   const content = source.replace(/^\uFEFF/, '').replace(/^#![^\n]*(?:\n|$)/, '');
   for (const prefix of ['#', '//']) {
     for (const line of content.split(/\r?\n/)) {
       if (!line.startsWith(prefix)) {break;}
       const directive = /^\s*([a-zA-Z][a-zA-Z0-9]*)\s*=\s*(.+?)\s*$/.exec(line.slice(prefix.length));
       if (!directive || !['syntax', 'escape', 'check'].includes(directive[1]!.toLowerCase())) {break;}
-      if (directive[1]!.toLowerCase() === 'syntax') {return result(directive[2]!);}
+      if (directive[1]!.toLowerCase() === 'syntax') {return directive[2]!;}
     }
   }
   try {
     const json = JSON.parse(content) as { syntax?: unknown };
-    if (typeof json?.syntax === 'string') {return result(json.syntax);}
+    if (typeof json?.syntax === 'string') {return json.syntax;}
   } catch { /* The Dockerfile is not a JSON directive. */ }
   return undefined;
 }
@@ -82,7 +94,7 @@ export async function runFrontendContainer(containers: ContainerEngine, image: S
   const abort = (): void => {void containers.kill(id).catch(() => undefined);};
   try {
     const record = await containers.containers.get(id);
-    unsubscribe = subscribeLiveLogs(record.stdoutPath, async (stream, data) => {
+    unsubscribe = subscribeLiveOutput(record.stdoutPath, async (stream, data) => {
       if (stream === 2) {
         stderr = Buffer.concat([stderr, data]).subarray(-64 * 1024);
       } else if (!output.destroyed) {

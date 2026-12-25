@@ -2,6 +2,7 @@ import { readFile, readdir, stat } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 import { parse as parseYaml } from 'yaml';
 import { ImageEngineError } from '../images/errors.js';
+import { linuxDeviceNumbers } from './device-numbers.js';
 
 const MAX_CDI_SPEC_BYTES = 16 * 1024 * 1024;
 const CDI_KIND_NAME_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?$/;
@@ -319,7 +320,7 @@ async function normalizeDeviceNode(value: Readonly<Record<string, unknown>>): Pr
   let minor = minorValue;
   if ((resolvedType === 'c' || resolvedType === 'b' || resolvedType === 'u') && (major === undefined || minor === undefined)) {
     if (!info?.isCharacterDevice() && !info?.isBlockDevice()) {throw new ImageEngineError(500, 'CDI device source does not contain device numbers: ' + hostPath);}
-    const numbers = deviceNumbers(info.rdev);
+    const numbers = linuxDeviceNumbers(info.rdev);
     major ??= numbers.major;
     minor ??= numbers.minor;
   }
@@ -470,14 +471,6 @@ function validatePermissions(value: string, allowNone: boolean): void {
 
 function isSafeContainerPath(value: string): boolean {
   return isAbsolute(value) && !value.includes('\0') && !value.split('/').includes('..');
-}
-
-function deviceNumbers(value: number): Readonly<{ major: number; minor: number }> {
-  const device = BigInt(value);
-  return {
-    major: Number(((device >> 8n) & 0xfffn) | ((device >> 32n) & 0xfffff000n)),
-    minor: Number((device & 0xffn) | ((device >> 12n) & 0xffffff00n)),
-  };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

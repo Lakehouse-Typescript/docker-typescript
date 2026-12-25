@@ -130,7 +130,7 @@ test('Container commits reject inconsistent parent metadata before writing an im
   await assert.rejects(commitContainerImage(images, { ...container, imageSnapshot: {
     ...parent, config: { ...parent.config, history: [{ created_by: 'first' }, { created_by: 'second' }] },
   } }, {}), /inconsistent history/);
-  await assert.rejects(commitContainerImage(images, container, { changes: 'ENV ""' }), /ENV requires one or more assignments/);
+  await assert.rejects(commitContainerImage(images, container, { changes: 'ENV ""' }), { message: 'ENV must have two arguments' });
 });
 
 test('Container commits preserve and remove extended attributes', async (t) => {
@@ -188,7 +188,7 @@ test('ContainerEngine resumes a paused container after successful or failed comm
   const committed = await engine.commitImage(container.id, { repository: 'engine-commit-result', tag: 'latest' });
   assert.ok(await images.find(committed.Id));
   assert.deepEqual(calls, ['pause', 'resume']);
-  await assert.rejects(engine.commitImage(container.id, { changes: 'INVALID value' }), /Commit change instruction is not supported/);
+  await assert.rejects(engine.commitImage(container.id, { changes: 'INVALID value' }), { message: 'INVALID is not a valid change command' });
   assert.deepEqual(calls, ['pause', 'resume', 'pause', 'resume']);
   assert.equal(container.state.paused, false);
 });

@@ -13,9 +13,10 @@ import test from 'node:test';
 import { gunzipSync, inflateSync } from 'node:zlib';
 import { GelfTransport, gelfDatagrams, parseGelfConfig } from '../dist/containers/gelf.js';
 import { parseLogConfig } from '../dist/containers/log-config.js';
-import { readLogBatch } from '../dist/containers/log-storage.js';
 import { PluginEngine } from '../dist/plugins/engine.js';
-import { ContainerLogWriter, subscribeLiveLogs } from '../dist/containers/log-writer.js';
+import { ContainerLogWriter } from '../dist/containers/log-writer.js';
+import { subscribeLiveOutput } from '../dist/containers/live-output.js';
+import { readLogBatch } from './fixtures/log-batch.mjs';
 
 async function fixture(t, config) {
   const root = await mkdtemp(join(tmpdir(), 'docker-ts-gelf-'));
@@ -138,7 +139,7 @@ test('GELF TCP uses null framing and supports live attachment without cache', { 
   const config = { Type: 'gelf', Config: { 'gelf-address': 'tcp://127.0.0.1:' + server.address().port, 'cache-disabled': 'true' } };
   const container = await fixture(t, config);
   const live = [];
-  const unsubscribe = subscribeLiveLogs(container.stdoutPath, async (stream, data) => live.push([stream, data.toString()]));
+  const unsubscribe = subscribeLiveOutput(container.stdoutPath, async (stream, data) => live.push([stream, data.toString()]));
   t.after(unsubscribe);
   const writer = await ContainerLogWriter.open(container.stdoutPath, container.stderrPath, config, {}, 'short', { container });
   await write(writer.stdout, 'hello\n');

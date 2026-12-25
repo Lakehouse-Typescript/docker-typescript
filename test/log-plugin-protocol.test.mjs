@@ -49,8 +49,8 @@ test('Plugin log reads preserve partial lines and apply time bounds', async (t) 
   const bytes = Buffer.concat(frames);
   state.frames = [bytes.subarray(0, 2), bytes.subarray(2, 17), bytes.subarray(17)];
   const result = await read({ since: 2000, until: 3000, tail: Infinity, follow: false });
-  assert.deepEqual(result.map(({ stream, time, sequence, content }) => [stream, time, sequence, content.toString()]),
-    [[1, 2000, 0, 'part'], [2, 3000, 1, 'end\n']]);
+  assert.deepEqual(result.map(({ stream, time, content }) => [stream, time, content.toString()]),
+    [[1, 2000, 'part'], [2, 3000, 'end\n']]);
   assert.deepEqual(state.requests[0].ReadConfig, { Since: new Date(2000).toISOString(), Until: new Date(3000).toISOString(), Tail: -1, Follow: false });
 });
 

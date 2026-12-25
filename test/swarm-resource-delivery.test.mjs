@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { defaultEngineConfig } from '../dist/daemon/config.js';
-import { startAssignedSwarmTask } from '../dist/daemon/routes.js';
+import { startAssignedSwarmTask } from '../dist/daemon/swarm-tasks.js';
 import { swarmFileDirectoryPrefix } from '../dist/containers/engine.js';
 import { EngineEventBus } from '../dist/engine/events.js';
 

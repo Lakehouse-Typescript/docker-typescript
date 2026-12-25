@@ -4,10 +4,14 @@ import { ImageEngineError } from '../images/errors.js';
 import { type ContainerStore } from './store.js';
 import { type RuncRuntime } from './runtime.js';
 import { type StoredContainer } from './types.js';
-import { logCursors, readLogBatch, type LogChunk } from './log-storage.js';
 import { containerLogConfig } from './log-config.js';
-import { subscribeLiveLogs } from './log-writer.js';
-import { readJournalLogs } from './journald.js';
+import { joinLiveOutput, storedOutput, type OpenEarlierOutput } from './live-output.js';
+import { externalLog } from './log-reader.js';
+
+/** How often to look whether the container still runs, in case nothing tells about its end. */
+const STATE_INTERVAL = 1000;
+/** How often to look for the input of a container that is about to start. */
+const STDIN_INTERVAL = 20;
 
 export type AttachWriter = (bytes: Buffer) => Promise<void>;
 
@@ -34,20 +38,6 @@ export async function prepareContainerAttach(
   query: URLSearchParams,
 ): Promise<ContainerAttachSession> {
   const initial = await containers.get(reference);
-  const logging = containerLogConfig(initial);
-  const noLogs = !logging.storageType;
-  const cursors = new Map<number, number>();
-  const initialChunks: LogChunk[] = noLogs ? [] : booleanParameter(query, 'logs')
-    ? [...await readLogBatch(initial, [1, 2], cursors, true)] : [];
-  if (logging.type === 'journald' && booleanParameter(query, 'logs')) {
-    for await (const chunk of readJournalLogs(initial, { tail: Infinity, follow: false })) {initialChunks.push(chunk);}
-  }
-  if (noLogs && logging.type === 'plugin' && booleanParameter(query, 'logs') && await runtime.canReadPluginLogs(initial)) {
-    for await (const chunk of runtime.readPluginLogs(initial, { tail: Infinity, follow: false })) {initialChunks.push(chunk);}
-  }
-  if (!noLogs && !booleanParameter(query, 'logs')) {
-    for (const [id, cursor] of await logCursors(initial)) {cursors.set(id, cursor);}
-  }
   const container = await runtime.refreshState(initial.id);
   const options = attachOptions(container, query);
   if (container.state.paused || container.state.restarting) {
@@ -72,10 +62,9 @@ export async function prepareContainerAttach(
       const streamStdout = options.stdout || (options.tty && options.stderr);
       const streamStderr = options.stderr && !options.tty;
       let stdinConnected = false;
-      const connectStdin = (current: StoredContainer): void => {
-        if (!options.stdin || stdinConnected || !current.state.running) {return;}
-        const stdin = runtime.stdin(current.id);
-        if (!stdin) {throw new ImageEngineError(409, 'Container stdin is not available');}
+      const connectStdin = (): void => {
+        const stdin = options.stdin && !stdinConnected ? runtime.stdin(container.id) : undefined;
+        if (!stdin) {return;}
         const decoder = detachKeyTransform(options.detachKeys, onDetach);
         const detachInput = (): void => {
           input.unpipe(decoder);
@@ -92,7 +81,7 @@ export async function prepareContainerAttach(
         stdinConnected = true;
       };
       if (!options.stdin) {input.resume();}
-      else {connectStdin(container);}
+      else {connectStdin();}
 
       const send = async (stream: 1 | 2, content: Buffer): Promise<void> => {
         if (signal.aborted || (stream === 1 ? !streamStdout : !streamStderr)) {return;}
@@ -104,41 +93,71 @@ export async function prepareContainerAttach(
         try {await Promise.race([write(options.tty ? content : multiplex(stream, content)), cancelled]);}
         finally {signal.removeEventListener('abort', abort);}
       };
-      if (options.logs) {
-        for (const chunk of initialChunks) {await send(chunk.stream, chunk.content);}
-      }
+      const openLog = options.logs ? containerLog(container, runtime) : undefined;
       if (!options.stream || (!options.stdout && !options.stderr && !options.stdin)) {
+        const log = await openLog?.();
+        try {
+          for await (const { stream, data } of log?.read() ?? []) {
+            await send(stream, data);
+            if (signal.aborted) {return;}
+          }
+        } finally {await log?.close();}
         if (options.stdin && !stdinConnected) {input.resume();}
         return;
       }
 
-      const unsubscribe = noLogs ? subscribeLiveLogs(container.stdoutPath, send) : () => {};
-      let lastStateCheck = 0;
-      let current = container;
-      const initialStartedAt = container.state.startedAt;
-      let awaitingStart = !container.state.running && container.state.status !== 'created';
-      let finished = false;
+      const over = new AbortController();
+      // This subscribes at once. The client can start the container as soon as it has the answer to its request.
+      const output = joinLiveOutput(container.stdoutPath, send, openLog, () => over.abort());
+      const leave = (): void => {
+        output.leave();
+        over.abort();
+      };
+      signal.addEventListener('abort', leave, { once: true });
+      if (signal.aborted) {leave();}
       try {
-        while (!finished && !signal.aborted) {
-          if (Date.now() - lastStateCheck >= 250) {
+        await output.replayed;
+        const initialStartedAt = container.state.startedAt;
+        let current = container;
+        let awaitingStart = !container.state.running && container.state.status !== 'created';
+        let lastStateCheck = 0;
+        while (!over.signal.aborted) {
+          if (Date.now() - lastStateCheck >= STATE_INTERVAL) {
             lastStateCheck = Date.now();
             current = await runtime.refreshState(container.id);
-            connectStdin(current);
             if (current.state.running || current.state.startedAt !== initialStartedAt) {awaitingStart = false;}
-            finished = !awaitingStart && !current.state.running && current.state.status !== 'created';
+            if (!awaitingStart && !current.state.running && current.state.status !== 'created') {break;}
           }
-          if (!noLogs) {
-            for (const chunk of await readLogBatch(container, [1, 2], cursors)) {await send(chunk.stream, chunk.content);}
-          }
-          if (!finished && !signal.aborted) {
-            await delay(40, undefined, { signal }).catch((error: unknown) => {
-              if (!signal.aborted) {throw error;}
-            });
-          }
+          connectStdin();
+          await delay(options.stdin && !stdinConnected ? STDIN_INTERVAL : STATE_INTERVAL, undefined, { signal: over.signal }).catch(() => undefined);
         }
-      } finally {unsubscribe();}
-
+        await output.delivered();
+      } finally {
+        leave();
+        signal.removeEventListener('abort', leave);
+      }
+      // Whoever looks at the container after the end of its output finds that it has exited.
+      for (let check = 0; check < 50 && !signal.aborted; check++) {
+        if (!(await runtime.refreshState(container.id).catch(() => undefined))?.state.running) {return;}
+        await delay(20);
+      }
     },
+  };
+}
+
+/** The log of a container until now, or nothing if its driver keeps none. */
+function containerLog(container: StoredContainer, runtime: RuncRuntime): OpenEarlierOutput {
+  const logging = containerLogConfig(container);
+  if (logging.storageType) {return () => storedOutput(container);}
+  return async (last) => {
+    const readable = logging.type === 'journald' || logging.type === 'plugin' && await runtime.canReadPluginLogs(container);
+    if (!readable) {return undefined;}
+    return {
+      close: async () => undefined,
+      async* read() {
+        for await (const { stream, content } of externalLog(container, runtime, { tail: Infinity, follow: false, last })) {yield { stream, data: content };}
+      },
+    };
   };
 }
 

@@ -50,7 +50,7 @@ test('Container store creates, resolves, updates, renames and removes records', 
 
   await store.create(record('prefix-one', 'shared-two'));
   await store.create(record('prefix-two', 'shared-three'));
-  await assert.rejects(store.get('shared'), { statusCode: 409 });
+  await assert.rejects(store.get('shared'), { statusCode: 400, message: 'multiple IDs found with provided prefix: shared' });
 });
 
 test('Container store upgrades legacy records and quarantines malformed metadata', async (t) => {

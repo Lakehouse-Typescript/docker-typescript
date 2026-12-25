@@ -1,14 +1,14 @@
 import { createSocket, type Socket as DatagramSocket } from 'node:dgram';
-import { createConnection, createServer, type Server, type Socket } from 'node:net';
+import { createConnection, createServer, isIPv6, type Server, type Socket } from 'node:net';
 import { dirname, join } from 'node:path';
 import { rootlessProxyTargets } from './network-hook.js';
 import { type StoredContainer } from './types.js';
 
 type Binding = Readonly<{ hostIp: string; hostPort: number; protocol: 'tcp' | 'udp' }>;
-type Proxy = { close: () => Promise<void> };
+export type PortProxy = { close: () => Promise<void> };
 
 export class RootlessPortProxies {
-  private readonly active = new Map<string, Proxy[]>();
+  private readonly active = new Map<string, PortProxy[]>();
 
   async start(container: StoredContainer): Promise<void> {
     if (!container.network.rootlessNamespace) {return;}
@@ -24,7 +24,7 @@ export class RootlessPortProxies {
       }
     }
     if (!bindings.length) {return;}
-    const proxies: Proxy[] = [];
+    const proxies: PortProxy[] = [];
     const path = join(dirname(container.pidPath), 'slirp.pid');
     try {
       for (const binding of bindings) {
@@ -52,7 +52,8 @@ export class RootlessPortProxies {
   }
 }
 
-async function tcpProxy(binding: Binding, target: () => Promise<number>): Promise<Proxy> {
+/** Passes the connections of a host port on to the loopback port that `target` returns for each one. */
+export async function tcpProxy(binding: Binding, target: () => Promise<number>): Promise<PortProxy> {
   const sockets = new Set<Socket>();
   const server = createServer((client) => {
     sockets.add(client);
@@ -89,8 +90,9 @@ async function listen(server: Server, binding: Binding): Promise<void> {
   });
 }
 
-async function udpProxy(binding: Binding, target: () => Promise<number>): Promise<Proxy> {
-  const listener = createSocket({ type: 'udp6', ipv6Only: true });
+/** Does the same for datagrams. `target` gets the port that the sender used last, if there is one. */
+export async function udpProxy(binding: Binding, target: (current?: number) => Promise<number>): Promise<PortProxy> {
+  const listener = isIPv6(binding.hostIp) ? createSocket({ type: 'udp6', ipv6Only: true }) : createSocket('udp4');
   const flows = new Map<string, { socket: DatagramSocket; port: number; timer: NodeJS.Timeout }>();
   let closed = false;
   const remove = (key: string): void => {
@@ -102,7 +104,7 @@ async function udpProxy(binding: Binding, target: () => Promise<number>): Promis
   };
   listener.on('message', (message, peer) => {
     const key = peer.address + '%' + peer.port;
-    void target().then((port) => {
+    void target(flows.get(key)?.port).then((port) => {
       if (closed) {return;}
       let flow = flows.get(key);
       if (flow && flow.port !== port) {remove(key); flow = undefined;}

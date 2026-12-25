@@ -8,6 +8,7 @@ import { promisify } from 'node:util';
 import { openEngineState } from '../dist/daemon/state.js';
 
 const execute = promisify(execFile);
+const UUID = /^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const stateModule = new URL('../dist/daemon/state.js', import.meta.url).href;
 
 async function concurrentStarts(root) {
@@ -24,7 +25,7 @@ test('Concurrent daemon starts share one persisted identity, including after rec
   const path = join(root, 'engine-id');
   const ids = await concurrentStarts(root);
   const saved = (await readFile(path, 'utf8')).trim();
-  assert.match(saved, /^[a-f0-9]{64}$/);
+  assert.match(saved, UUID);
   assert.deepEqual([...new Set(ids)], [saved]);
   assert.equal((await stat(path)).mode & 0o777, 0o600);
   await writeFile(path, 'incomplete identity');
@@ -46,6 +47,6 @@ test('Interrupted identity repair resumes from its staged replacement', async (t
   await rm(join(root, 'engine-id'));
   await writeFile(join(root, '.engine-id-repair'), 'invalid');
   await writeFile(join(root, 'engine-id'), 'invalid');
-  assert.match((await openEngineState(root)).id, /^[a-f0-9]{64}$/);
+  assert.match((await openEngineState(root)).id, UUID);
   assert.deepEqual(await readdir(root), ['engine-id']);
 });

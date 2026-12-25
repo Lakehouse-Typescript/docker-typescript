@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { applyImageChanges } from '../dist/images/commit.js';
+import { applyImageChanges } from '../dist/images/build.js';
 import { parseHealthcheckInstruction } from '../dist/images/healthcheck.js';
 import { exposedPortKeys } from '../dist/images/ports.js';
 
@@ -11,14 +11,14 @@ test('health checks retain durations and command arguments', () => {
   });
   assert.deepEqual(parseHealthcheckInstruction('CMD echo "$HOME" && exit 0'), { Test: ['CMD-SHELL', 'echo "$HOME" && exit 0'] });
   assert.deepEqual(parseHealthcheckInstruction('NONE'), { Test: ['NONE'] });
-  for (const value of ['--interval=1ns CMD true', '--retries=-1 CMD true', '--unknown=1 CMD true', 'CMD [1]', '--timeout=1s NONE']) {
+  for (const value of ['--interval=1ns CMD true', '--retries=-1 CMD true', '--unknown=1 CMD true', 'NONE extra']) {
     assert.throws(() => parseHealthcheckInstruction(value));
   }
 });
 
 test('image changes normalize exposed ports and honor the configured shell', () => {
-  const config = {};
-  applyImageChanges(config, 'SHELL ["/bin/bash", "-c"]\nCMD echo hello\nEXPOSE 80 81-82/udp 80/tcp\nHEALTHCHECK --interval=5s CMD true');
+  const config = { Shell: ['/bin/bash', '-c'] };
+  applyImageChanges(config, 'CMD echo hello\nEXPOSE 80 81-82/udp 80/tcp\nHEALTHCHECK --interval=5s CMD true');
   assert.deepEqual(config.Cmd, ['/bin/bash', '-c', 'echo hello']);
   assert.deepEqual(config.ExposedPorts, { '80/tcp': {}, '81/udp': {}, '82/udp': {} });
   assert.deepEqual(config.Healthcheck, { Interval: 5_000_000_000, Test: ['CMD-SHELL', 'true'] });

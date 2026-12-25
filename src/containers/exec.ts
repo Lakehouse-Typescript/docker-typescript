@@ -14,6 +14,8 @@ import { commandStartFailure, runtimeErrorText } from './command-errors.js';
 import { StartupOutput } from './startup-output.js';
 import { defaultEnvironment, mergeEnvironment } from './environment.js';
 import { type JsonObject, type StoredContainer } from './types.js';
+import { resolveContainerUser } from './user.js';
+import { assertAcceptsExec } from './state-errors.js';
 import {
   consoleBridgePaths,
   resizeConsoleBridge,
@@ -104,12 +106,12 @@ export class ExecManager {
     }
   }
 
-  async create(container: StoredContainer, body: unknown): Promise<Readonly<{ Id: string; Warnings: readonly string[] }>> {
+  async create(container: StoredContainer, body: unknown, reference = container.id): Promise<Readonly<{ Id: string; Warnings: readonly string[] }>> {
     if (this.removingContainers.has(container.id)) {throw new ImageEngineError(409, 'Container is being removed');}
     const creation = this.creations.get(container.id) ?? { pending: 0, cancelled: false };
     this.creations.set(container.id, creation);
     creation.pending++;
-    try {return await this.createRecord(container, body, creation);}
+    try {return await this.createRecord(container, body, creation, reference);}
     finally {
       if (--creation.pending === 0 && this.creations.get(container.id) === creation) {this.creations.delete(container.id);}
     }
@@ -139,9 +141,8 @@ export class ExecManager {
     });
   }
 
-  private async createRecord(container: StoredContainer, body: unknown, creation: Creation): Promise<Readonly<{ Id: string; Warnings: readonly string[] }>> {
-    if (container.state.paused) {throw new ImageEngineError(409, 'Container is paused');}
-    if (!container.state.running) {throw new ImageEngineError(409, 'Container is not running');}
+  private async createRecord(container: StoredContainer, body: unknown, creation: Creation, reference: string): Promise<Readonly<{ Id: string; Warnings: readonly string[] }>> {
+    assertAcceptsExec(container, reference);
     if (!isJsonObject(body)) {throw new ImageEngineError(400, 'Exec configuration must be a JSON object');}
     const command = stringArray(body, 'Cmd');
     if (command.length === 0) {throw new ImageEngineError(400, 'Exec configuration requires a non-empty Cmd');}
@@ -171,7 +172,7 @@ export class ExecManager {
       ...baseProcess,
       terminal: booleanValue(config, 'Tty', false),
       ...(booleanValue(config, 'Tty', false) ? { consoleSize: execConsoleSize(config.ConsoleSize) } : {}),
-      user: await resolveUser(user, container.rootfsPath),
+      user: await resolveContainerUser(user, container.rootfsPath, container.hostConfig?.GroupAdd),
       args: command,
       env: execEnv,
       cwd: workingDirectory,
@@ -307,8 +308,7 @@ export class ExecManager {
   ): Promise<void> {
     if (this.removingContainers.has(record.containerId)) {throw new ImageEngineError(409, 'Container is being removed');}
     const container = await this.refreshContainer(record.containerId);
-    if (container.state.paused) {throw new ImageEngineError(409, 'Container is paused');}
-    if (!container.state.running) {throw new ImageEngineError(409, 'Container is not running');}
+    assertAcceptsExec(container);
     const claimed = await this.claim(record);
     await rm(claimed.pidPath, { force: true });
     const tty = booleanValue(claimed.config, 'Tty', false);
@@ -495,8 +495,7 @@ export class ExecManager {
 
   private async startDetachedProcess(record: ExecRecord): Promise<void> {
     const container = await this.refreshContainer(record.containerId);
-    if (container.state.paused) {throw new ImageEngineError(409, 'Container is paused');}
-    if (!container.state.running) {throw new ImageEngineError(409, 'Container is not running');}
+    assertAcceptsExec(container);
     const claimed = await this.claim(record);
     const statusPath = claimed.pidPath + '.status';
     await Promise.all([rm(claimed.pidPath, { force: true }), rm(statusPath, { force: true })]);
@@ -688,27 +687,6 @@ function multiplex(stream: 1 | 2, payload: Buffer): Buffer {
   header.writeUInt32BE(payload.length, 4);
   return Buffer.concat([header, payload]);
 }
-
-async function resolveUser(value: string, rootfs: string): Promise<Readonly<{ uid: number; gid: number; additionalGids: readonly number[] }>> {
-  if (!value) {return { uid: 0, gid: 0, additionalGids: [] };}
-  const [userName, groupName] = value.split(':', 2);
-  const passwd = await readFile(join(rootfs, 'etc', 'passwd'), 'utf8').catch(() => '');
-  const groups = await readFile(join(rootfs, 'etc', 'group'), 'utf8').catch(() => '');
-  const userEntry = passwd.split('\n').find((line) => line.split(':')[0] === userName || line.split(':')[2] === userName);
-  const uid = userEntry ? Number(userEntry.split(':')[2]) : Number(userName);
-  const defaultGid = userEntry ? Number(userEntry.split(':')[3]) : Number(userName);
-  if (!Number.isSafeInteger(uid) || uid < 0 || !Number.isSafeInteger(defaultGid) || defaultGid < 0) {
-    throw new ImageEngineError(400, 'Exec user could not be resolved in the image: ' + value);
-  }
-  let gid = defaultGid;
-  if (groupName) {
-    const groupEntry = groups.split('\n').find((line) => line.split(':')[0] === groupName || line.split(':')[2] === groupName);
-    gid = groupEntry ? Number(groupEntry.split(':')[2]) : Number(groupName);
-    if (!Number.isSafeInteger(gid) || gid < 0) {throw new ImageEngineError(400, 'Exec group could not be resolved in the image: ' + groupName);}
-  }
-  return { uid, gid, additionalGids: [] };
-}
-
 
 function stringArray(value: JsonObject, key: string): readonly string[] {
   const result = value[key];

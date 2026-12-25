@@ -17,10 +17,12 @@
   progress streaming, and multiple image tags.
   Built images retain their base layers and record filesystem instructions as
   individual OCI layers. Metadata instructions appear in image history.
-  Build `RUN` containers accept memory, swap, CPU, CPU-set, shared-memory, and
+  `docker ps` does not list build containers. Build `RUN` containers accept memory, swap, CPU, CPU-set, shared-memory, and
   extra-host settings from the Engine API.
   Bind mounts can source the build context, an earlier stage, or an image; their
-  writes are discarded when the instruction completes. Cache mounts persist
+  writes are discarded when the instruction completes. File owners, modes, and links follow the
+  [Dockerfile rules](builds.md#dockerfile-rules) of BuildKit, and all [Dockerfile checks](builds.md#dockerfile-checks) are available.
+  Cache mounts persist
   locally across builds, support shared, private, and locked access, and can be
   seeded from a context, stage, or image. Cache mount storage appears in build
   cache usage and prune results.
@@ -30,21 +32,26 @@
   Build Engine API version 2 requests use the local Docker image output and can
   push named outputs or publish them by digest to registries.
   Repeated builds reuse matching Dockerfile instruction results. Cache records
-  include the prior stage state, build arguments, runtime options, and selected
-  context inputs for `COPY`, `ADD`, and context-backed bind mounts; matching files keep
+  include the files of the prior steps, build arguments in scope, runtime options, and the
+  content of selected files for `COPY`, `ADD`, and bind mounts; matching files keep
   earlier build steps reusable as later inputs change. The `nocache=1` option
   requests a fresh build. Images produced by this builder can share matching
   complete results through `cachefrom` and OCI manifest annotations.
   `GET /system/df?type=build-cache&verbose=1` lists cached build states, and
   `POST /build/prune` supports ID, parent, type, description, age, and usage
-  filters, along with reserved, maximum-used, and minimum-free byte targets.
+  filters, along with reserved, maximum-used, and minimum-free byte targets. A `label` filter on `docker system prune`
+  keeps the whole build cache, because cached states have no labels.
   Buildx reads and prunes the same cache through the BuildKit `DiskUsage` and `Prune` calls.
 - Export images as Docker-compatible tar archives with an OCI image layout, and
   load Docker or OCI archives into the local content store. OCI imports verify
   content digests and support multi-platform indexes and platform selection.
+- Report uncompressed image sizes and the sizes that images share. An image with several platforms has one entry for each
+  tag. `docker system df` counts a shared layer once.
+- Run container processes as any user of the image, also [without root](daemon.md#run-without-root) when the daemon user has
+  subordinate IDs.
 - Create containers from image layers, mount local volumes, bind mounts, and
   tmpfs paths, and manage container start, stop, restart, kill, pause, unpause,
-  wait, log snapshots and follow streams with timestamps, time windows, and tail
+  wait, log snapshots and follow streams with details, timestamps in microseconds, time windows, and tail
   limits, rename, removal, filesystem archive upload and download, export,
   filesystem change and size inspection, process listing, resource stats, live CPU,
   memory, block I/O, and process limit updates, and container attach over
@@ -64,6 +71,9 @@
   Cloud Logging supports application default credentials and instance metadata. Installed
   logging plugins can receive Docker log streams and provide native log reads.
   Journald reads container logs from the host journal using `journalctl`.
+- Check all mounts before a container is created, so that a refused one leaves no volume behind.
+- Copy files with `docker cp` into and out of running and stopped containers, volumes included. Uploaded files keep their
+  owners with `docker cp -a`, and links in the container cannot lead outside of it.
 - Inherit container mounts through `HostConfig.VolumesFrom`, with read-only and
   read-write access modes. Mount existing relative paths inside named volumes
   with `VolumeOptions.Subpath`.
@@ -98,8 +108,8 @@
 - Configure supplementary Linux groups and POSIX resource limits for container
   processes, along with process umask and OOM-killer score.
 - Set per-device block I/O weights and read/write rate limits.
-- Share host or container PID and IPC namespaces, and select host UTS and cgroup
-  namespaces.
+- Share host or container PID, IPC, and network namespaces, and select host UTS and cgroup
+  namespaces. Containers that share a network also share the hostname, `/etc/hosts`, and the DNS servers.
 - Confine containers with a default seccomp profile that follows the granted capabilities, custom Docker or OCI
   seccomp profiles, AppArmor profiles, `no-new-privileges`, and optional writable cgroups through
   `HostConfig.SecurityOpt`.
@@ -137,8 +147,9 @@
   Update node settings, rotate join tokens,
   manage service lifecycle, and create, inspect, update, list, and remove
   secrets and configs. Replicated, global, and job services support placement
-  constraints, restart-policy delays and retry limits, job concurrency and
-  completion targets, task status, and service/task log endpoints.
+  constraints, restart-policy delays and retry limits, rolling updates with rollbacks, health checks, job concurrency and
+  completion targets, task history, and service/task logs from all nodes. Services that belong together can be
+  deployed with `docker stack deploy`.
   Rootful Swarm initialization provisions the default IPv4 ingress overlay, and
   service tasks attach to it by default. Tasks can use the predefined host
   network or attach to swarm-scoped bridge and overlay networks with service and
@@ -150,7 +161,7 @@
   default, while `tasks.<service>` and DNSRR return task addresses. Ingress
   published ports route to running tasks on every node, with dynamic published
   ports allocated from 30000 through 32767. `PublishMode=host` publishes a port
-  on the node running its task.
+  on the node running its task. The [daemon guide](daemon.md#swarm) lists what differs without root.
 - Encrypt Swarm secret payloads at rest and omit secret data from API inspection
   and listing responses.
 - Deliver Swarm secrets and configs into task containers as read-only files

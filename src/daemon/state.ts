@@ -13,7 +13,7 @@ export async function openEngineState(dataRoot: string): Promise<EngineState> {
   const existing = await readEngineId(idPath);
   if (existing) {return { id: existing, dataRoot };}
 
-  const id = randomUUID().replaceAll('-', '') + randomUUID().replaceAll('-', '');
+  const id = randomUUID();
   const tempPath = join(dataRoot, '.engine-id-' + randomUUID());
   const repairPath = join(dataRoot, '.engine-id-repair');
   const repairLink = join(dataRoot, '.engine-id-link-' + randomUUID());
@@ -62,7 +62,8 @@ export async function openEngineState(dataRoot: string): Promise<EngineState> {
 async function readEngineId(path: string): Promise<string | null | undefined> {
   try {
     const id = (await readFile(path, 'utf8')).trim();
-    return /^[a-f0-9]{64}$/.test(id) ? id : null;
+    // Earlier versions used 64 digits.
+    return /^(?:[a-f0-9]{64}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/.test(id) ? id : null;
   } catch (error) {
     if (isMissingFile(error)) {return undefined;}
     throw error;

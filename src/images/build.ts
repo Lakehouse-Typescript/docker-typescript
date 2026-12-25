@@ -1,39 +1,57 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { createReadStream, createWriteStream } from 'node:fs';
-import { appendFile, chmod, chown, copyFile, lchown, lstat, mkdir, mkdtemp, open, readFile, readdir, readlink, realpath, rename, rm, rmdir, stat, statfs, symlink, utimes, writeFile } from 'node:fs/promises';
-import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from 'node:path';
+import { createReadStream, createWriteStream, type Stats } from 'node:fs';
+import { appendFile, chmod, chown, copyFile, link, lstat, mkdir, mkdtemp, open, readFile, readdir, readlink, rename, rm, stat, statfs, utimes, writeFile } from 'node:fs/promises';
+import { basename, dirname, join, normalize, posix, relative, resolve, sep } from 'node:path';
 import { PassThrough, Readable, Transform, type TransformCallback } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { tmpdir } from 'node:os';
 import { ContainerEngine } from '../containers/engine.js';
+import { normalizeSignal } from '../containers/runtime.js';
 import { type EngineConfig } from '../daemon/config.js';
-import { BuildCommandError, ImageEngineError } from './errors.js';
-import { normalizeOciPlatform } from './platform.js';
+import { dispositionFileName, UNNAMED_DOWNLOAD, urlFileName } from './download-name.js';
+import { BuildCommandError, DockerfileError, ImageEngineError, RegistryRequestError } from './errors.js';
+import { normalizeOciPlatform, parseOciPlatform } from './platform.js';
 import { parseHealthcheckInstruction } from './healthcheck.js';
-import { dockerfileLintError, dockerfileWarnings, lintDockerfile, type DockerfileWarning } from './dockerfile-lint.js';
+import { dockerfileWarnings, failsOnWarnings, lintResult, warningsError, type DockerfileWarning, type LintBaseImage, type LintSource } from './dockerfile-lint.js';
 import { exposedPortKeys } from './ports.js';
-import { pullImage } from './pull.js';
+import { displayInstruction, locateError, RecordedSteps, reportDownload, reportStep, StageSteps, type BuildStep, type BuildStepReporter, type DockerfileLines } from './build-steps.js';
+import { DockerfileSyntaxError, expandWord, expandWords, findHeredocMarkers, parseHeredocMarker, parseJsonForm, parseNameValues, quoteGoString,
+  splitArguments, splitFlags, splitQuotedWords, type DockerfileEnvironment, type HeredocMarker } from './dockerfile-words.js';
+import { fetchImageConfiguration, pullImage, type PullImageOptions, type RegistryManifests } from './pull.js';
 import { decodeRegistryAuthHeader } from './registry-auth.js';
-import { imageReferenceTag, parseImageReference } from './reference.js';
-import { saveFilesystemImage, saveLayeredBuildImage, type BuildImageLayer } from './create.js';
-import { saveFilesystemDiff } from './layer-diff.js';
-import { applyArchiveOwnership, applyLayerOwnership, copyOwnership, ownedTar, readOwnership, removeOwnershipFile,
+import { imageNameProblem, imageReferenceTag, InvalidImageReferenceError, parseImageReference } from './reference.js';
+import { saveLayeredBuildImage, type BuildImageLayer } from './create.js';
+import { addOwnershipChanges, carryOwnership, filesystemChanges, indexFilesystem, type FilesystemIndex } from './filesystem-index.js';
+import { saveFilesystemChanges, saveFilesystemDiff } from './layer-diff.js';
+import { applyArchiveOwnership, copyOwnership, readOwnership, removeOwnershipFile,
   rootlessOwnership, setOwnership, writeOwnership, type Ownership } from './root-ownership.js';
-import { withTarRootOwnership } from './tar-ownership.js';
+import { digestFile, fingerprintTree } from './content-fingerprint.js';
+import { type FileOwner } from './tar-metadata.js';
+import { describeExtendedAttributes } from '../containers/xattrs.js';
 import { ImageStore } from './store.js';
-import { prepareContainerRootfs, removeImageRootfsCacheIfUnused } from '../containers/rootfs.js';
-import { type OciImageConfiguration, type OciPlatform, type RegistryAuth, type StoredImage } from './types.js';
+import { RuntimeStartError } from '../containers/command-errors.js';
+import { COMMAND_LOG, commandOutput } from '../containers/command-output.js';
+import { rootfsImage } from '../containers/image.js';
+import { setAsideManagedPaths, type ManagedPaths } from '../containers/managed-paths.js';
+import { applyImageLayerContents, prepareContainerRootfs, unescapeTarName, unpackArchive, unpackImageLayer } from '../containers/rootfs.js';
+import { type ImagePullProgress, type OciDescriptor, type OciPlatform, type RegistryAuth, type StoredImage } from './types.js';
 import { buildkitOperationCacheMap } from '../daemon/buildkit-cache-keys.js';
 import { buildkitImageSourceNodes, buildkitOperationNode, type NativeCacheBlob, type NativeCacheNode } from '../daemon/buildkit-native-cache.js';
-import { applyImageLayerContents, unpackImageLayer } from '../containers/rootfs.js';
+import { readRootfsFile } from '../containers/container-directories.js';
 import { lstatOrUndefined, resolveRootfsPath, rootfsRelative } from '../containers/rootfs-path.js';
-import { applyCopyMode, parseCopyMode, type CopyMode } from './copy-mode.js';
+import { parseCopyMode, type CopyMode } from './copy-mode.js';
+import { copyFiles, createCopyDirectory } from './file-copy.js';
+import { globRegex, hasWildcard, pathMatcher } from './path-patterns.js';
 import { buildEmulatorTarget, nativeBuildArchitecture, prepareBuildEmulator } from '../containers/build-platform.js';
+import { canChangeOwners } from '../engine/privileges.js';
+import { mountFields, parseRunMount, type RunMount } from './run-mounts.js';
+import { closestName, withSuggestion } from './suggestions.js';
 
 const MAX_CONTEXT_INDEX_BYTES = 128 * 1024 * 1024;
+const NO_STAGE = 'no build stage in current context';
 
-export type BuildProgress = (event: Readonly<{ stream?: string; aux?: Readonly<{ ID: string }>; error?: string; errorDetail?: Readonly<{ message: string }> }>) => void | Promise<void>;
+export type BuildProgress = (event: Partial<ImagePullProgress> & Readonly<{ stream?: string; aux?: Readonly<{ ID: string }>; error?: string; errorDetail?: Readonly<{ message: string }> }>) => void | Promise<void>;
 
 export type BuildImageOptions = Readonly<{
   dockerfile: string;
@@ -68,7 +86,11 @@ export type BuildImageOptions = Readonly<{
   namedContexts?: Readonly<Record<string, () => Promise<Readonly<{ root: string; image?: StoredImage }>>>>;
   removeIntermediateContainers?: boolean;
   forceRemoveIntermediateContainers?: boolean;
+  /** Behave as BuildKit where it differs from the classic builder. */
+  buildkit?: boolean;
   auth?: Readonly<Record<string, unknown>>;
+  /** Answers of registries that the check of the Dockerfile already got. */
+  manifests?: RegistryManifests;
   registryAuth?: (image: string) => Promise<RegistryAuth | undefined>;
   resolveSourceImage?: (reference: string, platform?: string) => Promise<{ reference: string; pull?: boolean; checksum?: string }> | { reference: string; pull?: boolean; checksum?: string };
   fetchRemoteSource?: (source: string, checksum: string | undefined, directory: string) => Promise<string>;
@@ -76,6 +98,10 @@ export type BuildImageOptions = Readonly<{
   onSourceImage?: (reference: string, image: StoredImage) => void;
   signal?: AbortSignal;
   onProgress: BuildProgress;
+  /** Shows the build as steps instead of text. */
+  steps?: BuildStepReporter;
+  /** More than one platform is built, so the steps name theirs. */
+  multiPlatform?: boolean;
 }>;
 
 export type RemoteBuildContext = Readonly<{
@@ -85,23 +111,11 @@ export type RemoteBuildContext = Readonly<{
   cleanup: () => Promise<void>;
 }>;
 
-type DockerfileHeredoc = Readonly<{ marker: string; delimiter: string; content: string; stripTabs: boolean; expand: boolean }>;
-type DockerInstruction = Readonly<{ name: string; value: string; line: number; heredocs?: readonly DockerfileHeredoc[] }>;
-type RunMount = Readonly<{
-  type: 'bind' | 'cache' | 'tmpfs' | 'secret' | 'ssh';
-  target: string;
-  source?: string;
-  from?: string;
-  readOnly: boolean;
-  id?: string;
-  sharing?: 'shared' | 'private' | 'locked';
-  size?: number;
-  mode?: number;
-  uid?: number;
-  gid?: number;
-  required?: boolean;
-  env?: string;
-}>;
+type DockerfileHeredoc = HeredocMarker & Readonly<{ content: string }>;
+/** The values of the variables, or a function that puts them into a word. */
+type WordValues = DockerfileEnvironment | ((word: string) => string);
+type DockerInstruction = Readonly<{ name: string; keyword: string; value: string; line: number; endLine?: number; escape?: string;
+  heredocs?: readonly DockerfileHeredoc[]; comments?: readonly string[]; emptyContinuation?: number }>;
 type ParsedRunOptions = Readonly<{ command: string; networkMode?: string; mounts: readonly RunMount[] }>;
 type BuildStage = {
   index: number;
@@ -110,33 +124,51 @@ type BuildStage = {
   rootfs: string;
   parentId?: string;
   cacheKey?: string;
-  snapshotDigest?: string;
+  /** Identifies the content of `rootfs`. A cached step holds only its own changes, so it fits only the content it was made from. */
+  contentKey?: string;
   cacheRecordKey?: string;
-  cacheable?: boolean;
+  /** What the running ADD downloaded. The files are needed for the cache key and for the step itself. */
+  remoteFiles?: ReadonlyMap<string, RemoteFile>;
   config: Record<string, unknown>;
   platform: OciPlatform;
   shell: readonly string[];
   environment: Map<string, string>;
+  /** The ARG values that are set. An ARG without a value stays out of the environment. */
   buildArgs: Map<string, string>;
+  /** All ARG names, in the order in which the history of a RUN step lists them. */
+  declaredArgs: Set<string>;
+  /** What the last ARG instruction names, with the values for the history. */
+  writtenArgs?: ReadonlyMap<string, string | undefined>;
+  /** BuildKit lets an ARG that follows an ENV of the same name win. */
+  argsAfterEnvironment: Set<string>;
   history: string[];
+  /** The value of MAINTAINER. */
+  author?: string;
+  /** This stage has its own CMD, so an ENTRYPOINT keeps it. */
+  commandIsSet?: boolean;
   layerBase?: StoredImage;
   layerDirectory?: string;
   retainLayer?: (digest: string) => void;
   layerSteps?: BuildImageLayer[];
   nativeNodes?: NativeCacheNode[];
   nativeEnvironment?: Map<string, string>;
+  steps?: StageSteps;
+  /** The step that runs now. */
+  step?: BuildStep;
 };
 
 function matchesBuildStage(stage: Pick<BuildStage, 'name' | 'index'>, reference: string | undefined): boolean {
   return reference !== undefined && ((!!stage.name && stage.name === reference.toLowerCase()) || String(stage.index) === reference);
 }
 type BuildIgnorePattern = Readonly<{ pattern: string; excluded: boolean; regex: RegExp }>;
-type BuildContext = Readonly<{ root: string; archive: string; ignored: readonly BuildIgnorePattern[]; fingerprint: string; cleanup: () => Promise<void> }>;
+type BuildContext = Readonly<{ root: string; ignored: readonly BuildIgnorePattern[]; fingerprint: string; cleanup: () => Promise<void>; complete?: () => Promise<void> }>;
 type ParsedFrom = Readonly<{ image: string; name?: string; platform?: string }>;
 type BuildCacheMetadata = Readonly<{
   version: 1;
   key: string;
   imageId: string;
+  /** What a BuildKit client showed when this image was built. */
+  steps?: ReadonlyArray<Readonly<{ key: string; name: string }>>;
 }>;
 export type BuildInstructionCacheMetadata = Readonly<{
   version: 1;
@@ -148,6 +180,8 @@ export type BuildInstructionCacheMetadata = Readonly<{
   shell: readonly string[];
   history: readonly string[];
   parentKey?: string;
+  /** The content that the snapshot changes. */
+  baseContentKey?: string;
   description: string;
   createdAt: string;
   lastUsedAt: string;
@@ -180,56 +214,131 @@ type BuildCachePruneRecord = {
   shared: boolean;
   inUse: boolean;
 };
-type BuildIntermediateContainer = Readonly<{ containerId: string; imageId: string; sensitive?: boolean }>;
+type BuildIntermediateContainer = Readonly<{ containerId: string; sensitive?: boolean }>;
+type RemoteFile = Readonly<{ path: string; name: string }>;
+type StepLayer = Readonly<Required<Pick<BuildImageLayer, 'descriptor' | 'diffId'>>>;
 export const BUILD_CACHE_ANNOTATION = 'io.docker-typescript.build-cache.v1';
 const buildCacheLocks = new Map<string, Promise<void>>();
 const lockedRunCacheMounts = new Map<string, Promise<void>>();
 const privateRunCacheMounts = new Map<string, Set<string>>();
 const activeRunCacheMounts = new Map<string, number>();
 
+/**
+ * A tar archive, or a directory that the caller keeps unchanged during the build and removes afterwards. A directory
+ * with only the paths of `usedContextPaths` has a function that adds all other files.
+ */
+export type BuildContextSource = NodeJS.ReadableStream | Readonly<{ directory: string; complete?: () => Promise<void> }>;
+
+/**
+ * Lists the paths of the build context that a build reads, so that a client does not have to send the others.
+ * Returns undefined when it needs the whole context, or when the paths are not known before the build runs.
+ */
+export function usedContextPaths(dockerfile: string, options: Pick<BuildImageOptions, 'buildArgs' | 'platform' | 'target'>): readonly string[] | undefined {
+  let instructions: readonly DockerInstruction[];
+  try {
+    instructions = readInstructions(dockerfile, { dockerfile: '', buildkit: true });
+    instructions = planBuildStages(instructions, options, new Map()) ?? instructions;
+  } catch {return [];} // The build finds the same mistake before it reads a file.
+  const paths = new Set<string>();
+  for (const instruction of instructions) {
+    const used = instructionContextPaths(instruction);
+    if (!used) {return undefined;}
+    for (const path of used) {paths.add(path);}
+  }
+  return [...paths];
+}
+
+function instructionContextPaths(instruction: DockerInstruction): readonly string[] | undefined {
+  let sources: readonly string[] = [];
+  try {
+    if (instruction.name === 'ONBUILD') {return instructionContextPaths(parseInstruction(instruction.value, instruction.line));}
+    if (instruction.name === 'COPY' || instruction.name === 'ADD') {
+      const { from, sources: named } = parseCopyArguments(instruction);
+      // A variable can name a stage that is not part of the plan yet.
+      if (from) {return from.includes('$') ? undefined : [];}
+      sources = named.filter((source) => !(instruction.heredocs?.length && isHeredocSource(source)) && !/^(?:https?|git|ssh):\/\/|^git@/i.test(source));
+    } else if (instruction.name === 'RUN') {
+      const { mounts } = parseRunOptions(instruction);
+      if (mounts.some((mount) => mount.from?.includes('$'))) {return undefined;}
+      sources = mounts.flatMap((mount) => mount.source && (mount.from === 'context' || (!mount.from && mount.type === 'bind')) ? [mount.source] : []);
+    }
+  } catch {return [];}
+  // The value of a variable is not known here, so any file can be needed.
+  if (sources.some((source) => source.includes('$'))) {return undefined;}
+  const paths = sources.map((source) => posix.join('/', expandWord(source, new Map(), instruction.escape ? { escape: instruction.escape } : {})));
+  return paths.includes('/') ? undefined : paths;
+}
+
+/** The value that the client gives for an argument. Names such as `constructor` exist on every object. */
+function buildArgument(values: Readonly<Record<string, string>>, name: string): string | undefined {
+  return Object.hasOwn(values, name) ? values[name] : undefined;
+}
+
+const PROXY_ARGUMENT = /^(?:https?|ftp|no|all)_proxy$/i;
+
+/**
+ * RUN gets the proxy settings of the client without an ARG. They are neither part of the image nor, with BuildKit, a
+ * reason to run a step again.
+ */
+function proxyEnvironment(options: Pick<BuildImageOptions, 'buildArgs' | 'buildkit'>): ReadonlyMap<string, string> {
+  const proxies = Object.entries(options.buildArgs).filter(([name]) => PROXY_ARGUMENT.test(name));
+  if (!options.buildkit) {return new Map(proxies);}
+  return new Map(proxies.filter(([, value]) => value).flatMap(([name, value]) => [[name.toUpperCase(), value], [name.toLowerCase(), value]] as const));
+}
+
+/** The variables that FROM can use without an ARG. The client can only change their values. */
+function predefinedArguments(options: Pick<BuildImageOptions, 'buildArgs' | 'platform'>, target: string): Map<string, string> {
+  const platformArgs = (prefix: 'BUILD' | 'TARGET', platform: OciPlatform): Record<string, string> => ({
+    [prefix + 'PLATFORM']: [platform.os, platform.architecture, platform.variant].filter(Boolean).join('/'),
+    [prefix + 'OS']: platform.os, [prefix + 'OSVERSION']: platform.osVersion ?? '', [prefix + 'ARCH']: platform.architecture,
+    [prefix + 'VARIANT']: platform.variant ?? '',
+  });
+  const values = { ...platformArgs('BUILD', parseRequestedPlatform()), ...platformArgs('TARGET', parseRequestedPlatform(options.platform)), TARGETSTAGE: target };
+  return new Map(Object.entries(values).map(([name, value]) => [name, buildArgument(options.buildArgs, name) ?? value]));
+}
+
+function targetName(instructions: readonly DockerInstruction[], target: string | undefined): string {
+  const last = instructions.filter(({ name }) => name === 'FROM').at(-1);
+  return target || (last && /\sAS\s+(\S+)\s*$/i.exec(last.value)?.[1]?.toLowerCase()) || 'default';
+}
+
 export async function buildImage(
   images: ImageStore,
   containers: ContainerEngine,
   engineConfig: EngineConfig,
-  source: NodeJS.ReadableStream,
+  source: BuildContextSource,
   options: BuildImageOptions,
 ): Promise<StoredImage> {
-  return images.withBlobLease((retain) => buildImageWithStages(images, containers, engineConfig, source, options, new Map(), retain));
+  const { steps, ...rest } = options;
+  const running = steps ? { ...rest, steps: new RecordedSteps(steps) } : rest;
+  return images.withBlobLease((retain) => buildImageWithStages(images, containers, engineConfig, source, running, new Map(), retain));
 }
 
 async function buildImageWithStages(
   images: ImageStore,
   containers: ContainerEngine,
   engineConfig: EngineConfig,
-  source: NodeJS.ReadableStream,
-  options: BuildImageOptions,
+  source: BuildContextSource,
+  options: Omit<BuildImageOptions, 'steps'> & Readonly<{ steps?: RecordedSteps }>,
   extraDependencies: ReadonlyMap<number, readonly string[]>,
   retain: (digest: string) => void,
 ): Promise<StoredImage> {
   const context = await readBuildContext(images, source, options.dockerfile, options.signal,
     options.dockerfileContent !== undefined, options.dockerignoreContent);
   const buildId = randomUUID();
-  const temporaryImages = new Set<string>();
   const intermediateContainers: BuildIntermediateContainer[] = [];
   const stageRoots: string[] = [];
   let buildSucceeded = false;
+  let running: DockerInstruction | undefined;
   try {
-    const dockerfilePath = contextPath(context.root, options.dockerfile);
-    const instructions = parseDockerfile(options.dockerfileContent ?? await readFile(dockerfilePath, 'utf8'));
-    const firstFrom = instructions.findIndex((instruction) => instruction.name === 'FROM');
-    if (firstFrom < 0 || instructions.slice(0, firstFrom).some((instruction) => instruction.name !== 'ARG')) {
-      throw new ImageEngineError(400, 'Dockerfile must contain a FROM instruction');
-    }
-    const buildPlatform = parseRequestedPlatform();
-    const targetPlatform = parseRequestedPlatform(options.platform);
-    const platformArgs = (prefix: 'BUILD' | 'TARGET', platform: OciPlatform): Record<string, string> => ({
-      [prefix + 'PLATFORM']: [platform.os, platform.architecture, platform.variant].filter(Boolean).join('/'),
-      [prefix + 'OS']: platform.os, [prefix + 'ARCH']: platform.architecture, [prefix + 'VARIANT']: platform.variant ?? '',
-    });
-    const buildArgs = new Map<string, string>(Object.entries({ ...platformArgs('BUILD', buildPlatform),
-      ...platformArgs('TARGET', targetPlatform), ...options.buildArgs }));
-    const globalArgs = new Map(buildArgs);
-    const stagePlan = options.pruneStages ? planBuildStages(instructions, globalArgs, options.target, extraDependencies) : undefined;
+    const instructions = readInstructions(options.dockerfileContent ?? await readContextFile(context.root, safeContextName(options.dockerfile)), options);
+    checkFirstStage(instructions);
+    const globalArgs = predefinedArguments(options, targetName(instructions, options.target));
+    const buildArgs = new Map([...globalArgs, ...Object.entries(options.buildArgs)]);
+    if (options.buildkit) {checkStages(instructions, options);}
+    checkTarget(instructions, options.target);
+    if (!options.buildkit) {await reportEmptyContinuations(options, instructions);}
+    const stagePlan = options.pruneStages ? planBuildStages(instructions, options, extraDependencies) : undefined;
     const stageIndices = new Map(instructions.filter((instruction) => instruction.name === 'FROM').map((instruction, index) => [instruction, index]));
     const instructionIndices = new Map(instructions.map((instruction, index) => [instruction, index + 1]));
     const namedStages: BuildStage[] = [];
@@ -258,34 +367,43 @@ async function buildImageWithStages(
       const stage: BuildStage = { index: -1, name, buildId, rootfs: entry.root, config,
         platform: entry.image?.platform ?? parseRequestedPlatform(options.platform),
         ...(entry.image ? { parentId: entry.image.id } : {}),
-        cacheKey: hashBuildState({ name, fingerprint, config, image: entry.image?.id }),
+        contentKey: hashBuildState({ named: fingerprint }),
         shell: stringArray(config, 'Shell').length ? stringArray(config, 'Shell') : ['/bin/sh', '-c'],
-        environment: new Map(), buildArgs: new Map(), history: [], cacheable: true };
+        environment: new Map(), buildArgs: new Map(), declaredArgs: new Set(), argsAfterEnvironment: new Set(), history: [] };
       namedStages.push(stage);
       namedSources.set(key, stage);
       return stage;
     };
     const loadNamedInstruction = async (stage: BuildStage, instruction: DockerInstruction): Promise<void> => {
       if (!options.namedContexts) {return;}
-      const value = expandsInstructionValue(instruction.name)
-        ? expand(instruction.value, buildEnvironment(stage.buildArgs, stage.environment)) : instruction.value;
-      if (instruction.name === 'COPY' || instruction.name === 'ADD') {await loadNamed(parseCopyArguments(value, instruction).from);}
+      const environment = stageEnvironment(stage);
+      if (instruction.name === 'COPY' || instruction.name === 'ADD') {await loadNamed(parseCopyArguments(instruction, environment).from);}
       else if (instruction.name === 'RUN') {
-        for (const mount of parseRunOptions(value, instruction).mounts) {await loadNamed(mount.from);}
+        for (const mount of parseRunOptions(instruction, environment).mounts) {await loadNamed(mount.from);}
       }
     };
-    const cacheKey = Object.keys(options.namedContexts ?? {}).length || (stagePlan && !options.remoteCache && !options.exportBuildCache)
+    let cacheKey = Object.keys(options.namedContexts ?? {}).length || (stagePlan && !options.remoteCache && !options.exportBuildCache)
       ? undefined
-      : await buildImageCacheKey(images, stagePlan ?? instructions, globalArgs, context.fingerprint, options, engineConfig, stageIndices, !!stagePlan);
+      : await buildImageCacheKey(images, stagePlan ?? instructions, globalArgs, context.fingerprint, options, engineConfig, stageIndices, !!stagePlan)
+        // The step with the mistake reports it, after the steps before it.
+        .catch((error: unknown) => {
+          if (error instanceof DockerfileError || error instanceof InvalidImageReferenceError) {return undefined;}
+          throw error;
+        });
     if (cacheKey && !options.noCache && !options.onInstructionCache && !options.nativeCache) {
-      const cached = await readBuildCache(images.dataRoot, cacheKey, images)
+      const local = await readBuildCache(images.dataRoot, cacheKey, images);
+      const cached = local?.image
         ?? await options.remoteCache?.(cacheKey)
         ?? await findBuildCacheFrom(images, options.cacheFrom ?? [], cacheKey, options, engineConfig);
       if (cached) {
         for (const tag of options.tags) {await images.tag(cached.id, tag);}
-        await writeBuildCache(images.dataRoot, cacheKey, cached.id);
+        options.steps?.replay(local?.steps ?? []);
+        await writeBuildCache(images.dataRoot, cacheKey, cached.id, options.steps?.shown);
         const result = await images.find(cached.id);
-        if (!options.quiet) {await options.onProgress({ stream: ' ---> Using cache\n' });}
+        for (const [index, instruction] of instructionsUntil(instructions, options.target, globalArgs).entries()) {
+          await reportText(options, stepText(instructions, index) + (['ARG', 'FROM'].includes(instruction.name) ? '' : ' ---> Using cache\n'));
+        }
+        await reportUnusedArguments(options, instructionsUntil(instructions, options.target, globalArgs));
         await reportBuiltImage(options, result.id);
         return result;
       }
@@ -305,17 +423,20 @@ async function buildImageWithStages(
         return instructions.some((instruction) => {
           const stageIndex = stageIndices.get(instruction);
           if (stageIndex === undefined) {return false;}
-          const name = parseFrom(expand(instruction.value, globalArgs), instruction.line).name;
+          const name = parseFrom(instruction, globalArgs).name;
           return matchesBuildStage({ name: name ?? '', index: stageIndex }, source);
         });
       });
       if (!additions.length) {return undefined;}
       const updated = new Map(extraDependencies);
       updated.set(index, [...previous, ...new Set(additions)]);
-      return buildImageWithStages(images, containers, engineConfig, createReadStream(context.archive), options, updated, retain);
+      return buildImageWithStages(images, containers, engineConfig,
+        { directory: context.root, ...(context.complete ? { complete: context.complete } : {}) }, options, updated, retain);
     };
+    const announce = (): Promise<void> => reportText(options, stepText(instructions, currentInstruction - 1));
     for (const instruction of stagePlan ?? instructions) {
       if (options.signal?.aborted) {throw abortError();}
+      running = instruction;
       if (!stagePlan && instruction.name === 'FROM' && current && options.target
         && matchesBuildStage(current, options.target)) {
         break;
@@ -325,23 +446,32 @@ async function buildImageWithStages(
         if (current) {completedStages.push(current); current = undefined;}
       }
       if (!current && instruction.name === 'ARG') {
-        const [name, defaultValue] = splitAssignment(instruction.value);
-        if (!validEnvName(name)) {throw dockerfileError(instruction, 'ARG requires a valid variable name');}
-        if (!globalArgs.has(name) && defaultValue !== undefined) {globalArgs.set(name, expandArgument(defaultValue, instruction, globalArgs));}
-        buildArgs.set(name, globalArgs.get(name) ?? '');
+        await announce();
+        declareGlobalArguments(instruction, globalArgs, options.buildArgs);
+        for (const { name } of parseArguments(instruction)) {
+          const value = globalArgs.get(name);
+          if (value !== undefined) {buildArgs.set(name, value);}
+        }
         continue;
       }
       if (instruction.name === 'FROM') {
-        const from = parseFrom(expand(instruction.value, globalArgs), instruction.line);
-        if (!options.quiet) {await options.onProgress({ stream: 'Step ' + currentInstruction + '/' + instructions.length + ' : FROM ' + from.image + '\n' });}
+        await announce();
+        const from = parseFrom(instruction, globalArgs);
         const nextStageIndex = stageIndices.get(instruction)!;
         const rootfs = join(rootDirectory, 'stage-' + nextStageIndex);
         stageRoots.push(rootfs);
-        if (from.name && completedStages.some((stage) => stage.name === from.name)) {throw dockerfileError(instruction, 'Duplicate stage name: ' + from.name);}
+        if (!options.buildkit && completedStages.some((stage) => stage.name && stage.name === from.name)) {
+          throw new DockerfileError(from.name + ' stage name already used');
+        }
+        // A repeated name means the newest stage from here on.
+        for (const stage of completedStages) {if (from.name && stage.name === from.name) {stage.name = '';}}
         const override = await loadNamed(from.name);
         if (!override) {await loadNamed(from.image);}
+        const steps = options.steps && new StageSteps(options.steps, { key: (options.platform ?? '') + ':' + nextStageIndex,
+          name: stageIndices.size === 1 ? '' : from.name ?? 'stage-' + nextStageIndex,
+          ...(options.multiPlatform && options.platform ? { platform: options.platform } : {}) }, countSteps(instructions, instruction));
         current = await createStage(images, override ? { ...from, image: override.name } : from, nextStageIndex, buildId, rootfs,
-          [...namedStages, ...completedStages], globalArgs, options, engineConfig);
+          [...namedStages, ...completedStages], globalArgs, options, engineConfig, steps);
         if (from.name) {current.name = from.name;}
         const sourceStage = [...namedStages, ...completedStages].find((stage) => matchesBuildStage(stage, override?.name ?? from.image));
         if (options.nativeCache) {
@@ -364,37 +494,40 @@ async function buildImageWithStages(
             return base;
           });
         } else if (sourceStage) {
-          current.layerSteps.push(await captureBuildLayer(images, emptyRoot, current.rootfs, 'FROM ' + from.image, retain, options.signal));
+          current.layerSteps.push({ createdBy: 'FROM ' + from.image, ...await captureRootDifference(images, emptyRoot, current.rootfs, retain, options.signal) });
         }
         if (options.nativeCache && !sourceStage && current.layerBase) {
           current.nativeNodes = buildkitImageSourceNodes(current.layerBase, current.platform);
         }
         current.cacheKey = hashBuildState({
-          from: from.image,
+          builder: builderName(options),
           base: sourceStage?.cacheKey ?? current.parentId ?? 'scratch',
           platform: current.platform,
-          buildArgs: [...globalArgs].sort(([left], [right]) => left.localeCompare(right)),
           config: current.config,
         });
+        current.contentKey = sourceStage?.contentKey ?? hashBuildState({ layers: current.layerBase?.config.rootfs?.diff_ids ?? [] });
         const onBuild = override ? [] : stringArray(current.config, 'OnBuild');
         if (onBuild.length && options.pruneStages) {
           const sources = onBuild.flatMap((trigger) => {
-            const parsed = parseInstruction(trigger, instruction.line);
-            const value = expandsInstructionValue(parsed.name)
-              ? expand(parsed.value, buildEnvironment(current!.buildArgs, current!.environment)) : parsed.value;
-            return buildStageSources({ ...parsed, value });
+            return buildStageSources(parseInstruction(trigger, instruction.line), stageEnvironment(current!));
           });
           const replanned = replanForSources(sources, nextStageIndex);
           if (replanned) {return await replanned;}
         }
         if (onBuild.length > 0) {
+          if (context.complete && onBuild.some((trigger) => instructionContextPaths(parseInstruction(trigger, instruction.line))?.length !== 0)) {
+            await context.complete();
+            // The key does not cover the files that were added now.
+            cacheKey = undefined;
+          }
           delete current.config.OnBuild;
+          current.steps?.extend(onBuild.length);
           for (const trigger of onBuild) {
             const triggered = parseInstruction(trigger, instruction.line);
             await loadNamedInstruction(current, triggered);
             await applyBuildInstructionWithCache(
               images, containers, engineConfig, context, current, triggered, buildArgs, [...namedStages, ...completedStages],
-              options, temporaryImages, intermediateContainers,
+              options, intermediateContainers,
             );
           }
         }
@@ -403,23 +536,14 @@ async function buildImageWithStages(
       if (!current) {throw new ImageEngineError(400, 'Dockerfile instruction appears before FROM at line ' + instruction.line);}
       if (namedStages.some((stage) => stage.name === current!.name)) {continue;}
       await loadNamedInstruction(current, instruction);
-      if (options.pruneStages && (instruction.name === 'COPY' || instruction.name === 'ADD') && instruction.value.includes('$')) {
-        const value = expand(instruction.value, buildEnvironment(current.buildArgs, current.environment));
-        const replanned = replanForSources(buildStageSources({ ...instruction, value }), current.index);
-        if (replanned) {return await replanned;}
-      }
-      if (!options.quiet) {
-        await options.onProgress({ stream: 'Step ' + currentInstruction + '/' + instructions.length + ' : ' + instruction.name + ' ' + instruction.value + '\n' });
-      }
+      await announce();
       await applyBuildInstructionWithCache(
         images, containers, engineConfig, context, current, instruction, buildArgs, [...namedStages, ...completedStages],
-        options, temporaryImages, intermediateContainers,
+        options, intermediateContainers,
       );
     }
+    running = undefined;
     if (current) {completedStages.push(current);}
-    if (options.target && !completedStages.some((stage) => matchesBuildStage(stage, options.target))) {
-      throw new ImageEngineError(400, 'Build target not found: ' + options.target);
-    }
     const selected = options.target ? completedStages.find((stage) => matchesBuildStage(stage, options.target)) : completedStages.at(-1);
     if (!selected) {throw new ImageEngineError(400, 'Dockerfile did not produce a build stage');}
     if (Object.keys(options.labels).length > 0) {
@@ -437,34 +561,24 @@ async function buildImageWithStages(
     const final = cachedImage ?? await saveLayeredBuildImage(images, {
       ...(base ? { base } : {}), emptyRoot, layers: selected.layerSteps ?? [],
       platform: options.platform ? parseRequestedPlatform(options.platform) : selected.platform,
-      config: selected.config, tags: options.tags, ...(options.signal ? { signal: options.signal } : {}),
+      config: selected.config, tags: options.tags, ...(selected.author ? { author: selected.author } : {}), ...(options.signal ? { signal: options.signal } : {}),
       ...(cacheKey ? { annotations: { [BUILD_CACHE_ANNOTATION]: cacheKey } } : {}),
     });
-    if (cacheKey) {await writeBuildCache(images.dataRoot, cacheKey, final.id);}
+    if (cacheKey) {await writeBuildCache(images.dataRoot, cacheKey, final.id, options.steps?.shown);}
+    await reportUnusedArguments(options, instructionsUntil(instructions, options.target, globalArgs));
     await reportBuiltImage(options, final.id);
     buildSucceeded = true;
     return final;
+  } catch (error) {
+    throw running ? locateError(error, linesOf(running)) : error;
   } finally {
-    const removeIntermediateContainers = options.forceRemoveIntermediateContainers === true
+    // A client can only look at the container of a step that failed by itself, and not in BuildKit.
+    const removeIntermediateContainers = options.buildkit === true || options.forceRemoveIntermediateContainers === true || options.signal?.aborted === true
       || (buildSucceeded && options.removeIntermediateContainers !== false);
-    const retainedImages = new Set<string>();
     for (const intermediate of intermediateContainers) {
       if (removeIntermediateContainers || intermediate.sensitive) {
         await containers.remove(intermediate.containerId, true, true).catch(() => undefined);
-      } else {
-        retainedImages.add(intermediate.imageId);
       }
-    }
-    const temporaryRootfsCaches = new Set<string>();
-    for (const id of temporaryImages) {
-      if (removeIntermediateContainers || !retainedImages.has(id)) {
-        const temporaryImage = await images.find(id).catch(() => undefined);
-        if (temporaryImage) {temporaryRootfsCaches.add(temporaryImage.manifestDigest);}
-        await images.remove(id, true).catch(() => undefined);
-      }
-    }
-    for (const digest of temporaryRootfsCaches) {
-      await removeImageRootfsCacheIfUnused(images, digest).catch(() => undefined);
     }
     const privateMounts = privateRunCacheMounts.get(buildId) ?? new Set<string>();
     privateRunCacheMounts.delete(buildId);
@@ -474,11 +588,54 @@ async function buildImageWithStages(
   }
 }
 
+/** Sends a line of the text that the classic builder prints. */
+async function reportText(options: BuildImageOptions, stream: string): Promise<void> {
+  if (!options.quiet && !options.steps) {await options.onProgress({ stream });}
+}
+
+function shortId(id: string): string {return id.replace(/^sha256:/, '').slice(0, 12);}
+
+function stepText(instructions: readonly DockerInstruction[], index: number): string {
+  const { name, value } = instructions[index]!;
+  return 'Step ' + (index + 1) + '/' + instructions.length + ' : ' + name + ' ' + value + '\n';
+}
+
+/** The classic builder stops after the target stage. */
+function instructionsUntil(instructions: readonly DockerInstruction[], target: string | undefined, globalArgs: DockerfileEnvironment):
+  readonly DockerInstruction[] {
+  const stages = instructions.flatMap((instruction, index) => instruction.name === 'FROM' ? [{ index, name: parseFrom(instruction, globalArgs).name ?? '' }] : []);
+  const selected = stages.findIndex(({ name }, index) => matchesBuildStage({ name, index }, target));
+  return instructions.slice(0, selected < 0 ? undefined : stages[selected + 1]?.index);
+}
+
+/** Counts the steps of a stage that BuildKit shows, without those of the base image. */
+function countSteps(instructions: readonly DockerInstruction[], from: DockerInstruction): number {
+  const start = instructions.indexOf(from) + 1;
+  const next = instructions.findIndex((instruction, index) => index >= start && instruction.name === 'FROM');
+  return instructions.slice(start, next < 0 ? undefined : next).filter((instruction) => instructionChangesRootfs(instruction.name)).length;
+}
+
 // A quiet build prints only the image ID, which clients pass on as the result of the command.
+/** The classic builder has no list of warnings, but it knows this one. */
+async function reportEmptyContinuations(options: BuildImageOptions, instructions: readonly DockerInstruction[]): Promise<void> {
+  const found = instructions.filter(({ emptyContinuation }) => emptyContinuation).map(({ keyword, value }) => 'Empty continuation line found in: ' + keyword + ' ' + value);
+  for (const warning of found.length ? [...found, 'Empty continuation lines will become errors in a future release.'] : []) {
+    await reportText(options, '\x1b[91m[WARNING]: ' + warning + '\n\x1b[0m');
+  }
+}
+
+/** The classic builder names the arguments of the client that no ARG declares. */
+async function reportUnusedArguments(options: BuildImageOptions, instructions: readonly DockerInstruction[]): Promise<void> {
+  const declared = new Set(instructions.flatMap((instruction) => instruction.name === 'ARG' ? parseArguments(instruction).map(({ name }) => name) : []));
+  const unused = Object.keys(options.buildArgs).filter((name) => !declared.has(name) && !PROXY_ARGUMENT.test(name));
+  if (unused.length) {await reportText(options, '[Warning] One or more build-args [' + unused.join(' ') + '] were not consumed\n');}
+}
+
 async function reportBuiltImage(options: BuildImageOptions, id: string): Promise<void> {
+  if (options.steps) {return;}
   if (options.quiet) {await options.onProgress({ stream: id + '\n' });}
   else {
-    await options.onProgress({ stream: 'Successfully built ' + id.replace(/^sha256:/, '').slice(0, 12) + '\n' });
+    await options.onProgress({ stream: 'Successfully built ' + shortId(id) + '\n' });
     for (const tag of options.tags) {
       await options.onProgress({ stream: 'Successfully tagged ' + imageReferenceTag(parseImageReference(tag)) + '\n' });
     }
@@ -677,6 +834,8 @@ function buildCacheRecordMatches(
   filters: Readonly<Record<string, readonly string[]>>,
   until: readonly number[],
 ): boolean {
+  // `docker system prune` sends its label filter here too, and build cache has no labels.
+  if (filters.label?.length) {return false;}
   if (until.length > 0 && !until.some((timestamp) => record.lastUsedAt <= timestamp)) {return false;}
   for (const [name, values] of Object.entries(filters)) {
     if (values.length === 0) {continue;}
@@ -911,17 +1070,6 @@ class ByteLimit extends Transform {
   }
 }
 
-class BuildCacheSnapshotMeter extends Transform {
-  private readonly hash = createHash('sha256');
-  size = 0;
-  override _transform(chunk: Buffer, _encoding: BufferEncoding, callback: TransformCallback): void {
-    this.size += chunk.length;
-    this.hash.update(chunk);
-    callback(null, chunk);
-  }
-  digest(): string {return this.hash.digest('hex');}
-}
-
 function remoteContext(tar: ReturnType<typeof spawn>, finished: Promise<void>, directory: string): RemoteBuildContext {
   const source = new PassThrough();
   tar.stdout!.on('error', (error) => source.destroy(error));
@@ -960,101 +1108,131 @@ async function applyInstruction(
   buildArgs: Map<string, string>,
   completedStages: readonly BuildStage[],
   options: BuildImageOptions,
-  temporaryImages: Set<string>,
   intermediateContainers: BuildIntermediateContainer[],
-): Promise<void> {
-  const environment = buildEnvironment(stage.buildArgs, stage.environment);
-  const value = expandsInstructionValue(instruction.name) ? expand(instruction.value, environment) : instruction.value;
+): Promise<ManagedPaths | undefined> {
+  const environment = stageEnvironment(stage);
+  const { value } = instruction;
+  const expandOne = (word: string): string => expandWord(word, environment, { ...(instruction.escape ? { escape: instruction.escape } : {}) });
   switch (instruction.name) {
     case 'ARG': {
-      const [name, defaultValue] = splitAssignment(value);
-      if (!validEnvName(name)) {throw dockerfileError(instruction, 'ARG requires a valid variable name');}
-      if (!stage.buildArgs.has(name)) {
-        const userValue = options.buildArgs[name];
-        const inheritedValue = buildArgs.get(name);
-        const selected = userValue ?? inheritedValue ?? (defaultValue === undefined ? '' : expandArgument(defaultValue, instruction, environment));
-        stage.buildArgs.set(name, selected);
+      const written = new Map<string, string | undefined>();
+      stage.writtenArgs = written;
+      for (const { name, fallback } of parseArguments(instruction)) {
+        const argument = expandOne(name);
+        // Each argument may use the ones before it. The classic builder reads the whole instruction first.
+        const selected = buildArgument(options.buildArgs, argument)
+          ?? (fallback === undefined ? buildArgs.get(argument)
+            : expandWord(fallback, options.buildkit ? stageEnvironment(stage) : environment, { ...(instruction.escape ? { escape: instruction.escape } : {}) }));
+        stage.declaredArgs.add(argument);
+        written.set(argument, options.buildkit ? selected : fallback === undefined ? undefined : expandOne(fallback));
+        if (selected === undefined) {
+          if (!options.buildkit) {stage.buildArgs.delete(argument);}
+          continue;
+        }
+        stage.buildArgs.set(argument, selected);
+        if (options.buildkit) {stage.argsAfterEnvironment.add(argument);}
       }
-      return;
+      return undefined;
     }
-    case 'RUN': {
-      await runBuildCommand(images, containers, engineConfig, context, stage, value, completedStages, options,
-        temporaryImages, intermediateContainers, instruction.line, instruction.heredocs);
-      return;
-    }
+    case 'RUN':
+      return await runBuildCommand(images, containers, engineConfig, context, stage, instruction, completedStages, options, intermediateContainers);
     case 'COPY':
     case 'ADD': {
-      await copyInstruction(images, engineConfig, context, stage, value, instruction, completedStages, options);
-      return;
+      await copyInstruction(images, engineConfig, context, stage, instruction, completedStages, options);
+      return undefined;
     }
+    case 'WORKDIR': {
+      const user = options.buildkit && typeof stage.config.User === 'string' ? stage.config.User : '';
+      const directory = resolveContainerPath(stage, expandOne(value));
+      applyConfiguration(stage, instruction, options);
+      await createWorkingDirectory(stage.rootfs, directory, user ? await workingDirectoryOwner(stage.rootfs, user) : undefined);
+      return undefined;
+    }
+    default:
+      applyConfiguration(stage, instruction, options);
+      return undefined;
+  }
+}
+
+type ConfiguredStage = Pick<BuildStage, 'config' | 'shell' | 'environment' | 'buildArgs' | 'argsAfterEnvironment' | 'commandIsSet' | 'author'>;
+
+/** Applies an instruction that changes only the configuration of the image. */
+function applyConfiguration(stage: ConfiguredStage, instruction: DockerInstruction, options: Pick<BuildImageOptions, 'buildkit' | 'labels'>): void {
+  const environment = stageEnvironment(stage);
+  const { value } = instruction;
+  const expandOne = (word: string): string => expandWord(word, environment, { ...(instruction.escape ? { escape: instruction.escape } : {}) });
+  switch (instruction.name) {
     case 'ENV': {
-      const pairs = parseAssignments(value, instruction, environment);
-      for (const [name, item] of pairs) {stage.environment.set(name, item);}
+      const pairs = parseAssignments(instruction).map(([name, item]) => [expandOne(name), expandOne(item)] as const);
+      for (const [name, item] of pairs) {
+        stage.environment.set(name, item);
+        stage.argsAfterEnvironment.delete(name);
+      }
       writeEnvironment(stage);
       return;
     }
     case 'WORKDIR': {
-      const directory = resolveContainerPath(stage, value);
-      await ensureDirectory(stage.rootfs, directory);
-      stage.config.WorkingDir = directory;
+      const path = expandOne(value);
+      if (!path && !options.buildkit) {throw new DockerfileError('cannot normalize nothing');}
+      // BuildKit records an absolute path the way it was written.
+      stage.config.WorkingDir = options.buildkit && path.startsWith('/') ? path : resolveContainerPath(stage, path);
       return;
     }
     case 'USER':
-      stage.config.User = value.trim();
+      stage.config.User = expandOne(value);
       return;
     case 'LABEL': {
       const labels = objectValue(stage.config.Labels);
-      for (const [key, item] of parseAssignments(value, instruction)) {labels[key] = item;}
+      for (const [key, item] of parseAssignments(instruction)) {labels[expandOne(key)] = expandOne(item);}
       stage.config.Labels = labels;
-      for (const [key, item] of Object.entries(options.labels)) {labels[key] = item;}
       return;
     }
     case 'EXPOSE': {
       const ports = objectValue(stage.config.ExposedPorts);
-      try {for (const port of exposedPortKeys(parseWords(value, instruction))) {ports[port] = {};}}
-      catch (error) {throw dockerfileError(instruction, error instanceof Error ? error.message : String(error));}
+      for (const port of exposedPorts(instruction, environment)) {ports[port] = {};}
       stage.config.ExposedPorts = ports;
       return;
     }
     case 'VOLUME': {
       const volumes = objectValue(stage.config.Volumes);
-      for (const path of parseJsonOrWords(value, instruction)) {volumes[resolveContainerPath(stage, path)] = {};}
+      for (const path of volumePaths(instruction, environment)) {volumes[path] = {};}
       stage.config.Volumes = volumes;
       return;
     }
     case 'CMD':
-      stage.config.Cmd = parseCommand(value, instruction, stage.shell);
+      setCommand(stage.config, 'Cmd', parseCommand(value, stage.shell, options.buildkit === true));
+      if (options.buildkit) {stage.config.ArgsEscaped = true;}
+      stage.commandIsSet = true;
       return;
     case 'ENTRYPOINT':
-      stage.config.Entrypoint = parseCommand(value, instruction, stage.shell);
+      setCommand(stage.config, 'Entrypoint', parseCommand(value, stage.shell, options.buildkit === true));
+      if (options.buildkit) {stage.config.ArgsEscaped = true;}
+      // The command of the base image belongs to its own entrypoint.
+      if (!stage.commandIsSet) {delete stage.config.Cmd;}
       return;
     case 'SHELL': {
-      const shell = parseJsonArray(value, instruction);
-      if (shell.length === 0) {throw dockerfileError(instruction, 'SHELL must provide an executable');}
+      const shell = parseShell(instruction);
       stage.shell = shell;
       stage.config.Shell = shell;
       return;
     }
     case 'STOPSIGNAL':
-      stage.config.StopSignal = value.trim();
+      stage.config.StopSignal = stopSignal(expandOne(value));
       return;
     case 'MAINTAINER':
-      stage.config.Maintainer = value.trim();
+      stage.author = value;
       return;
     case 'ONBUILD': {
       const triggers = stringArray(stage.config, 'OnBuild');
-      triggers.push(value.trim());
+      triggers.push(value);
       stage.config.OnBuild = triggers;
       return;
     }
     case 'HEALTHCHECK':
-      try {stage.config.Healthcheck = parseHealthcheckInstruction(value);}
-      catch (error) {throw dockerfileError(instruction, error instanceof Error ? error.message : String(error));}
-      return;
-    case 'COMMENT':
+      stage.config.Healthcheck = parseHealthcheck(instruction);
       return;
     default:
-      throw dockerfileError(instruction, 'Dockerfile instruction is not supported: ' + instruction.name);
+      throw unknownInstruction(instruction);
   }
 }
 
@@ -1068,66 +1246,82 @@ async function applyBuildInstructionWithCache(
   buildArgs: Map<string, string>,
   completedStages: readonly BuildStage[],
   options: BuildImageOptions,
-  temporaryImages: Set<string>,
   intermediateContainers: BuildIntermediateContainer[],
 ): Promise<void> {
-  const record = stage.layerSteps && stage.layerDirectory && stage.retainLayer && instruction.name !== 'COMMENT';
-  const before = record && instructionChangesRootfs(instruction.name)
-    ? await snapshotBuildLayer(stage.layerDirectory!, stage.rootfs, options.signal) : undefined;
+  const environment = stageEnvironment(stage);
+  let previousRoot: string | undefined;
+  if (stage.steps && instructionChangesRootfs(instruction.name)) {
+    const script = instruction.name === 'RUN' ? onlyHeredoc(splitFlags(instruction.value).rest, instruction.heredocs)?.content : undefined;
+    stage.step = stage.steps.begin(displayInstruction(instruction.name, instruction.value, environment,
+      { ...(instruction.escape ? { escape: instruction.escape } : {}), ...(script === undefined ? {} : { script }) }));
+  }
   try {
+    let layer: StepLayer | undefined;
     const native = options.nativeCache && stage.nativeNodes
       ? await nativeDockerfileOperation(context, stage, instruction, completedStages, options) : undefined;
     if (native) {
       const hit = options.noCache ? undefined : await options.nativeCache?.import?.(native);
       if (hit) {
+        previousRoot = await copyBuildRoot(stage.layerDirectory!, stage.rootfs, options.signal);
         await restoreNativeStage(images, stage.rootfs, hit, options.signal);
-        native.result = hit;
-        if (instruction.name === 'WORKDIR') {
-          stage.config.WorkingDir = resolveContainerPath(stage, expand(instruction.value, buildEnvironment(stage.buildArgs, stage.environment)));
+        if (instructionChangesRootfs(instruction.name)) {
+          layer = await captureRootDifference(images, previousRoot, stage.rootfs, stage.retainLayer!, options.signal);
         }
+        native.result = hit;
+        if (instruction.name === 'WORKDIR') {stage.config.WorkingDir = workingDirectory(stage, instruction);}
         stage.history.push(instruction.name + ' ' + instruction.value);
-        delete stage.snapshotDigest;
         delete stage.cacheRecordKey;
-        stage.cacheKey = hashBuildState({ parent: stage.cacheKey ?? '', instruction: [instruction.name, instruction.value] });
-        if (!options.quiet) {await options.onProgress({ stream: ' ---> Using cache\n' });}
+        stage.contentKey = hashBuildState({ layers: hit.map((blob) => blob.diffId) });
+        stage.cacheKey = hashBuildState({ parent: stage.cacheKey ?? '', instruction: [instruction.name, instruction.value], content: stage.contentKey });
+        await reportCachedStep(stage, options);
       } else {
-        await applyBuildInstructionWithCacheInternal(images, containers, engineConfig, context, stage, instruction, buildArgs,
-          completedStages, options, temporaryImages, intermediateContainers);
+        layer = await applyBuildInstructionWithCacheInternal(images, containers, engineConfig, context, stage, instruction, buildArgs,
+          completedStages, options, intermediateContainers);
       }
       stage.nativeNodes = [native];
       if (options.nativeCache?.exportMode === 'max' && stage.retainLayer) {
         await saveNativeStage(images, native, stage.rootfs, stage.retainLayer, options.signal);
       }
     } else {
-      await applyBuildInstructionWithCacheInternal(images, containers, engineConfig, context, stage, instruction, buildArgs,
-        completedStages, options, temporaryImages, intermediateContainers);
-      if (instructionChangesRootfs(instruction.name) && !(instruction.name === 'WORKDIR'
-        && resolveContainerPath(stage, expand(instruction.value, buildEnvironment(stage.buildArgs, stage.environment))) === '/')) {delete stage.nativeNodes;}
+      layer = await applyBuildInstructionWithCacheInternal(images, containers, engineConfig, context, stage, instruction, buildArgs,
+        completedStages, options, intermediateContainers);
+      if (instructionChangesRootfs(instruction.name) && !(instruction.name === 'WORKDIR' && stage.config.WorkingDir === '/')) {delete stage.nativeNodes;}
     }
     if (stage.nativeEnvironment && instruction.name === 'ENV') {
       for (const [name, value] of stage.environment) {stage.nativeEnvironment.set(name, value);}
     } else if (stage.nativeEnvironment && instruction.name === 'ARG') {
-      const [name] = splitAssignment(instruction.value);
-      const value = stage.buildArgs.get(name);
-      if (value !== undefined) {stage.nativeEnvironment.set(name, value);}
+      for (const { name } of parseArguments(instruction)) {
+        const value = stage.buildArgs.get(name);
+        if (value !== undefined) {stage.nativeEnvironment.set(name, value);}
+      }
     }
-    if (!record) {return;}
-    const createdBy = instruction.name + ' ' + instruction.value;
-    stage.layerSteps!.push(before
-      ? await captureBuildLayer(images, before, stage.rootfs, createdBy, stage.retainLayer!, options.signal)
-      : { createdBy });
+    noteInstruction(stage, instruction, environment);
+    if (!stage.layerSteps) {return;}
+    const createdBy = describeInstruction(stage, instruction, environment, options.buildkit === true);
+    if (createdBy === undefined) {return;}
+    const step = { createdBy, ...(options.buildkit ? { comment: BUILDKIT_HISTORY_COMMENT } : {}), ...(stage.author ? { author: stage.author } : {}) };
+    stage.layerSteps.push({ ...step, ...layer });
     if (native) {
       const base = stage.layerBase;
       const layers: NativeCacheBlob[] = (base?.manifest.layers ?? []).map((descriptor, index) => ({
         descriptor, diffId: base!.config.rootfs!.diff_ids[index]!,
       }));
-      for (const step of stage.layerSteps!) {
+      for (const step of stage.layerSteps) {
         if (step.descriptor && step.diffId) {layers.push({ descriptor: step.descriptor, diffId: step.diffId });}
       }
       native.inlineResult = layers;
     }
+  } catch (error) {
+    stage.step?.end({ error });
+    throw error;
   } finally {
-    if (before) {await rm(before, { recursive: true, force: true });}
+    stage.step?.end();
+    delete stage.step;
+    await discardRemoteFiles(stage);
+    if (previousRoot) {
+      await rm(previousRoot, { recursive: true, force: true });
+      await removeOwnershipFile(previousRoot);
+    }
   }
 }
 
@@ -1140,12 +1334,12 @@ async function nativeDockerfileOperation(context: BuildContext, stage: BuildStag
   const inputs = nodes.length ? [{ root: stage.rootfs, nodes }] : [];
   let operation: unknown;
   if (instruction.name === 'WORKDIR') {
-    const path = resolveContainerPath(stage, expand(instruction.value, buildEnvironment(stage.buildArgs, stage.environment)));
+    const path = workingDirectory(stage, instruction);
     if (path === '/' || stage.config.User) {return undefined;}
     operation = { inputs, file: { actions: [{ input: nodes.length ? 0 : -1, secondaryInput: -1, output: 0,
       mkdir: { path, mode: 0o755, makeParents: true, timestamp: -1 } }] } };
   } else if (instruction.name === 'RUN') {
-    const parsed = parseRunOptions(instruction.value, instruction);
+    const parsed = parseRunOptions(instruction, stageEnvironment(stage));
     if (parsed.mounts.length || instruction.heredocs?.length || Object.keys(options.runHostConfig ?? {}).length) {return undefined;}
     const network = parsed.networkMode ?? options.networkMode ?? 'default';
     if (!['default', 'bridge', 'host', 'none'].includes(network)) {return undefined;}
@@ -1153,7 +1347,7 @@ async function nativeDockerfileOperation(context: BuildContext, stage: BuildStag
     const cwd = typeof stage.config.WorkingDir === 'string' && stage.config.WorkingDir ? stage.config.WorkingDir : '/';
     const user = typeof stage.config.User === 'string' ? stage.config.User : '';
     operation = { inputs, platform: stage.platform, exec: {
-      meta: { args: parseCommand(parsed.command, instruction, stage.shell), env, cwd, ...(user ? { user } : {}), removeMountStubsRecursive: true },
+      meta: { args: parseCommand(parsed.command, stage.shell, true), env, cwd, ...(user ? { user } : {}), removeMountStubsRecursive: true },
       mounts: [{ input: nodes.length ? 0 : -1, dest: '/' }],
       ...(network === 'host' ? { network: 1 } : network === 'none' ? { network: 2 } : {}),
     } };
@@ -1164,8 +1358,7 @@ async function nativeDockerfileOperation(context: BuildContext, stage: BuildStag
 
 async function nativeDockerfileCopy(context: BuildContext, stage: BuildStage, instruction: DockerInstruction,
   completedStages: readonly BuildStage[]): Promise<NativeCacheNode | undefined> {
-  const value = expand(instruction.value, buildEnvironment(stage.buildArgs, stage.environment));
-  const parsed = parseCopyArguments(value, instruction);
+  const parsed = parseCopyArguments(instruction, stageEnvironment(stage));
   if (parsed.parents || parsed.link || parsed.excludes.length || parsed.checksum || instruction.heredocs?.length
     || parsed.sources.some((source) => /[*?[\]{}]/.test(source)
       || /^https?:|^git@/i.test(source))) {return undefined;}
@@ -1176,7 +1369,7 @@ async function nativeDockerfileCopy(context: BuildContext, stage: BuildStage, in
   if (parsed.owner) {
     owner = nativeCopyOwner(parsed.owner, hasBase);
     if (!owner) {return undefined;}
-    await resolveOwnership(stage.rootfs, parsed.owner, instruction);
+    await resolveOwnership(stage.rootfs, parsed.owner, true);
   }
   const sourceIndex = hasBase ? 1 : 0;
   const count = sourceIndex + 1;
@@ -1236,7 +1429,7 @@ async function restoreNativeStage(images: ImageStore, root: string, blobs: reado
       signal?.throwIfAborted();
       const layer = join(directory, 'layer-' + index);
       await unpackImageLayer(images, descriptor, layer);
-      await applyImageLayerContents(layer, restored);
+      await applyImageLayerContents(layer, restored, { move: true });
     }
     const owners = await readOwnership(restored);
     await rm(root, { recursive: true, force: true });
@@ -1245,16 +1438,42 @@ async function restoreNativeStage(images: ImageStore, root: string, blobs: reado
   } finally {await rm(directory, { recursive: true, force: true});}
 }
 
-async function captureBuildLayer(images: ImageStore, lower: string, upper: string, createdBy: string,
-  retain: (digest: string) => void, signal?: AbortSignal): Promise<BuildImageLayer> {
+function captureRootDifference(images: ImageStore, lower: string, upper: string,
+  retain: (digest: string) => void, signal?: AbortSignal): Promise<StepLayer> {
+  return saveStepLayer(images, () => saveFilesystemDiff(images, lower, upper, [], signal), retain);
+}
+
+function saveStepLayer(images: ImageStore, save: () => Promise<Readonly<{ digest: string; size: number }>>,
+  retain: (digest: string) => void): Promise<StepLayer> {
   return images.withBlobTransaction(async () => {
-    const layer = await saveFilesystemDiff(images, lower, upper, [], signal);
+    const layer = await save();
     retain(layer.digest);
-    return { createdBy, descriptor: { mediaType: 'application/vnd.oci.image.layer.v1.tar', ...layer }, diffId: layer.digest };
+    return { descriptor: { mediaType: 'application/vnd.oci.image.layer.v1.tar', ...layer }, diffId: layer.digest };
   });
 }
 
-async function snapshotBuildLayer(directory: string, rootfs: string, signal?: AbortSignal): Promise<string> {
+type RootfsState = Readonly<{ index: FilesystemIndex; owners: Ownership }>;
+
+async function readRootfsState(rootfs: string, signal?: AbortSignal): Promise<RootfsState> {
+  return { index: await indexFilesystem(rootfs, signal), owners: await readOwnership(rootfs) };
+}
+
+/** Stores what an instruction changed in the root filesystem as a layer. */
+async function captureStepLayer(images: ImageStore, stage: BuildStage, before: RootfsState, managed: ManagedPaths | undefined,
+  options: BuildImageOptions): Promise<StepLayer | undefined> {
+  const { signal } = options;
+  const after = await indexFilesystem(stage.rootfs, signal);
+  const changes = filesystemChanges(before.index, after, managed?.paths);
+  if (managed) {
+    if (rootlessOwnership()) {await writeOwnership(stage.rootfs, carryOwnership(before.index, before.owners, after));}
+    await managed.restoreTimes(changes);
+  } else {addOwnershipChanges(changes, before.owners, await readOwnership(stage.rootfs), after);}
+  // The classic builder adds no layer for a step that changed nothing. BuildKit adds an empty one.
+  if (!options.buildkit && changes.changed.size === 0 && changes.removed.size === 0) {return undefined;}
+  return saveStepLayer(images, () => saveFilesystemChanges(images, stage.rootfs, changes, signal), stage.retainLayer!);
+}
+
+async function copyBuildRoot(directory: string, rootfs: string, signal?: AbortSignal): Promise<string> {
   signal?.throwIfAborted();
   const target = await mkdtemp(join(directory, '.layer-'));
   const child = spawn('cp', ['-a', '--reflink=auto', '--', rootfs + '/.', target], {
@@ -1268,6 +1487,11 @@ async function snapshotBuildLayer(directory: string, rootfs: string, signal?: Ab
   return target;
 }
 
+async function reportCachedStep(stage: BuildStage, options: BuildImageOptions): Promise<void> {
+  stage.step?.end({ cached: true });
+  await reportText(options, ' ---> Using cache\n');
+}
+
 async function applyBuildInstructionWithCacheInternal(
   images: ImageStore,
   containers: ContainerEngine,
@@ -1278,194 +1502,197 @@ async function applyBuildInstructionWithCacheInternal(
   buildArgs: Map<string, string>,
   completedStages: readonly BuildStage[],
   options: BuildImageOptions,
-  temporaryImages: Set<string>,
   intermediateContainers: BuildIntermediateContainer[],
-): Promise<void> {
-  const value = expandsInstructionValue(instruction.name)
-    ? expand(instruction.value, buildEnvironment(stage.buildArgs, stage.environment))
-    : instruction.value;
-  if (instruction.name === 'ARG') {
-    await applyInstruction(images, containers, engineConfig, context, stage, instruction, buildArgs,
-      completedStages, options, temporaryImages, intermediateContainers);
-    stage.history.push(instruction.name + ' ' + instruction.value);
-    stage.cacheKey = hashBuildState({
-      parent: stage.cacheKey ?? '',
-      instruction: [instruction.name, value],
-      buildArgs: [...stage.buildArgs].sort(([left], [right]) => left.localeCompare(right)),
-      environment: [...stage.environment],
-      config: stage.config,
-    });
-    return;
+): Promise<StepLayer | undefined> {
+  const apply = (): Promise<ManagedPaths | undefined> => applyInstruction(images, containers, engineConfig, context, stage, instruction,
+    buildArgs, completedStages, options, intermediateContainers);
+  const line = instruction.name + ' ' + instruction.value;
+  // For BuildKit, the instructions that only describe the image are not steps. It has nothing to keep for them.
+  if (options.buildkit && !instructionChangesRootfs(instruction.name)) {
+    await apply();
+    stage.history.push(line);
+    return undefined;
   }
+  // An ARG gets its value also when the step is in the cache.
+  const applied = instruction.name === 'ARG';
+  if (applied) {await apply();}
 
-  const cacheInput = await buildInstructionCacheKey(images, engineConfig, context, stage, instruction, value,
-    completedStages, options);
-  const parentKey = stage.cacheKey;
+  const key = await buildInstructionCacheKey(images, engineConfig, context, stage, instruction, completedStages, options);
   const parentRecordKey = stage.cacheRecordKey;
-  const key = cacheInput.cacheable
-    ? cacheInput.key
-    : hashBuildState({ parent: parentKey ?? '', instruction: [instruction.name, value], nonce: randomUUID() });
-  if (cacheInput.cacheable && options.noCache !== true) {
+  if (options.noCache !== true) {
     if (options.remoteInstructionCache && !await readBuildInstructionCache(images.dataRoot, key)) {
       await options.remoteInstructionCache(key);
     }
-    const restored = await withBuildCacheLock(images.dataRoot, async () => {
-      const cached = await readBuildInstructionCache(images.dataRoot, key);
-      if (!cached) {return false;}
-      try {
-        await restoreBuildCacheSnapshot(images.dataRoot, cached.snapshotDigest, stage.rootfs);
-      } catch {
-        await rm(buildInstructionCacheRecordPath(images.dataRoot, key), { force: true }).catch(() => undefined);
-        return false;
+    const cached = await withBuildCacheLock(images.dataRoot, () => loadCachedStep(images, key, stage));
+    if (cached) {
+      if (cached.apply) {await cached.apply();}
+      const { metadata, layer } = cached;
+      if (options.buildkit) {
+        if (instruction.name === 'WORKDIR') {stage.config.WorkingDir = workingDirectory(stage, instruction);}
+        stage.history.push(line);
+      } else {
+        stage.config = metadata.config;
+        stage.shell = metadata.shell;
+        stage.history = [...metadata.history];
+        stage.environment = environmentFromConfig(stage.config);
       }
-      stage.config = cached.config;
-      stage.platform = cached.platform;
-      stage.shell = cached.shell;
-      stage.history = [...cached.history];
-      stage.snapshotDigest = cached.snapshotDigest;
       stage.cacheKey = key;
       stage.cacheRecordKey = key;
-      stage.environment = environmentFromConfig(stage.config);
-      await touchBuildInstructionCache(images.dataRoot, key, cached);
-      return true;
-    });
-    if (restored) {
+      if (layer) {stage.contentKey = nextContentKey(stage, layer);}
       options.onInstructionCache?.(key);
-      if (!options.quiet) {await options.onProgress({ stream: ' ---> Using cache\n' });}
-      return;
+      await reportCachedStep(stage, options);
+      return layer;
     }
   }
 
-  await applyInstruction(images, containers, engineConfig, context, stage, instruction, buildArgs,
-    completedStages, options, temporaryImages, intermediateContainers);
-  stage.history.push(instruction.name + ' ' + instruction.value);
+  const before = instructionChangesRootfs(instruction.name) ? await readRootfsState(stage.rootfs, options.signal) : undefined;
+  const managed = applied ? undefined : await apply();
+  const layer = before ? await captureStepLayer(images, stage, before, managed, options) : undefined;
+  const { contentKey } = stage;
+  if (layer) {stage.contentKey = nextContentKey(stage, layer);}
+  stage.history.push(line);
   stage.cacheKey = key;
-  if (!cacheInput.cacheable) {
-    stage.cacheable = false;
-    delete stage.snapshotDigest;
-    return;
-  }
-  if (stage.cacheable === false) {return;}
 
   await withBuildCacheLock(images.dataRoot, async () => {
-    const currentSnapshotPath = stage.snapshotDigest
-      ? join(images.dataRoot, 'build-cache-v2', 'snapshots', stage.snapshotDigest + '.tar')
-      : undefined;
-    const currentSnapshot = currentSnapshotPath ? await lstatOrUndefined(currentSnapshotPath) : undefined;
-    if (instructionChangesRootfs(instruction.name) || !currentSnapshot?.isFile()) {
-      stage.snapshotDigest = (await saveBuildCacheSnapshot(images.dataRoot, stage.rootfs, options.signal)).digest;
-    }
-    await writeBuildInstructionCache(images.dataRoot, key, stage, parentRecordKey, instruction.name + ' ' + value);
+    const snapshot = await saveBuildCacheSnapshot(images, layer?.descriptor);
+    await writeBuildInstructionCache(images.dataRoot, key, stage, snapshot, { parentKey: parentRecordKey, baseContentKey: contentKey,
+      description: line });
     stage.cacheRecordKey = key;
     options.onInstructionCache?.(key);
   });
+  return layer;
 }
 
-function expandsInstructionValue(name: string): boolean {
-  return name !== 'ENV' && name !== 'ARG' && name !== 'RUN' && name !== 'CMD' && name !== 'ENTRYPOINT' && name !== 'HEALTHCHECK';
+function nextContentKey(stage: BuildStage, layer: StepLayer): string {
+  return hashBuildState({ content: stage.contentKey ?? '', layer: layer.diffId });
 }
 
+type CachedStep = Readonly<{ metadata: BuildInstructionCacheMetadata; layer?: StepLayer; apply?: () => Promise<void> }>;
+
+/** Reads a cached step. A step that changed files returns its unpacked layer, which `apply` puts into the root filesystem. */
+async function loadCachedStep(images: ImageStore, key: string, stage: BuildStage): Promise<CachedStep | undefined> {
+  const metadata = await readBuildInstructionCache(images.dataRoot, key);
+  if (!metadata || metadata.baseContentKey !== stage.contentKey) {return undefined;}
+  if (metadata.snapshotDigest === EMPTY_LAYER_DIGEST) {
+    await touchBuildInstructionCache(images.dataRoot, key, metadata);
+    return { metadata };
+  }
+  const unpacked = await mkdtemp(join(stage.layerDirectory!, '.cached-'));
+  const directory = join(unpacked, 'layer');
+  try {
+    const layer = await saveStepLayer(images, async () => {
+      const stored = await images.putBlobStream(createReadStream(buildCacheSnapshotPath(images.dataRoot, metadata.snapshotDigest)));
+      if (stored.digest !== 'sha256:' + metadata.snapshotDigest) {throw new Error('Damaged build cache snapshot');}
+      return stored;
+    }, stage.retainLayer!);
+    await unpackImageLayer(images, layer.descriptor, directory);
+    await touchBuildInstructionCache(images.dataRoot, key, metadata);
+    return { metadata, layer, apply: async () => {
+      await applyImageLayerContents(directory, stage.rootfs, { move: true });
+      await rm(unpacked, { recursive: true, force: true });
+    } };
+  } catch {
+    await rm(unpacked, { recursive: true, force: true });
+    await rm(buildInstructionCacheRecordPath(images.dataRoot, key), { force: true });
+    return undefined;
+  }
+}
+
+/**
+ * Names a step by everything that its result depends on. For BuildKit, that is the content of the files that it starts
+ * from and what the step itself uses: another label or default command does not run the steps below it again. The
+ * classic builder starts from the image before the step, so all of its configuration counts.
+ */
 async function buildInstructionCacheKey(
   images: ImageStore,
   engineConfig: EngineConfig,
   context: BuildContext,
   stage: BuildStage,
   instruction: DockerInstruction,
-  value: string,
   completedStages: readonly BuildStage[],
   options: BuildImageOptions,
-): Promise<Readonly<{ key: string; cacheable: boolean }>> {
-  let sourceInput: unknown;
-  let cacheable = stage.cacheable !== false;
-  const optionsInput: Record<string, unknown> = {};
-  if (instruction.name === 'RUN') {
-    const parsed = parseRunOptions(value, instruction);
-    optionsInput.networkMode = parsed.networkMode ?? options.networkMode ?? '';
-    optionsInput.hostConfig = options.runHostConfig ?? {};
-    optionsInput.heredocs = instruction.heredocs ?? [];
-    const mountInputs: unknown[] = [];
-    for (const mount of parsed.mounts) {
-      if (mount.type === 'bind') {
-        if (mount.from === 'context' || !mount.from) {
-          const contextHash = await fingerprintBuildCopySources(context, [mount.source ?? '.'], options.dockerfile);
-          mountInputs.push({ type: mount.type, from: 'context', context: contextHash, source: mount.source ?? '.' });
-        } else if (mount.from.toLowerCase() === 'scratch') {
-          mountInputs.push({ type: mount.type, from: 'scratch', source: mount.source ?? '.' });
-        } else if (mount.from) {
-          const sourceStage = completedStages.find((candidate) => matchesBuildStage(candidate, mount.from));
-          if (sourceStage) {
-            mountInputs.push({ type: mount.type, from: { stage: sourceStage.cacheKey ?? sourceStage.parentId ?? String(sourceStage.index) }, source: mount.source ?? '.' });
-            cacheable = cacheable && sourceStage.cacheable !== false;
-          } else {
-            const sourceImage = await resolveCopySourceImage(images, mount.from, engineConfig, options);
-            mountInputs.push({ type: mount.type, from: { image: sourceImage.id }, source: mount.source ?? '.' });
-          }
-        }
-      } else if (mount.type === 'cache') {
-        let fromInput: unknown;
-        if (mount.from === 'context') {
-          fromInput = { context: await fingerprintBuildCopySources(context, [mount.source ?? '.'], options.dockerfile) };
-        } else if (mount.from?.toLowerCase() === 'scratch') {
-          fromInput = 'scratch';
-        } else if (mount.from) {
-          const sourceStage = completedStages.find((candidate) => matchesBuildStage(candidate, mount.from));
-          if (sourceStage) {
-            fromInput = { stage: sourceStage.cacheKey ?? sourceStage.parentId ?? String(sourceStage.index) };
-            cacheable = cacheable && sourceStage.cacheable !== false;
-          } else {
-            const sourceImage = await resolveCopySourceImage(images, mount.from, engineConfig, options);
-            fromInput = { image: sourceImage.id };
-          }
-        }
-        mountInputs.push({ type: mount.type, id: mount.id ?? mount.target, sharing: mount.sharing ?? 'shared', from: fromInput, source: mount.source ?? '.' });
-      } else if (mount.type === 'tmpfs') {
-        mountInputs.push({ type: mount.type, size: mount.size ?? 0 });
-      } else {
-        cacheable = false;
-      }
-    }
-    optionsInput.mounts = mountInputs;
-  } else if (instruction.name === 'COPY' || instruction.name === 'ADD') {
-    const parsed = parseCopyArguments(value, instruction);
-    optionsInput.heredocs = instruction.heredocs ?? [];
-    if (instruction.name === 'ADD' && parsed.sources.some((source) => /^https?:\/\//i.test(source))) {
-      cacheable = false;
-    } else if (parsed.from) {
-      const sourceStage = completedStages.find((candidate) => matchesBuildStage(candidate, parsed.from));
-      if (sourceStage) {
-        sourceInput = { stage: sourceStage.cacheKey ?? sourceStage.parentId ?? String(sourceStage.index) };
-        cacheable = cacheable && sourceStage.cacheable !== false;
-      } else {
-        const sourceImage = await resolveCopySourceImage(images, parsed.from, engineConfig, options);
-        sourceInput = { image: sourceImage.id };
-      }
-      optionsInput.from = sourceInput;
-    } else {
-      const contextSources = parsed.sources.filter((source) => !isHeredocSource(source));
-      if (contextSources.length > 0) {
-        optionsInput.context = await fingerprintBuildCopySources(context, contextSources, options.dockerfile);
-      }
-    }
+): Promise<string> {
+  const environment = stageEnvironment(stage);
+  const { name, value, heredocs = [] } = instruction;
+  const setArguments = [...stage.buildArgs].sort(([left], [right]) => compareText(left, right));
+  const inputs = await stepInputs(images, engineConfig, context, stage, instruction, completedStages, options);
+  // The name of a stage does not matter, only what is copied from it.
+  const { from: _from, ...copy } = name === 'COPY' || name === 'ADD' ? parseCopyArguments(instruction, environment) : { from: undefined };
+  if (!options.buildkit) {
+    return hashBuildState({
+      parent: stage.cacheKey ?? '',
+      instruction: [name, 'sources' in copy ? copy : value, heredocs],
+      buildArgs: name === 'RUN' || value.includes('$') ? setArguments : [],
+      ...(name === 'RUN' ? { proxies: [...proxyEnvironment(options)] } : {}),
+      config: stage.config,
+      commandIsSet: stage.commandIsSet === true,
+      inputs,
+    });
   }
-  cacheable = cacheable && stage.cacheable !== false;
-  const key = hashBuildState({
-    parent: stage.cacheKey ?? '',
-    instruction: [instruction.name, value, instruction.heredocs ?? []],
-    buildArgs: [...stage.buildArgs].sort(([left], [right]) => left.localeCompare(right)),
-    environment: [...stage.environment],
-    config: stage.config,
-    platform: stage.platform,
-    inputs: optionsInput,
-  });
-  return { key, cacheable };
+  let step: unknown;
+  if (name === 'RUN') {
+    step = { command: value, heredocs, shell: stage.shell, environment: [...environment],
+      directory: resolveContainerPath(stage, ''), user: stage.config.User ?? '' };
+  } else if (name === 'WORKDIR') {step = { directory: workingDirectory(stage, instruction), user: stage.config.User ?? '' };}
+  else if ('sources' in copy) {
+    step = { name, ...copy, destination: resolveContainerPath(stage, copy.destination) + (copy.destination.endsWith('/') ? '/' : ''),
+      heredocs, ...(heredocs.some(({ expand }) => expand) ? { environment: [...environment] } : {}) };
+  }
+  return hashBuildState({ builder: builderName(options), content: stage.contentKey, platform: stage.platform, step, inputs });
+}
+
+/** Fingerprints what a step reads from outside of its own root filesystem. */
+async function stepInputs(images: ImageStore, engineConfig: EngineConfig, context: BuildContext, stage: BuildStage, instruction: DockerInstruction,
+  completedStages: readonly BuildStage[], options: BuildImageOptions): Promise<unknown> {
+  const environment = stageEnvironment(stage);
+  const findStage = (reference: string): BuildStage | undefined => completedStages.find((candidate) => matchesBuildStage(candidate, reference));
+  const imageInput = async (reference: string): Promise<unknown> => {
+    const image = await resolveCopySourceImage(images, reference, engineConfig, options);
+    return { layers: image.config.rootfs?.diff_ids ?? image.id };
+  };
+  if (instruction.name === 'RUN') {
+    const parsed = parseRunOptions(instruction, environment, stage.config.WorkingDir);
+    const mounts: unknown[] = [];
+    for (const { type, from, source = '.', id, target, sharing } of parsed.mounts) {
+      let content: unknown;
+      if (type === 'bind' || (type === 'cache' && from)) {
+        const sourceStage = from ? findStage(from) : undefined;
+        content = !from || from === 'context' ? { context: await fingerprintMountSource(context, source) }
+          : from.toLowerCase() === 'scratch' ? 'scratch'
+          : sourceStage ? { stage: await fingerprintStageSources(sourceStage, [source], { literal: true, signal: options.signal }) }
+          : await imageInput(from);
+      }
+      mounts.push([type, target, content, type === 'cache' ? [id ?? target, sharing ?? 'shared'] : id]);
+    }
+    return { network: parsed.networkMode ?? options.networkMode ?? '', host: options.runHostConfig ?? {}, mounts };
+  }
+  if (instruction.name !== 'COPY' && instruction.name !== 'ADD') {return undefined;}
+  const parsed = parseCopyArguments(instruction, environment);
+  const excluded = parsed.excludes.length > 0 ? pathMatcher(parsed.excludes) : undefined;
+  if (parsed.from) {
+    const sourceStage = findStage(parsed.from);
+    return sourceStage ? { stage: await fingerprintStageSources(sourceStage, parsed.sources,
+      { excludes: parsed.excludes, parents: parsed.parents, signal: options.signal }) } : await imageInput(parsed.from);
+  }
+  await downloadRemoteSources(images, stage, instruction, parsed, options);
+  const files: unknown[] = [];
+  for (const [url, { path, name }] of stage.remoteFiles ?? []) {
+    const info = await lstat(path);
+    files.push([url, name, info.mode, info.mtimeMs, await digestFile(path, info.size)]);
+  }
+  const local = parsed.sources.filter((source) => !isHeredocSource(source) && !isRemoteSource(instruction, source));
+  return { files, context: local.length ? await fingerprintContextSources(context, local, excluded, options.signal) : '' };
 }
 
 function instructionChangesRootfs(name: string): boolean {
   return name === 'RUN' || name === 'COPY' || name === 'ADD' || name === 'WORKDIR';
 }
 
+// The two builders give the same instruction different variables, users and history.
+const builderName = (options: BuildImageOptions): string => options.buildkit ? 'buildkit' : 'classic';
+
 function hashBuildState(value: unknown): string {
-  return createHash('sha256').update(JSON.stringify(['layered-build-v3', value])).digest('hex');
+  return createHash('sha256').update(JSON.stringify(['layered-build-v5', value])).digest('hex');
 }
 
 async function withBuildCacheLock<T>(dataRoot: string, operation: () => Promise<T>): Promise<T> {
@@ -1491,20 +1718,65 @@ function environmentFromConfig(config: Readonly<Record<string, unknown>>): Map<s
   return environment;
 }
 
-async function fingerprintBuildCopySources(
-  context: BuildContext,
-  sources: readonly string[],
-  dockerfile: string,
-): Promise<string> {
+/** Mounts name one path. Unlike in COPY and ADD, it is never a pattern. */
+async function fingerprintMountSource(context: BuildContext, source: string): Promise<string> {
+  const hash = createHash('sha256');
+  const path = await resolveRootfsPath(context.root, source);
+  if (await lstatOrUndefined(path)) {await fingerprintContextCopyEntry(path, rootfsRelative(context.root, path), context.ignored, hash);}
+  return hash.digest('hex');
+}
+
+async function fingerprintContextSources(context: BuildContext, sources: readonly string[],
+  excluded: ((path: string) => boolean) | undefined, signal: AbortSignal | undefined): Promise<string> {
   const hash = createHash('sha256');
   for (const source of sources) {
-    hash.update(JSON.stringify(['source', source]));
-    for (const { path, contextPath, requestedPath } of await contextCopySources(context, source)) {
-      if (requestedPath !== contextPath) {hash.update(JSON.stringify(['link', requestedPath]));}
-      await fingerprintContextCopyEntry(path, contextPath, context.ignored, hash);
+    // The instruction itself reports a missing source.
+    const found = await contextCopySources(context, source).catch((error: unknown) => {if (error instanceof MissingCopySource) {return [];} throw error;});
+    for (const { path, contextPath, requestedPath } of found) {
+      hash.update(JSON.stringify(['source', source, requestedPath]));
+      await fingerprintTree(hash, path, { includes: contextFilter(context, contextPath, excluded), signal });
     }
   }
   return hash.digest('hex');
+}
+
+// Reading a large stage takes time, and builds often read the same one again.
+const stageFingerprints = new Map<string, string>();
+const MAX_STAGE_FINGERPRINTS = 1000;
+
+/** Fingerprints what a step reads from another stage. A stage that was built again with the same files changes nothing. */
+async function fingerprintStageSources(stage: BuildStage, sources: readonly string[],
+  { excludes = [], literal = false, parents = false, signal }: Readonly<{ excludes?: readonly string[]; literal?: boolean; parents?: boolean;
+    signal: AbortSignal | undefined }>): Promise<string> {
+  const id = JSON.stringify([stage.contentKey, sources, excludes, literal, parents]);
+  const known = stageFingerprints.get(id);
+  if (known) {return known;}
+  const hash = createHash('sha256');
+  const recorded = rootlessOwnership() ? await readOwnership(stage.rootfs) : undefined;
+  const excluded = excludes.length > 0 ? pathMatcher(excludes) : undefined;
+  const found: string[] = [];
+  for (const source of sources) {
+    const path = literal ? await resolveRootfsPath(stage.rootfs, source) : '';
+    const matches = !literal ? await expandImagePattern(stage.rootfs, source).catch((error: unknown) => {if (error instanceof MissingCopySource) {return [];} throw error;})
+      : await lstatOrUndefined(path) ? [{ path, relativePath: '' }] : [];
+    for (const match of matches) {
+      const place = rootfsRelative(stage.rootfs, match.path);
+      const ownerOf = (item: string, info: Stats): FileOwner => recorded ? recorded.get(posix.join(place, item)) ?? { uid: 0, gid: 0 } : info;
+      hash.update(JSON.stringify(['source', source, match.relativePath]));
+      for (let parent = posix.dirname(place); parents && parent !== '.'; parent = posix.dirname(parent)) {
+        const info = await lstat(join(stage.rootfs, parent));
+        const { uid, gid } = ownerOf(posix.relative(place, parent), info);
+        hash.update(JSON.stringify([parent, info.mode, uid, gid]));
+      }
+      await fingerprintTree(hash, match.path, { includes: excluded && ((item) => !excluded(item)), owner: ownerOf, signal });
+      found.push(place);
+    }
+  }
+  hash.update(await describeExtendedAttributes(stage.rootfs, found, signal));
+  const fingerprint = hash.digest('hex');
+  if (stageFingerprints.size >= MAX_STAGE_FINGERPRINTS) {stageFingerprints.delete(stageFingerprints.keys().next().value!);}
+  stageFingerprints.set(id, fingerprint);
+  return fingerprint;
 }
 
 async function fingerprintContextCopyEntry(
@@ -1543,7 +1815,15 @@ async function resolveCopySourceImage(
   engineConfig: EngineConfig,
   options: BuildImageOptions,
 ): Promise<StoredImage> {
-  return resolveBuildBaseImage(images, reference, options.platform, options, engineConfig);
+  if (options.buildkit) {return resolveBuildBaseImage(images, reference, options.platform, options, engineConfig);}
+  try {
+    const problem = imageNameProblem(reference);
+    if (problem) {throw new DockerfileError(problem);}
+    return await resolveBuildBaseImage(images, reference, options.platform, options, engineConfig);
+  } catch (error) {
+    if (!(error instanceof ImageEngineError)) {throw error;}
+    throw new ImageEngineError(error.statusCode, 'invalid from flag value ' + reference + ': ' + error.message, { cause: error });
+  }
 }
 
 function buildInstructionCacheRecordPath(dataRoot: string, key: string): string {
@@ -1602,26 +1882,23 @@ async function writeBuildInstructionCache(
   dataRoot: string,
   key: string,
   stage: BuildStage,
-  parentKey: string | undefined,
-  description: string,
+  snapshot: Readonly<{ digest: string; size: number }>,
+  origin: Readonly<{ parentKey: string | undefined; baseContentKey: string | undefined; description: string }>,
 ): Promise<void> {
-  if (!stage.snapshotDigest) {return;}
-  const snapshotPath = join(dataRoot, 'build-cache-v2', 'snapshots', stage.snapshotDigest + '.tar');
-  const snapshotInfo = await lstatOrUndefined(snapshotPath);
-  if (!snapshotInfo?.isFile()) {return;}
   const previous = await readBuildInstructionCache(dataRoot, key);
   const now = new Date().toISOString();
   const metadata: BuildInstructionCacheMetadata = {
     version: 1,
     key,
-    snapshotDigest: stage.snapshotDigest,
-    snapshotSize: snapshotInfo.size,
+    snapshotDigest: snapshot.digest,
+    snapshotSize: snapshot.size,
     config: stage.config,
     platform: stage.platform,
     shell: stage.shell,
     history: stage.history,
-    ...(parentKey ? { parentKey } : {}),
-    description,
+    ...(origin.parentKey ? { parentKey: origin.parentKey } : {}),
+    ...(origin.baseContentKey ? { baseContentKey: origin.baseContentKey } : {}),
+    description: origin.description,
     createdAt: previous?.createdAt ?? now,
     lastUsedAt: previous?.lastUsedAt ?? now,
     usageCount: previous?.usageCount ?? 0,
@@ -1657,64 +1934,30 @@ async function writeBuildInstructionCacheMetadata(
   }
 }
 
-async function saveBuildCacheSnapshot(
-  dataRoot: string,
-  rootfs: string,
-  signal?: AbortSignal,
-): Promise<Readonly<{ digest: string; size: number }>> {
-  return withTarRootOwnership(dataRoot, async (ownership) => {
-  const snapshotRoot = join(dataRoot, 'build-cache-v2', 'snapshots');
-  await mkdir(snapshotRoot, { recursive: true, mode: 0o700 });
-  const temporaryPath = join(snapshotRoot, '.snapshot-' + randomUUID());
-  const owners = await readOwnership(rootfs);
-  const tar = spawn('tar', ['--create', '--file=-', '--format=pax', '--directory=' + rootfs, '--numeric-owner', ...ownership, '--sort=name',
-    '--xattrs', '--xattrs-include=*', '--acls', '--selinux', '--pax-option=delete=atime,delete=ctime', '.'], {
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-  const errors: Buffer[] = [];
-  tar.stderr?.on('data', (chunk: Buffer) => errors.push(Buffer.from(chunk)));
-  const meter = new BuildCacheSnapshotMeter();
-  const closed = waitForChild(tar);
-  try {
-    await pipeline(ownedTar(tar.stdout!, owners), meter, createWriteStream(temporaryPath, { flags: 'wx', mode: 0o600 }), signal ? { signal } : {});
-    const code = await closed;
-    if (code !== 0) {throw new ImageEngineError(500, Buffer.concat(errors).toString('utf8').trim() || 'Could not snapshot build cache state');}
-    const digest = meter.digest();
-    await rename(temporaryPath, join(snapshotRoot, digest + '.tar'));
-    return { digest, size: meter.size };
-  } catch (error) {
-    tar.kill('SIGTERM');
-    await closed.catch(() => undefined);
-    throw error;
-  } finally {
-    await rm(temporaryPath, { force: true });
-  }
-  });
+// An archive without entries. Steps that change only the configuration share it.
+const EMPTY_LAYER = Buffer.alloc(1024);
+const EMPTY_LAYER_DIGEST = createHash('sha256').update(EMPTY_LAYER).digest('hex');
+
+function buildCacheSnapshotPath(dataRoot: string, digest: string): string {
+  return join(dataRoot, 'build-cache-v2', 'snapshots', digest + '.tar');
 }
 
-async function restoreBuildCacheSnapshot(dataRoot: string, digest: string, rootfs: string): Promise<void> {
-  const source = join(dataRoot, 'build-cache-v2', 'snapshots', digest + '.tar');
-  const temporaryRoot = rootfs + '.restore-' + randomUUID();
-  await mkdir(temporaryRoot, { recursive: true, mode: 0o755 });
-  const tar = spawn('tar', ['--extract', '--file=' + source, '--directory=' + temporaryRoot, '--numeric-owner', '--same-permissions',
-    '--xattrs', '--xattrs-include=*', '--acls', '--selinux', '--warning=no-unknown-keyword'], {
-    stdio: ['ignore', 'ignore', 'pipe'],
-  });
-  const errors: Buffer[] = [];
-  tar.stderr?.on('data', (chunk: Buffer) => errors.push(Buffer.from(chunk)));
+/** Keeps the layer of a step for later builds, also after its image is removed. */
+async function saveBuildCacheSnapshot(images: ImageStore, layer: OciDescriptor | undefined): Promise<Readonly<{ digest: string; size: number }>> {
+  const digest = layer ? layer.digest.replace('sha256:', '') : EMPTY_LAYER_DIGEST;
+  const target = buildCacheSnapshotPath(images.dataRoot, digest);
+  await mkdir(dirname(target), { recursive: true, mode: 0o700 });
+  const temporary = target + '.tmp-' + randomUUID();
   try {
-    const code = await waitForChild(tar);
-    if (code !== 0) {throw new ImageEngineError(500, Buffer.concat(errors).toString('utf8').trim() || 'Could not restore build cache state');}
-    await rm(rootfs, { recursive: true, force: true });
-    await rename(temporaryRoot, rootfs);
-    if (rootlessOwnership()) {
-      const owners: Ownership = new Map();
-      await applyLayerOwnership(source, 'application/vnd.oci.image.layer.v1.tar', owners);
-      await writeOwnership(rootfs, owners);
+    if (!layer) {await writeFile(temporary, EMPTY_LAYER, { flag: 'wx', mode: 0o600 });}
+    else {
+      const blob = images.blobPath(layer.digest);
+      // A link needs no space of its own. Some filesystems have none.
+      await link(blob, temporary).catch(() => copyFile(blob, temporary));
     }
-  } finally {
-    await rm(temporaryRoot, { recursive: true, force: true });
-  }
+    await rename(temporary, target);
+  } finally {await rm(temporary, { force: true });}
+  return { digest, size: layer?.size ?? EMPTY_LAYER.length };
 }
 
 function isBuildInstructionCacheMetadata(value: unknown, key: string): value is BuildInstructionCacheMetadata {
@@ -1735,6 +1978,7 @@ function isBuildInstructionCacheMetadata(value: unknown, key: string): value is 
     && Array.isArray(value.history)
     && value.history.every((item) => typeof item === 'string')
     && (value.parentKey === undefined || typeof value.parentKey === 'string')
+    && (value.baseContentKey === undefined || typeof value.baseContentKey === 'string')
     && typeof value.description === 'string'
     && typeof value.createdAt === 'string'
     && typeof value.lastUsedAt === 'string'
@@ -1753,27 +1997,26 @@ async function createStage(
   buildArgs: Map<string, string>,
   options: BuildImageOptions,
   engineConfig: EngineConfig,
+  steps?: StageSteps,
 ): Promise<BuildStage> {
   await mkdir(rootfs, { recursive: true, mode: 0o755 });
   const baseStage = from.image.toLowerCase() === 'scratch' ? undefined : stages.find((stage) => matchesBuildStage(stage, from.image));
   let image: StoredImage | undefined;
   const platformValue = from.platform ?? options.platform;
   if (from.image.toLowerCase() !== 'scratch' && !baseStage) {
-    image = await resolveBuildBaseImage(images, from.image, platformValue, options, engineConfig);
-    await prepareContainerRootfs(images, image, rootfs);
+    const problem = imageNameProblem(from.image);
+    if (problem) {throw new DockerfileError((options.buildkit ? 'failed to parse stage name ' + quoteGoString(from.image) + ': ' : '') + problem);}
+    image = await loadBaseImage(images, from.image, platformValue, rootfs, options, engineConfig, steps);
   } else if (baseStage) {
     await copyTree(baseStage.rootfs, rootfs, true);
-  }
-  const inherited = baseStage?.config ?? image?.config.config ?? {};
+  } else {await reportText(options, ' ---> \n');}
+  // An empty base has the default search path, so a program in it can start others by name.
+  const emptyConfig = { Env: ['PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'], ...(options.buildkit ? { WorkingDir: '/' } : {}) };
+  const inherited = baseStage?.config ?? image?.config.config ?? emptyConfig;
   const config = JSON.parse(JSON.stringify(inherited)) as Record<string, unknown>;
   const platform = (from.platform ? parseRequestedPlatform(from.platform) : undefined)
     ?? image?.platform ?? baseStage?.platform ?? parseRequestedPlatform(options.platform);
-  const env = new Map<string, string>();
-  for (const entry of stringArray(config, 'Env')) {
-    const separator = entry.indexOf('=');
-    if (separator > 0) {env.set(entry.slice(0, separator), entry.slice(separator + 1));}
-  }
-  const stageArgs = new Map(baseStage?.buildArgs ?? []);
+  const inheritedArgs = options.buildkit ? baseStage : undefined;
   return {
     index,
     name: '',
@@ -1783,13 +2026,100 @@ async function createStage(
     config,
     platform,
     shell: stringArray(config, 'Shell').length ? stringArray(config, 'Shell') : ['/bin/sh', '-c'],
-    environment: env,
-    buildArgs: stageArgs,
+    environment: environmentFromConfig(config),
+    buildArgs: new Map(inheritedArgs?.buildArgs ?? []),
+    declaredArgs: new Set(inheritedArgs?.declaredArgs ?? []),
+    argsAfterEnvironment: new Set(inheritedArgs?.argsAfterEnvironment ?? []),
     history: [],
-    ...(baseStage?.snapshotDigest ? { snapshotDigest: baseStage.snapshotDigest } : {}),
     ...(baseStage?.cacheRecordKey ? { cacheRecordKey: baseStage.cacheRecordKey } : {}),
-    cacheable: baseStage?.cacheable !== false,
+    ...(baseStage?.commandIsSet ? { commandIsSet: true } : {}),
+    ...(baseStage?.author ? { author: baseStage.author } : {}),
+    ...(steps ? { steps } : {}),
   };
+}
+
+/** Finds or downloads the image that a stage starts from, and unpacks it. */
+async function loadBaseImage(images: ImageStore, reference: string, platform: string | undefined, rootfs: string,
+  options: BuildImageOptions, engineConfig: EngineConfig, steps: StageSteps | undefined): Promise<StoredImage> {
+  steps?.extend(1);
+  const key = (platform ?? '') + ':' + displayReference(reference);
+  const metadata = options.steps?.begin(metadataKey(reference, platform), '[internal] load metadata for ' + displayReference(reference));
+  let step: BuildStep | undefined;
+  let downloaded = false;
+  const start = (digest: string): void => {
+    if (step || !steps) {return;}
+    metadata?.end();
+    step = steps.begin('FROM ' + displayReference(reference, digest), 'image:' + key);
+  };
+  try {
+    const image = await resolveBuildBaseImage(images, reference, platform, options, engineConfig, {
+      onResolved: start,
+      onProgress: (event) => {
+        downloaded ||= event.status === 'Downloading';
+        if (options.steps) {reportDownload(step, event);}
+        else if (!options.quiet) {return options.onProgress(event);}
+        return undefined;
+      },
+    }).catch(async (error: unknown) => {
+      throw step || !options.buildkit ? error : metadataError(reference, error, await images.find(reference).then(() => true, () => false));
+    });
+    start(image.indexDigest ?? image.manifestDigest);
+    await reportText(options, ' ---> ' + shortId(image.id) + '\n');
+    await prepareContainerRootfs(images, image, rootfs);
+    step?.end({ cached: !downloaded });
+    return image;
+  } catch (error) {
+    (step ?? metadata)?.end({ error });
+    throw error;
+  }
+}
+
+/** With `otherPlatform`, the image is stored but not for the platform of the build. */
+function metadataError(reference: string, error: unknown, otherPlatform: boolean): unknown {
+  if (!(error instanceof ImageEngineError) || error instanceof DockerfileError) {return error;}
+  const status = error.cause instanceof RegistryRequestError ? error.cause.registryStatus : undefined;
+  const name = displayReference(reference);
+  if (otherPlatform && (status === 401 || status === 403 || status === 404)) {
+    return new ImageEngineError(404, reference + ': failed to resolve source metadata for ' + name + ': no match for platform in manifest: not found', { cause: error });
+  }
+  const reason = status === 401 || status === 403
+    ? 'pull access denied, repository does not exist or may require authorization: server message: insufficient_scope: authorization failed'
+    : status === 404 ? name + ': not found' : error.message;
+  return new ImageEngineError(error.statusCode, reference + ': failed to resolve source metadata for ' + name + ': ' + reason, { cause: error });
+}
+
+/** Reads what the check of a Dockerfile wants to know about an image, without the layers of one that is not stored. */
+export async function lintBaseImage(images: ImageStore, reference: string, platform: string, options: Readonly<{
+  registryAuth: NonNullable<BuildImageOptions['registryAuth']>; insecureRegistries: readonly string[]; manifests: RegistryManifests;
+  pull?: boolean; signal?: AbortSignal; steps?: BuildStepReporter }>): Promise<LintBaseImage> {
+  return reportStep(options.steps, metadataKey(reference, platform), '[internal] load metadata for ' + displayReference(reference), async () => {
+    let image: Pick<StoredImage, 'config' | 'platform'> | undefined;
+    if (!options.pull) {
+      try {image = await images.findForBuild(reference, platform);}
+      catch (error) {if (!(error instanceof ImageEngineError) || error.statusCode !== 404) {throw error;}}
+    }
+    if (!image) {
+      const auth = await options.registryAuth(reference);
+      image = await fetchImageConfiguration(withDefaultImageTag(reference), { platform, ...(auth ? { auth } : {}),
+        insecureRegistries: options.insecureRegistries, manifests: options.manifests, ...(options.signal ? { signal: options.signal } : {}) })
+        .catch(async (failure: unknown) => {throw metadataError(reference, failure, await images.find(reference).then(() => true, () => false));});
+    }
+    const config = image.config.config ?? {};
+    return { environment: environmentFromConfig(config), platform: image.platform, triggers: stringArray(config, 'OnBuild') };
+  });
+}
+
+/** Names the step that looks up an image, which is shown only once. */
+function metadataKey(reference: string, platform: string | undefined): string {
+  const { os, architecture, variant } = parseRequestedPlatform(platform);
+  return 'metadata:' + [os, architecture, variant].filter(Boolean).join('/') + ':' + displayReference(reference);
+}
+
+/** The full name of an image, as BuildKit writes it. */
+export function displayReference(reference: string, digest?: string): string {
+  const parsed = parseImageReference(reference);
+  return parsed.registry + '/' + parsed.repository + (parsed.tag || !parsed.digest ? ':' + (parsed.tag ?? 'latest') : '')
+    + (parsed.digest ?? digest ? '@' + (parsed.digest ?? digest) : '');
 }
 
 async function runBuildCommand(
@@ -1798,136 +2128,129 @@ async function runBuildCommand(
   engineConfig: EngineConfig,
   context: BuildContext,
   stage: BuildStage,
-  value: string,
+  instruction: DockerInstruction,
   completedStages: readonly BuildStage[],
   options: BuildImageOptions,
-  temporaryImages: Set<string>,
   intermediateContainers: BuildIntermediateContainer[],
-  line: number,
-  heredocs?: readonly DockerfileHeredoc[],
-): Promise<void> {
-  const instruction = { name: 'RUN', value, line, ...(heredocs ? { heredocs } : {}) };
-  const parsed = parseRunOptions(value, instruction);
-  const command = parseRunCommand(runCommandWithHeredocs(parsed.command, heredocs, line), stage.shell, line);
+): Promise<ManagedPaths> {
+  const environment = stageEnvironment(stage);
+  const parsed = parseRunOptions(instruction, environment, stage.config.WorkingDir);
+  const script = heredocScript(parsed.command, instruction.heredocs);
+  const command = parseRunCommand(script?.path ?? runCommandWithHeredocs(parsed.command, instruction.heredocs), stage.shell);
   const buildNetworkMode = options.networkMode && options.networkMode !== 'default' ? options.networkMode : 'bridge';
   const networkMode = parsed.networkMode && parsed.networkMode !== 'default' ? parsed.networkMode : buildNetworkMode;
   const preparedMounts = await prepareRunMounts(images, engineConfig, context, stage, parsed.mounts, completedStages, options, instruction);
   let emulator: Awaited<ReturnType<typeof prepareBuildEmulator>>;
+  let scriptDirectory: string | undefined;
   try {
     if (stage.platform.os !== 'linux') {throw new ImageEngineError(501, 'RUN requires a Linux platform');}
     emulator = await prepareBuildEmulator(stage.platform);
-    const runnerImage = await saveStageImage(images, stage, [], 'build step ' + randomUUID(), options.signal);
-    temporaryImages.add(runnerImage.id);
-    const runtimeEnvironment = new Map(stage.buildArgs);
-    for (const [key, item] of stage.environment) {runtimeEnvironment.set(key, item);}
+    const runtimeEnvironment = new Map(environment);
     for (const [key, item] of preparedMounts.environment) {runtimeEnvironment.set(key, item);}
-    const configEnv = [...runtimeEnvironment].map(([key, item]) => key + '=' + item);
-    const existingMounts = options.runHostConfig?.Mounts;
-    const hostConfig = {
-      ...options.runHostConfig,
-      NetworkMode: networkMode,
-      ...(preparedMounts.mounts.length > 0 || Array.isArray(existingMounts) || emulator
-        ? { Mounts: [...(Array.isArray(existingMounts) ? existingMounts : []), ...preparedMounts.mounts,
-          ...(emulator ? [{ Type: 'bind', Source: emulator.source, Target: buildEmulatorTarget, ReadOnly: true }] : [])] }
-        : {}),
-    };
+    for (const [key, item] of proxyEnvironment(options)) {runtimeEnvironment.set(key, item);}
+    if (script) {
+      scriptDirectory = await mkdtemp(join(images.dataRoot, '.build-script-'));
+      await writeFile(join(scriptDirectory, 'script'), script.content);
+      await chmod(join(scriptDirectory, 'script'), 0o755);
+    }
+    const mounts = [...recordArray(options.runHostConfig?.Mounts), ...preparedMounts.mounts,
+      ...(script ? [{ Type: 'bind', Source: join(scriptDirectory!, 'script'), Target: script.path, ReadOnly: true }] : []),
+      ...(emulator ? [{ Type: 'bind', Source: emulator.source, Target: buildEmulatorTarget, ReadOnly: true }] : [])];
+    const binds = Array.isArray(options.runHostConfig?.Binds) ? options.runHostConfig.Binds : [];
+    const mountTargets = [...mounts.map((mount) => mount.Target), ...binds.map((bind) => typeof bind === 'string' ? bind.split(':')[1] : undefined)]
+      .filter((target) => typeof target === 'string' && target.startsWith('/')) as string[];
+    const managed = await setAsideManagedPaths(stage.rootfs, stage.rootfs + '.managed-' + randomUUID(), mountTargets);
+    const image = buildCommandImage(stage, options.buildkit === true);
     const createBody = {
-      Image: runnerImage.id,
+      Image: image.id,
       Entrypoint: emulator ? [buildEmulatorTarget, ...command.entrypoint] : command.entrypoint,
       Cmd: command.cmd,
-      Env: configEnv,
-      WorkingDir: stage.config.WorkingDir ?? '/',
+      Env: [...runtimeEnvironment].map(([key, item]) => key + '=' + item),
+      WorkingDir: resolveContainerPath(stage, ''),
       User: stage.config.User ?? '',
       Tty: false,
       OpenStdin: false,
-      HostConfig: hostConfig,
+      ...(options.buildkit ? { Hostname: 'buildkitsandbox' } : {}),
+      HostConfig: { ...options.runHostConfig, NetworkMode: networkMode, LogConfig: COMMAND_LOG, ...(mounts.length > 0 ? { Mounts: mounts } : {}) },
     };
-    const created = await containers.create(createBody, 'build-' + randomUUID());
-    intermediateContainers.push({
-      containerId: created.Id,
-      imageId: runnerImage.id,
-      ...(preparedMounts.sensitive ? { sensitive: true } : {}),
-    });
+    const text = [...command.entrypoint, ...command.cmd].join(' ');
+    const commandFailure = (code: number): BuildCommandError => new BuildCommandError(code, options.buildkit
+      ? 'process ' + quoteGoString(text) + ' did not complete successfully: exit code: ' + code
+      : "The command '" + text + "' returned a non-zero code: " + code);
+    const explain = (error: unknown): never => {
+      if (!options.buildkit || options.signal?.aborted || !(error instanceof ImageEngineError)) {throw error;}
+      if (error instanceof RuntimeStartError) {
+        stage.step?.log(error.runtimeMessage + '\n', 2);
+        throw commandFailure(1);
+      }
+      throw new ImageEngineError(error.statusCode, 'process ' + quoteGoString(text) + ' did not complete successfully: ' + error.message, { cause: error });
+    };
+    const created = await containers.create(createBody, undefined, undefined,
+      { rootfs: { path: stage.rootfs, image }, hidden: options.buildkit === true }).catch(explain);
+    const intermediate: BuildIntermediateContainer = { containerId: created.Id, ...(preparedMounts.sensitive ? { sensitive: true } : {}) };
+    intermediateContainers.push(intermediate);
+    await reportText(options, ' ---> Running in ' + shortId(created.Id) + '\n');
     if (options.signal?.aborted) {throw abortError();}
     const cancel = (): void => {void containers.kill(created.Id).catch(() => undefined);};
     options.signal?.addEventListener('abort', cancel, { once: true });
     let started = false;
     try {
       if (options.signal?.aborted) {cancel(); throw abortError();}
-      await containers.start(created.Id);
+      await containers.start(created.Id).catch(explain);
       started = true;
+      const output = options.quiet ? undefined : reportCommandOutput(containers, created.Id, stage, options);
+      // It can fail while the command still runs. The error is handled once the command has ended.
+      output?.catch(cancel);
       const result = await containers.wait(created.Id);
-      const logs = await containers.logs(created.Id, new URLSearchParams('stdout=1&stderr=1'), true);
-      if ((!options.quiet || result.StatusCode !== 0) && logs.length > 0) {await options.onProgress({ stream: logs.toString('utf8') });}
+      await output;
       if (result.StatusCode !== 0) {
-        throw new BuildCommandError(result.StatusCode, 'RUN failed at Dockerfile line ' + line + ' with exit code ' + result.StatusCode);
-      }
-      const record = await containers.containers.get(created.Id);
-      const previousRoot = stage.rootfs + '.previous-' + randomUUID();
-      await rename(stage.rootfs, previousRoot);
-      await copyOwnership(stage.rootfs, previousRoot);
-      try {
-        await copyTree(record.rootfsPath, stage.rootfs, true);
-        const mountPaths = preparedMounts.mounts.flatMap((mount) => typeof mount.Target === 'string' ? [mount.Target] : []);
-        const hostMounts = Array.isArray(options.runHostConfig?.Mounts) ? options.runHostConfig.Mounts : [];
-        for (const mount of hostMounts) {
-          if (typeof mount === 'object' && mount !== null && 'Target' in mount && typeof mount.Target === 'string') {mountPaths.push(mount.Target);}
-        }
-        const binds = Array.isArray(options.runHostConfig?.Binds) ? options.runHostConfig.Binds : [];
-        for (const bind of binds) {
-          if (typeof bind === 'string' && bind.split(':')[1]?.startsWith('/')) {mountPaths.push(bind.split(':')[1]!);}
-        }
-        await restoreBuildRuntimePaths(previousRoot, stage.rootfs, ['/etc/hosts', '/etc/hostname', '/etc/resolv.conf', '/proc', '/dev', '/sys', ...mountPaths]);
-      } finally {
-        await rm(previousRoot, { recursive: true, force: true });
-        await removeOwnershipFile(previousRoot);
+        if (options.quiet) {await reportCommandOutput(containers, created.Id, stage, options);}
+        throw commandFailure(result.StatusCode);
       }
     } finally {
       options.signal?.removeEventListener('abort', cancel);
       await containers.kill(created.Id).catch(() => undefined);
-      if (started) {
-        await containers.wait(created.Id).catch(() => undefined);
-      }
+      if (started) {await containers.wait(created.Id).catch(() => undefined);}
     }
+    await containers.releaseRootfs(created.Id, stage.rootfs);
+    if (options.buildkit !== true && options.removeIntermediateContainers === false && options.forceRemoveIntermediateContainers !== true) {
+      await copyTree(stage.rootfs, (await containers.containers.get(created.Id)).rootfsPath, true);
+    } else {
+      await containers.remove(created.Id, true, true);
+      intermediateContainers.splice(intermediateContainers.indexOf(intermediate), 1);
+      await reportText(options, ' ---> Removed intermediate container ' + shortId(created.Id) + '\n');
+    }
+    await managed.restore();
+    return managed;
   } finally {
     await emulator?.cleanup().catch(() => undefined);
+    if (scriptDirectory) {await rm(scriptDirectory, { recursive: true, force: true });}
     await preparedMounts.cleanup();
   }
 }
 
-async function restoreBuildRuntimePaths(previous: string, current: string, paths: readonly string[]): Promise<void> {
-  for (const raw of [...new Set(paths)].sort((left, right) => left.length - right.length)) {
-    if (!raw.startsWith('/') || raw.split('/').includes('..')) {throw new ImageEngineError(400, 'Invalid build mount destination: ' + raw);}
-    const path = normalize(raw).replace(/^\/+/, '');
-    if (!path) {throw new ImageEngineError(400, 'A build mount cannot replace the root filesystem');}
-    const parts = path.split(sep);
-    for (const root of [previous, current]) {
-      let parent = root;
-      for (const part of parts.slice(0, -1)) {
-        parent = join(parent, part);
-        const info = await lstatOrUndefined(parent);
-        if (info && (!info.isDirectory() || info.isSymbolicLink())) {
-          throw new ImageEngineError(400, 'Build mount destination traverses a non-directory: ' + raw);
-        }
-      }
-    }
-    const source = join(previous, path);
-    const target = join(current, path);
-    await rm(target, { recursive: true, force: true });
-    if (await lstatOrUndefined(source)) {await copyTree(source, target);}
-    else {
-      let parent = dirname(path);
-      while (parent !== '.') {
-        if (await lstatOrUndefined(join(previous, parent))) {break;}
-        try {await rmdir(join(current, parent));}
-        catch (error) {
-          if (['ENOTEMPTY', 'ENOENT', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? '')) {break;}
-          throw error;
-        }
-        parent = dirname(parent);
-      }
-    }
+function recordArray(value: unknown): readonly Record<string, unknown>[] {
+  return Array.isArray(value) ? value.filter(isRecord) : [];
+}
+
+/** Passes the output of a command on while it runs. */
+async function reportCommandOutput(containers: ContainerEngine, id: string, stage: BuildStage, options: BuildImageOptions): Promise<void> {
+  for await (const { stream, text } of commandOutput(containers, id, options.signal ?? new AbortController().signal)) {
+    if (options.steps) {stage.step?.log(text, stream);}
+    // The classic builder prints what a command writes to stderr in red.
+    else {await options.onProgress({ stream: stream === 2 ? '\u001B[91m' + text + '\u001B[0m' : text });}
   }
+}
+
+/** Describes the state of a stage as an image, so that a container can run in it before an image exists. */
+function buildCommandImage(stage: BuildStage, buildkit: boolean): StoredImage {
+  const config = { ...stage.config };
+  delete config.Healthcheck;
+  delete config.OnBuild;
+  // BuildKit keeps what a command writes to a path that VOLUME names. The classic builder mounts a volume there.
+  if (buildkit) {delete config.Volumes;}
+  const { layerBase, platform } = stage;
+  return rootfsImage(platform, config, layerBase);
 }
 
 type PreparedRunMounts = Readonly<{
@@ -1952,6 +2275,7 @@ async function prepareRunMounts(
   const temporaryRoots: string[] = [];
   const sshCleanups: Array<() => Promise<void>> = [];
   const releaseLocks: Array<() => void> = [];
+  const lockedCaches = new Set<string>();
   let sensitive = false;
   let sshMountIndex = 0;
   const cleanup = async (): Promise<void> => {
@@ -1963,11 +2287,10 @@ async function prepareRunMounts(
     for (const mount of mounts) {
       if (mount.type === 'secret') {
         sensitive = true;
-        const id = mount.id ?? (mount.target ? basename(mount.target) : undefined);
-        if (!id) {throw dockerfileError(instruction, 'RUN secret mount requires id= when env= is used without target=');}
+        const id = mount.id!;
         const secret = await options.buildSession?.getSecret(id);
         if (!secret) {
-          if (mount.required) {throw new ImageEngineError(400, 'Required build secret is unavailable: ' + id);}
+          if (mount.required) {throw new DockerfileError('secret ' + id + ': not found');}
           continue;
         }
         try {
@@ -1979,9 +2302,7 @@ async function prepareRunMounts(
             const mode = mount.mode ?? 0o400;
             await writeFile(source, secret, { mode });
             await chmod(source, mode);
-            const daemonUid = process.getuid?.() ?? 0;
-            const daemonGid = process.getgid?.() ?? daemonUid;
-            if (daemonUid === 0) {await chown(source, mount.uid ?? 0, mount.gid ?? 0);}
+            if (canChangeOwners()) {await chown(source, mount.uid ?? 0, mount.gid ?? 0);}
             else if ((mount.uid ?? 0) !== 0 || (mount.gid ?? 0) !== 0) {
               throw new ImageEngineError(501, 'RUN secret mount ownership requires a rootful daemon');
             }
@@ -1996,6 +2317,7 @@ async function prepareRunMounts(
         const index = sshMountIndex++;
         const id = mount.id ?? 'default';
         const target = mount.target || '/run/buildkit/ssh_agent.' + index;
+        environment.push(['SSH_AUTH_SOCK', target]);
         const temporaryRoot = await mkdtemp(join(tmpdir(), 'dts-ssh-'));
         temporaryRoots.push(temporaryRoot);
         const socketPath = join(temporaryRoot, 'agent.sock');
@@ -2005,12 +2327,11 @@ async function prepareRunMounts(
           mode: mount.mode ?? 0o600,
         });
         if (!closeAgent) {
-          if (mount.required) {throw new ImageEngineError(400, 'Required SSH agent is unavailable: ' + id);}
+          if (mount.required) {throw new DockerfileError('unset ssh forward key ' + id);}
           continue;
         }
         sensitive = true;
         sshCleanups.push(closeAgent);
-        environment.push(['SSH_AUTH_SOCK', target]);
         hostMounts.push({ Type: 'bind', Source: socketPath, Target: target, ReadOnly: true, BindOptions: { Propagation: 'rprivate' } });
         continue;
       }
@@ -2035,7 +2356,11 @@ async function prepareRunMounts(
         await mkdir(cacheRoot, { recursive: true, mode: 0o700 });
         const cacheHash = createHash('sha256').update(key).digest('hex');
         const cachePath = join(cacheRoot, cacheHash);
-        if (mount.sharing === 'locked') {releaseLocks.push(await acquireRunCacheMountLock(cachePath, options.signal));}
+        // Two mounts of one instruction can share a cache that is locked for others.
+        if (mount.sharing === 'locked' && !lockedCaches.has(cachePath)) {
+          releaseLocks.push(await acquireRunCacheMountLock(cachePath, options.signal));
+          lockedCaches.add(cachePath);
+        }
         if (mount.sharing === 'private') {
           let privatePaths = privateRunCacheMounts.get(stage.buildId);
           if (!privatePaths) {privatePaths = new Set<string>(); privateRunCacheMounts.set(stage.buildId, privatePaths);}
@@ -2050,38 +2375,20 @@ async function prepareRunMounts(
             if (!cacheInfo) {
               const staging = await mkdtemp(join(cacheRoot, '.initialize-'));
               try {
-                if (mount.source && !mount.from) {throw dockerfileError(instruction, 'RUN cache mount source requires from=');}
+                if (!mount.from && mount.source !== '/') {throw missingSource(mount.source!);}
                 if (mount.from) {
                   const seed = await resolveRunMountRoot(images, engineConfig, context, completedStages, options, mount.from);
                   try {
-                    const sourceName = normalizeRunMountSource(mount.source ?? '.', instruction);
-                    const sourcePathValue = sourceName ? resolve(seed.root, sourceName) : seed.root;
-                    const sourceInfo = await lstatOrUndefined(sourcePathValue);
-                    if (!sourceInfo) {throw dockerfileError(instruction, 'RUN cache mount source does not exist: ' + (mount.source ?? '.'));}
-                    const resolvedRoot = await realpath(seed.root);
-                    const resolvedSource = await realpath(sourcePathValue);
-                    const resolvedRelative = relative(resolvedRoot, resolvedSource);
-                    if (resolvedRelative === '..' || resolvedRelative.startsWith('..' + sep) || isAbsolute(resolvedRelative)) {
-                      throw dockerfileError(instruction, 'RUN cache mount source escapes its root');
-                    }
-                    const resolvedInfo = await lstat(resolvedSource);
-                    if (!resolvedInfo.isDirectory()) {throw dockerfileError(instruction, 'RUN cache mount source must be a directory');}
-                    if (seed.isContext) {
-                      const logicalName = relative(context.root, sourcePathValue).split(sep).join('/');
-                      const contextName = relative(resolvedRoot, resolvedSource).split(sep).join('/');
-                      if (logicalName && isIgnored(logicalName, context.ignored)) {
-                        throw dockerfileError(instruction, 'RUN cache mount source is excluded from the build context');
-                      }
-                      const copied = await copyContextEntry(resolvedSource, staging, contextName, context.ignored);
-                      if (!copied) {throw dockerfileError(instruction, 'RUN cache mount source is excluded from the build context');}
-                    } else {await copyTree(resolvedSource, staging);}
+                    const source = await resolveMountSource(seed.root, mount.source!);
+                    if (!(await lstat(source)).isDirectory()) {throw new DockerfileError('cache mount source is not a directory: ' + mount.source);}
+                    if (!seed.isContext) {await copyTree(source, staging);}
+                    else if (!await copyFromContext(context, source, dirname(staging), staging, options.signal)) {throw missingSource(mount.source!);}
                   } finally {
                     if (seed.cleanup) {await rm(seed.cleanup, { recursive: true, force: true }).catch(() => undefined);}
                   }
                 }
                 await chmod(staging, mount.mode ?? 0o755);
-                const daemonUid = process.getuid?.() ?? 0;
-                if (daemonUid === 0) {await chown(staging, mount.uid ?? 0, mount.gid ?? 0);}
+                if (canChangeOwners()) {await chown(staging, mount.uid ?? 0, mount.gid ?? 0);}
                 else if ((mount.uid ?? 0) !== 0 || (mount.gid ?? 0) !== 0) {
                   throw new ImageEngineError(501, 'RUN cache mount ownership requires a rootful daemon');
                 }
@@ -2099,37 +2406,15 @@ async function prepareRunMounts(
       }
 
       const resolvedMountRoot = await resolveRunMountRoot(images, engineConfig, context, completedStages, options, mount.from);
-      const sourceRoot = resolvedMountRoot.root;
-      const sourceIsContext = resolvedMountRoot.isContext;
       if (resolvedMountRoot.cleanup) {temporaryRoots.push(resolvedMountRoot.cleanup);}
-      const sourceName = normalizeRunMountSource(mount.source ?? '.', instruction);
-      const sourcePathValue = sourceName ? resolve(sourceRoot, sourceName) : sourceRoot;
-      const relativeSource = relative(sourceRoot, sourcePathValue);
-      if (relativeSource.startsWith('..') || relativeSource.split(sep).some((part) => part === '..')) {
-        throw dockerfileError(instruction, 'RUN --mount source escapes its root');
-      }
-      const sourceInfo = await lstatOrUndefined(sourcePathValue);
-      if (!sourceInfo) {throw dockerfileError(instruction, 'RUN --mount source does not exist: ' + (mount.source ?? '.'));}
-      const resolvedRoot = await realpath(sourceRoot);
-      const resolvedSource = await realpath(sourcePathValue);
-      const resolvedRelative = relative(resolvedRoot, resolvedSource);
-      if (resolvedRelative === '..' || resolvedRelative.startsWith('..' + sep) || isAbsolute(resolvedRelative)) {
-        throw dockerfileError(instruction, 'RUN --mount source escapes its root');
-      }
-      let bindSource = resolvedSource;
-      if (sourceIsContext || !mount.readOnly) {
+      const source = await resolveMountSource(resolvedMountRoot.root, mount.source!);
+      let bindSource = source;
+      if (!mount.readOnly || (resolvedMountRoot.isContext && context.ignored.length > 0)) {
         const temporaryRoot = await mkdtemp(join(images.dataRoot, '.build-run-mount-'));
         temporaryRoots.push(temporaryRoot);
         bindSource = join(temporaryRoot, 'source');
-        if (sourceIsContext) {
-          const logicalName = relative(context.root, sourcePathValue).split(sep).join('/');
-          const contextName = relative(resolvedRoot, resolvedSource).split(sep).join('/');
-          if (logicalName && isIgnored(logicalName, context.ignored)) {
-            throw dockerfileError(instruction, 'RUN --mount source is excluded from the build context');
-          }
-          const copied = await copyContextEntry(resolvedSource, bindSource, contextName, context.ignored);
-          if (!copied) {throw dockerfileError(instruction, 'RUN --mount source is excluded from the build context');}
-        } else {await copyTree(resolvedSource, bindSource);}
+        if (!resolvedMountRoot.isContext) {await copyTree(source, bindSource);}
+        else if (!await copyFromContext(context, source, temporaryRoot, bindSource, options.signal)) {throw missingSource(mount.source!);}
       }
       hostMounts.push({ Type: 'bind', Source: bindSource, Target: mount.target, ReadOnly: mount.readOnly, BindOptions: { Propagation: 'rprivate' } });
     }
@@ -2140,13 +2425,15 @@ async function prepareRunMounts(
   }
 }
 
-function normalizeRunMountSource(value: string, instruction: DockerInstruction): string {
-  const normalized = value.replace(/\\/g, '/');
-  if (normalized.includes('\0') || normalized.split('/').some((part) => part === '..')) {
-    throw dockerfileError(instruction, 'RUN --mount source must be a safe path within its root');
-  }
-  const parts = normalized.replace(/^\/+/, '').split('/').filter((part) => part && part !== '.');
-  return parts.join(sep);
+/** Finds what a RUN mount names in the context or in an image. Links do not lead out of it. */
+async function resolveMountSource(root: string, source: string): Promise<string> {
+  const path = await resolveRootfsPath(root, source);
+  if (!await lstatOrUndefined(path)) {throw missingSource(source);}
+  return path;
+}
+
+function missingSource(source: string): DockerfileError {
+  return new DockerfileError('failed to compute cache key: "' + normalize('/' + source).replace(/(?<=.)\/$/, '') + '": not found');
 }
 
 type ResolvedRunMountRoot = Readonly<{ root: string; isContext: boolean; cleanup?: string }>;
@@ -2239,22 +2526,55 @@ export async function acquireRunCacheMountLock(key: string, signal?: AbortSignal
   };
 }
 
+const isRemoteSource = (instruction: Pick<DockerInstruction, 'name'>, source: string): boolean => instruction.name === 'ADD' && /^https?:\/\//i.test(source);
+
+/** Downloads the files that an ADD names. They stay until the step ends. */
+async function downloadRemoteSources(images: ImageStore, stage: BuildStage, instruction: DockerInstruction,
+  { sources, checksum, destination }: Readonly<{ sources: readonly string[]; checksum?: string; destination: string }>, options: BuildImageOptions): Promise<void> {
+  const files = new Map<string, RemoteFile>();
+  stage.remoteFiles = files;
+  for (const source of sources.filter((item) => isRemoteSource(instruction, item))) {
+    const path = join(await mkdtemp(join(images.dataRoot, '.build-add-')), 'source');
+    files.set(source, { path, name: '' });
+    if (options.fetchRemoteSource) {
+      const file = await options.fetchRemoteSource(source, checksum, path);
+      files.set(source, { path: file, name: basename(file) });
+      continue;
+    }
+    const url = new URL(source);
+    const response = await fetch(url, options.signal ? { signal: options.signal } : {});
+    if (!response.ok || !response.body) {throw new ImageEngineError(response.status || 502, 'ADD could not fetch ' + url.toString());}
+    // The classic builder takes a URL that ends with a slash for a directory, and then asks the server for a name.
+    const name = options.buildkit || !url.pathname.endsWith('/') ? urlFileName(url) : dispositionFileName(response.headers.get('content-disposition'));
+    if (!name && !options.buildkit && destination.endsWith('/')) {throw new DockerfileError('ADD failed: cannot determine filename for source ' + source);}
+    files.set(source, { path, name: name ?? UNNAMED_DOWNLOAD });
+    await pipeline(Readable.from(response.body), createWriteStream(path, { flags: 'wx', mode: 0o600 }), options.signal ? { signal: options.signal } : {});
+    if (checksum && !/^sha256:[a-f0-9]{64}$/.test(checksum)) {throw new DockerfileError('invalid checksum digest format');}
+    if (checksum && 'sha256:' + await digestFile(path, (await stat(path)).size) !== checksum) {throw dockerfileError(instruction, 'ADD checksum mismatch');}
+    const modified = Date.parse(response.headers.get('last-modified') ?? '');
+    await utimes(path, new Date(), new Date(Number.isFinite(modified) ? modified : 0));
+  }
+}
+
+async function discardRemoteFiles(stage: BuildStage): Promise<void> {
+  const files = stage.remoteFiles;
+  delete stage.remoteFiles;
+  for (const { path } of files?.values() ?? []) {await rm(dirname(path), { recursive: true, force: true });}
+}
+
 async function copyInstruction(
   images: ImageStore,
   engineConfig: EngineConfig,
   context: BuildContext,
   stage: BuildStage,
-  value: string,
   instruction: DockerInstruction,
   completedStages: readonly BuildStage[],
   options: BuildImageOptions,
 ): Promise<void> {
-  const parsed = parseCopyArguments(value, instruction);
-  if (parsed.checksum && (parsed.sources.length !== 1 || !/^https?:\/\//i.test(parsed.sources[0] ?? ''))) {
-    throw dockerfileError(instruction, 'ADD --checksum requires a single HTTP source');
-  }
+  const environment = stageEnvironment(stage);
+  const parsed = parseCopyArguments(instruction, environment);
   const heredocs = instruction.heredocs ?? [];
-  const owner = parsed.owner ? await resolveOwnership(stage.rootfs, parsed.owner, instruction) : undefined;
+  const owner = parsed.owner ? await resolveOwnership(stage.rootfs, parsed.owner, options.buildkit === true) : undefined;
   const owners = rootlessOwnership() ? await readOwnership(stage.rootfs) : undefined;
   const fromStage = parsed.from ? completedStages.find((candidate) => matchesBuildStage(candidate, parsed.from)) : undefined;
   let sourceRoot = fromStage?.rootfs ?? context.root;
@@ -2276,55 +2596,54 @@ async function copyInstruction(
       sourceRelativePath?: string;
       sourcePattern?: string;
     }>> = [];
-    const excludePatterns = parsed.excludes.map(globRegex);
     const heredocRoot = heredocs.length > 0 ? await mkdtemp(join(images.dataRoot, '.build-copy-heredoc-')) : undefined;
     if (heredocRoot) {temporaryRoots.push(heredocRoot);}
-    let heredocIndex = 0;
+    const missing = (error: unknown): never => {
+      if (!(error instanceof MissingCopySource)) {throw error;}
+      if (options.buildkit) {throw missingSource(error.path);}
+      throw new DockerfileError(instruction.name + ' failed: ' + (fromImageSource ? 'stat ' + error.path.replace(/^\/+/, '')
+        : 'file not found in build context or excluded by .dockerignore: stat ' + error.path) + ': file does not exist');
+    };
+    // Files named by a pattern are optional, as in `COPY package.json yarn.lock* ./`.
+    const acceptNoMatch = async (source: string): Promise<void> => {
+      if (!hasWildcard(source)) {throw missing(new MissingCopySource(source));}
+      if (!options.buildkit) {return;}
+      const components = posix.join('/', source).split('/');
+      const directory = components.slice(0, components.findIndex(hasWildcard)).join('/') || '/';
+      if (!await lstatOrUndefined(await resolveRootfsPath(sourceRoot, directory))) {throw new DockerfileError('lstat ' + directory + ': no such file or directory');}
+    };
     for (const source of parsed.sources) {
       if (heredocs.length > 0 && isHeredocSource(source)) {
-        const heredoc = heredocs[heredocIndex++];
-        if (!heredoc || !heredocRoot) {throw dockerfileError(instruction, 'COPY heredoc sources do not match their delimiters');}
-        const sourcePathValue = join(heredocRoot, 'source-' + heredocIndex);
-        const content = heredoc.expand ? expand(heredoc.content, buildEnvironment(stage.buildArgs, stage.environment)) : heredoc.content;
+        const { delimiter } = parseHeredocMarker(source)!;
+        const heredoc = [...heredocs].reverse().find((item) => item.delimiter === delimiter);
+        if (!heredoc || !heredocRoot) {throw dockerfileError(instruction, 'unterminated heredoc');}
+        // The name of the document is the name of the file. It cannot lead anywhere else.
+        const file = posix.join('/', delimiter);
+        if (file === '/') {throw new DockerfileError('mkfile /: is a directory');}
+        if (posix.dirname(file) !== '/') {throw new DockerfileError('open ' + file + ': no such file or directory');}
+        const name = posix.basename(file);
+        const sourcePathValue = join(heredocRoot, 'source-' + sourcePaths.length);
+        const content = heredoc.expand ? expandWord(heredoc.content, environment, { keepQuotes: true }) : heredoc.content;
         await writeFile(sourcePathValue, content, { mode: 0o644 });
         await chmod(sourcePathValue, 0o644);
         sourcePaths.push({
           path: sourcePathValue,
-          name: heredoc.delimiter,
+          name,
           remote: false,
-          sourceRelativePath: heredoc.delimiter,
-          sourcePattern: heredoc.delimiter,
+          sourceRelativePath: name,
+          sourcePattern: name,
         });
         continue;
       }
-      if (instruction.name === 'ADD' && /^https?:\/\//i.test(source)) {
-        const url = new URL(source);
-        let destination: string;
-        let name: string;
-        if (options.fetchRemoteSource) {
-          const directory = await mkdtemp(join(images.dataRoot, '.build-add-'));
-          temporaryRoots.push(directory);
-          destination = await options.fetchRemoteSource(source, parsed.checksum, join(directory, 'source'));
-          name = basename(destination);
-        } else {
-          const response = await fetch(url, options.signal ? { signal: options.signal } : {});
-          if (!response.ok || !response.body) {throw new ImageEngineError(response.status || 502, 'ADD could not fetch ' + url.toString());}
-          name = basename(decodeURIComponent(url.pathname)) || 'download';
-          destination = join(context.root, '.add-download-' + randomUUID());
-          const hash = createHash('sha256');
-          const meter = new Transform({ transform(chunk: Buffer, _encoding, callback) {hash.update(chunk); callback(null, chunk);} });
-          await pipeline(Readable.from(response.body), meter, createWriteStream(destination, { flags: 'wx', mode: 0o644 }),
-            options.signal ? { signal: options.signal } : {});
-          if (parsed.checksum && 'sha256:' + hash.digest('hex') !== parsed.checksum) {
-            throw dockerfileError(instruction, 'ADD checksum mismatch');
-          }
-        }
-        sourcePaths.push({ path: destination, name, remote: true, sourceRelativePath: name, sourcePattern: name });
+      const remoteFile = stage.remoteFiles?.get(source);
+      if (remoteFile) {
+        const { path, name } = remoteFile;
+        sourcePaths.push({ path, name, remote: true, sourceRelativePath: name, sourcePattern: name });
         continue;
       }
       if (fromImageSource) {
-        const matches = await expandImagePattern(sourceRoot, source);
-        if (matches.length === 0) {throw dockerfileError(instruction, 'COPY source does not exist: ' + source);}
+        const matches = await expandImagePattern(sourceRoot, source).catch(missing);
+        if (matches.length === 0) {await acceptNoMatch(source);}
         sourcePaths.push(...matches.map(({ path, relativePath }) => ({
           path,
           name: basename(relativePath) || basename(path),
@@ -2334,8 +2653,11 @@ async function copyInstruction(
         })));
       } else {
         await options.authorizeBuildContext?.();
-        const matches = await contextCopySources(context, source);
-        if (matches.length === 0) {throw dockerfileError(instruction, 'COPY source did not match any files: ' + source);}
+        if (!options.buildkit && normalize(source).split('/')[0] === '..') {
+          throw new DockerfileError(instruction.name + ' failed: forbidden path outside the build context: ' + source + ' ()');
+        }
+        const matches = await contextCopySources(context, source).catch(missing);
+        if (matches.length === 0) {await acceptNoMatch(source);}
         sourcePaths.push(...matches.map(({ path, contextPath, requestedPath }) => ({
           path,
           name: requestedPath.split('/').at(-1) || '.',
@@ -2346,73 +2668,55 @@ async function copyInstruction(
         })));
       }
     }
-    if (heredocIndex !== heredocs.length) {throw dockerfileError(instruction, 'COPY heredoc sources do not match their delimiters');}
+    if (sourcePaths.length === 0 && !options.buildkit) {throw new DockerfileError(instruction.name + ' failed: no source files were specified');}
     const destinationValue = parsed.destination;
     const destination = resolveContainerPath(stage, destinationValue);
-    const destinationPath = await resolveCopyDestination(stage.rootfs, destination, parsed.link);
-    const destinationInfo = await lstatOrUndefined(destinationPath);
-    const destinationIsDirectory = parsed.parents || destinationValue.endsWith('/') || destinationValue.endsWith(sep)
-      || destinationInfo?.isDirectory() === true;
+    // BuildKit merges a linked copy into the image, which it cannot do together with a new mode.
+    const link = parsed.link && options.buildkit === true && parsed.mode === undefined;
+    const resolveTarget = async (path: string): Promise<string> => link ? rootPath(stage.rootfs, path) : resolveRootfsPath(stage.rootfs, path);
+    const destinationPath = await resolveTarget(destination);
+    const destinationIsDirectory = parsed.parents || destinationValue.endsWith('/') || (await lstatOrUndefined(destinationPath))?.isDirectory() === true
+      || (options.buildkit === true && sourcePaths.length > 1);
     if (sourcePaths.length > 1 && !destinationIsDirectory) {
-      throw dockerfileError(instruction, 'COPY with multiple sources requires a directory destination');
+      throw new DockerfileError('When using ' + instruction.name + ' with more than one source file, the destination must be a directory and end with a /');
     }
-    if (destinationIsDirectory) {
-      const directory = '/' + relative(stage.rootfs, destinationPath).split(sep).join('/');
-      if (parsed.link) {await ensureLinkedDirectory(stage.rootfs, directory);}
-      else {await ensureDirectory(stage.rootfs, directory);}
-    }
+    const excluded = parsed.excludes.length > 0 ? pathMatcher(parsed.excludes) : undefined;
     for (const sourceEntry of sourcePaths) {
       const sourceInfo = await lstat(sourceEntry.path);
-      const archive = instruction.name === 'ADD' && (parsed.unpack ?? !sourceEntry.remote)
-        && sourceInfo.isFile() && isTarFile(sourceEntry.name);
-      const preservedPath = parsed.parents
-        ? preserveCopySourcePath(sourceEntry.sourcePattern ?? sourceEntry.name, sourceEntry.sourceRelativePath ?? sourceEntry.name)
-        : '';
-      const target = archive ? destination
-        : parsed.parents ? preservedPath ? join(destination, preservedPath) : destination
-          : sourceInfo.isDirectory() ? destination
-        : destinationIsDirectory ? join(destination, sourceEntry.name) : destination;
-      const targetPath = await resolveCopyDestination(stage.rootfs, target, parsed.link);
-      const targetInfo = await lstatOrUndefined(targetPath);
-      if (!parsed.link && sourceInfo.isDirectory() && targetInfo && (!targetInfo.isDirectory() || targetInfo.isSymbolicLink())) {
-        throw dockerfileError(instruction, 'Cannot copy a directory over a non-directory destination');
+      if (instruction.name === 'ADD' && (parsed.unpack ?? !sourceEntry.remote) && sourceInfo.isFile() && await isArchive(sourceEntry.path)) {
+        // The classic builder leaves the content of an archive to the owners that it names.
+        const archiveOwner = options.buildkit ? owner : undefined;
+        if (link) {await ensureLinkedDirectory(stage.rootfs, destination);}
+        else {await createCopyDirectory({ root: stage.rootfs, path: destinationPath, owners }, { owner: archiveOwner });}
+        const directory = rootfsRelative(stage.rootfs, destinationPath);
+        await unpackArchive(sourceEntry.path, stage.rootfs, directory, archiveOwner);
+        if (owners) {await applyArchiveOwnership(sourceEntry.path, owners, directory, archiveOwner);}
+        continue;
       }
-      if (archive) {
-        if (parsed.link) {await ensureLinkedDirectory(stage.rootfs, target);}
-        await mkdir(targetPath, { recursive: true, mode: 0o755 });
-        await extractTarInto(sourceEntry.path, targetPath, owner);
-        if (owners) {await applyArchiveOwnership(sourceEntry.path, owners, relative(stage.rootfs, targetPath).split(sep).join('/'), owner);}
-      } else if (sourceEntry.contextPath !== undefined) {
-        await copyContextEntry(sourceEntry.path, targetPath, sourceEntry.contextPath, context.ignored, parsed.mode, owner, excludePatterns, stage.rootfs, parsed.link, owners);
-      } else {
-        await copyEntry(sourceEntry.path, targetPath, parsed.mode, owner, excludePatterns, sourceInfo.isDirectory() ? '' : sourceEntry.name, stage.rootfs, parsed.link, owners);
-      }
+      let path = destinationPath;
+      if (parsed.parents) {
+        const preserved = preserveCopySourcePath(sourceEntry.sourcePattern ?? sourceEntry.name, sourceEntry.sourceRelativePath ?? sourceEntry.name);
+        path = await resolveTarget(join(destination, preserved));
+      } else if (!sourceInfo.isDirectory() && destinationIsDirectory) {path = join(destinationPath, sourceEntry.name);}
+      await copyFiles({
+        source: sourceEntry.path,
+        sourceRoot,
+        target: { root: stage.rootfs, path, owners },
+        workDirectory: dirname(stage.rootfs),
+        owner: owner ?? (fromImageSource ? undefined : { uid: 0, gid: 0 }),
+        mode: parsed.mode,
+        includes: sourceEntry.contextPath === undefined ? excluded && ((entry) => !excluded(entry))
+          : contextFilter(context, sourceEntry.contextPath, excluded),
+        received: !fromImageSource,
+        classic: !options.buildkit,
+        link,
+        signal: options.signal,
+      });
     }
     if (owners) {await writeOwnership(stage.rootfs, owners);}
   } finally {
     for (const temporaryRoot of temporaryRoots.reverse()) {await rm(temporaryRoot, { recursive: true, force: true });}
   }
-}
-
-async function saveStageImage(
-  images: ImageStore,
-  stage: BuildStage,
-  tags: readonly string[],
-  createdBy: string,
-  signal?: AbortSignal,
-  manifestAnnotations?: Readonly<Record<string, string>>,
-): Promise<StoredImage> {
-  return saveFilesystemImage(images, {
-    rootfsPath: stage.rootfs,
-    platform: stage.platform,
-    config: stage.config,
-    tags,
-    history: stage.history.map((entry) => ({ created_by: entry, empty_layer: true })),
-    createdBy,
-    ...(stage.parentId ? { parentId: stage.parentId } : {}),
-    ...(manifestAnnotations ? { manifestAnnotations } : {}),
-    ...(signal ? { signal } : {}),
-  });
 }
 
 async function buildImageCacheKey(
@@ -2434,8 +2738,7 @@ async function buildImageCacheKey(
   let hasFrom = false;
   for (const instruction of instructions) {
     if (!hasFrom && instruction.name === 'ARG') {
-      const [name, defaultValue] = splitAssignment(instruction.value);
-      if (!globalArgs.has(name) && defaultValue !== undefined) {globalArgs.set(name, expandArgument(defaultValue, instruction, globalArgs));}
+      declareGlobalArguments(instruction, globalArgs, options.buildArgs);
       continue;
     }
     if (instruction.name === 'FROM') {
@@ -2444,13 +2747,14 @@ async function buildImageCacheKey(
         break;
       }
       hasFrom = true;
-      const from = parseFrom(expand(instruction.value, globalArgs), instruction.line);
+      const from = parseFrom(instruction, globalArgs);
       const priorStage = stages.has(from.image.toLowerCase()) || (/^\d+$/.test(from.image) && stageNumbers.has(Number(from.image)));
       if (!priorStage) {
         if (from.image.toLowerCase() === 'scratch') {baseImages.push('scratch');}
         else {
           const image = await findBuildCacheBaseImage(images, from, options, engineConfig);
-          if (!image) {return undefined;}
+          // The key says nothing about what the triggers of the base image add.
+          if (!image || stringArray(objectValue(image.config.config), 'OnBuild').length > 0) {return undefined;}
           baseImages.push(image.id);
         }
       }
@@ -2461,6 +2765,7 @@ async function buildImageCacheKey(
       stageIndex += 1;
       continue;
     }
+    if (instruction.name === 'ONBUILD' && /^(?:ADD|COPY|RUN)\s/i.test(instruction.value)) {return undefined;}
     if (instruction.name === 'ADD' && (/https?:\/\//i.test(instruction.value) || instruction.value.includes('$'))) {
       return undefined;
     }
@@ -2468,7 +2773,7 @@ async function buildImageCacheKey(
       return undefined;
     }
     if (instruction.name === 'COPY' && /(?:^|\s)--from(?:=|\s)/.test(instruction.value)) {
-      const parsed = parseCopyArguments(instruction.value, instruction);
+      const parsed = parseCopyArguments(instruction);
       if (!parsed.from || parsed.from.includes('$')) {return undefined;}
       const sourceIsStage = stages.has(parsed.from.toLowerCase()) || (/^\d+$/.test(parsed.from) && stageNumbers.has(Number(parsed.from)));
       if (!sourceIsStage) {
@@ -2479,19 +2784,20 @@ async function buildImageCacheKey(
     }
   }
   const input = {
-    format: 'layered-build-v3',
+    format: 'layered-build-v4',
     instructions: instructions.map(({ name, value, heredocs }) => [name, value, heredocs ?? []]),
     contextFingerprint,
     baseImages,
     copySourceImages,
     buildArgs: [...globalArgs].sort(([left], [right]) => left.localeCompare(right)),
     options: {
-      buildArgs: options.buildArgs,
+      buildArgs: options.buildkit ? Object.fromEntries(Object.entries(options.buildArgs).filter(([name]) => !PROXY_ARGUMENT.test(name))) : options.buildArgs,
       labels: options.labels,
       platform: options.platform ?? '',
       target: options.target ?? '',
       networkMode: options.networkMode ?? '',
       runHostConfig: options.runHostConfig ?? {},
+      buildkit: options.buildkit === true,
     },
   };
   return createHash('sha256').update(JSON.stringify(input)).digest('hex');
@@ -2504,11 +2810,21 @@ async function findBuildCacheBaseImage(
   engineConfig: EngineConfig,
 ): Promise<StoredImage | undefined> {
   const platformValue = from.platform ?? options.platform;
-  return resolveBuildBaseImage(images, from.image, platformValue, options, engineConfig);
+  if (options.remoteCache || options.exportBuildCache || options.cacheFrom?.length || options.resolveSourceImage) {
+    return resolveBuildBaseImage(images, from.image, platformValue, options, engineConfig);
+  }
+  // The step that needs the image downloads it, so that the client sees the progress.
+  if (options.pull) {return undefined;}
+  try {return await images.findForBuild(from.image, platformValue);}
+  catch (error) {
+    if (error instanceof ImageEngineError && error.statusCode === 404) {return undefined;}
+    throw error;
+  }
 }
 
 async function resolveBuildBaseImage(images: ImageStore, reference: string, platform: string | undefined,
-  options: BuildImageOptions, engineConfig: EngineConfig): Promise<StoredImage> {
+  options: BuildImageOptions, engineConfig: EngineConfig,
+  progress: Pick<PullImageOptions, 'onProgress' | 'onResolved'> = {}): Promise<StoredImage> {
   const resolved = await options.resolveSourceImage?.(reference, platform);
   reference = resolved?.reference ?? reference;
   const verify = (image: StoredImage): StoredImage => {
@@ -2528,7 +2844,8 @@ async function resolveBuildBaseImage(images: ImageStore, reference: string, plat
   const auth = await resolveBuildRegistryAuth(options, reference);
   const pulled = await pullImage(images, withDefaultImageTag(reference), {
     ...(platform ? { platform } : {}), ...(auth ? { auth } : {}), insecureRegistries: engineConfig.insecureRegistries,
-    ...(options.signal ? { signal: options.signal } : {}),
+    ...(options.manifests ? { manifests: options.manifests } : {}),
+    ...(options.signal ? { signal: options.signal } : {}), ...progress,
   });
   if (!pulled[0]) {throw new ImageEngineError(404, 'Base image was not found: ' + reference);}
   options.onSourceImage?.(reference, pulled[0]);
@@ -2553,6 +2870,11 @@ async function findBuildCacheFrom(
         ...(auth ? { auth } : {}),
         insecureRegistries: engineConfig.insecureRegistries,
         ...(options.signal ? { signal: options.signal } : {}),
+      }).catch((failure: unknown) => {
+        // The build only takes longer without the image.
+        if (options.signal?.aborted) {throw failure;}
+        console.error('Skipping the build cache of ' + reference + ':', failure instanceof Error ? failure.message : failure);
+        return [];
       });
       if (!pulled[0]) {continue;}
       image = pulled[0];
@@ -2562,7 +2884,8 @@ async function findBuildCacheFrom(
   return undefined;
 }
 
-async function readBuildCache(dataRoot: string, key: string, images: ImageStore): Promise<StoredImage | undefined> {
+async function readBuildCache(dataRoot: string, key: string, images: ImageStore):
+  Promise<Readonly<{ image: StoredImage; steps?: BuildCacheMetadata['steps'] }> | undefined> {
   const recordPath = join(dataRoot, 'build-cache-v1', key + '.json');
   try {
     const value = JSON.parse(await readFile(recordPath, 'utf8')) as unknown;
@@ -2570,7 +2893,7 @@ async function readBuildCache(dataRoot: string, key: string, images: ImageStore)
       await rm(recordPath, { force: true });
       return undefined;
     }
-    try {return await images.find(value.imageId);}
+    try {return { image: await images.find(value.imageId), ...(value.steps ? { steps: value.steps } : {}) };}
     catch (error) {
       if (!(error instanceof ImageEngineError) || error.statusCode !== 404) {throw error;}
       await rm(recordPath, { force: true });
@@ -2583,7 +2906,7 @@ async function readBuildCache(dataRoot: string, key: string, images: ImageStore)
   }
 }
 
-async function writeBuildCache(dataRoot: string, key: string, imageId: string): Promise<void> {
+async function writeBuildCache(dataRoot: string, key: string, imageId: string, steps?: BuildCacheMetadata['steps']): Promise<void> {
   const cacheRoot = join(dataRoot, 'build-cache-v1');
   const recordPath = join(cacheRoot, key + '.json');
   await mkdir(cacheRoot, { recursive: true, mode: 0o700 });
@@ -2593,6 +2916,7 @@ async function writeBuildCache(dataRoot: string, key: string, imageId: string): 
       version: 1,
       key,
       imageId,
+      ...(steps?.length ? { steps } : {}),
     };
     await writeFile(temporaryPath, JSON.stringify(metadata), { flag: 'wx', mode: 0o600 });
     await rename(temporaryPath, recordPath);
@@ -2602,33 +2926,38 @@ async function writeBuildCache(dataRoot: string, key: string, imageId: string): 
 }
 
 function isBuildCacheMetadata(value: unknown, key: string): value is BuildCacheMetadata {
-  return isRecord(value) && value.version === 1 && value.key === key && typeof value.imageId === 'string';
+  return isRecord(value) && value.version === 1 && value.key === key && typeof value.imageId === 'string'
+    && (value.steps === undefined || (Array.isArray(value.steps)
+      && value.steps.every((step) => isRecord(step) && typeof step.key === 'string' && typeof step.name === 'string')));
 }
 
-async function readBuildContext(images: ImageStore, source: NodeJS.ReadableStream, dockerfile: string, signal?: AbortSignal,
+async function readBuildContext(images: ImageStore, source: BuildContextSource, dockerfile: string, signal?: AbortSignal,
   externalDockerfile = false, dockerignoreContent?: string): Promise<BuildContext> {
-  const transfer = await mkdtemp(join(images.dataRoot, '.build-context-'));
-  const root = join(transfer, 'context');
-  const archive = join(transfer, 'context.tar');
-  await mkdir(root, { recursive: true, mode: 0o700 });
+  const transfer = 'directory' in source ? undefined : await mkdtemp(join(images.dataRoot, '.build-context-'));
+  const root = 'directory' in source ? source.directory : join(transfer!, 'context');
+  const cleanup = async (): Promise<void> => {if (transfer) {await rm(transfer, { recursive: true, force: true });}};
   try {
-    await pipeline(Readable.from(source), createWriteStream(archive, { flags: 'wx', mode: 0o600 }), signal ? { signal } : {});
-    await completeTarArchive(archive);
-    const entries = await extractBuildContext(archive, root, signal);
+    if (!('directory' in source)) {
+      const archive = join(transfer!, 'context.tar');
+      await pipeline(Readable.from(source), createWriteStream(archive, { flags: 'wx', mode: 0o600 }), signal ? { signal } : {});
+      await completeTarArchive(archive);
+      await extractBuildContext(archive, root, signal);
+      await rm(archive);
+    }
     const dockerfileName = safeContextName(dockerfile);
-    if (!externalDockerfile && !entries.has(dockerfileName)) {throw new ImageEngineError(400, 'Build context is missing Dockerfile: ' + dockerfileName);}
-    const ignorePath = join(root, '.dockerignore');
-    const ignored = dockerignoreContent !== undefined ? parseIgnorePatterns(dockerignoreContent)
-      : await readFile(ignorePath, 'utf8').then(parseIgnorePatterns).catch((error: unknown) => {
-      if (isMissing(error)) {return [];}
+    if (!externalDockerfile && !await lstatOrUndefined(await resolveRootfsPath(root, dockerfileName))) {
+      throw new ImageEngineError(400, 'Build context is missing Dockerfile: ' + dockerfileName);
+    }
+    const ignored = parseIgnorePatterns(dockerignoreContent ?? await readContextFile(root, '.dockerignore').catch((error: unknown) => {
+      if (isMissing(error)) {return '';}
       throw error;
-    });
+    }));
     const fingerprint = await fingerprintBuildContext(root);
-    return { root, archive, ignored, fingerprint: dockerignoreContent === undefined ? fingerprint
+    return { root, ignored, fingerprint: dockerignoreContent === undefined ? fingerprint
       : createHash('sha256').update(fingerprint).update(dockerignoreContent).digest('hex'),
-      cleanup: () => rm(transfer, { recursive: true, force: true }) };
+      cleanup, ...('directory' in source && source.complete ? { complete: source.complete } : {}) };
   } catch (error) {
-    await rm(transfer, { recursive: true, force: true });
+    await cleanup();
     throw error;
   }
 }
@@ -2650,8 +2979,8 @@ async function isUncompressedTar(archive: string): Promise<boolean> {
   } finally {await file.close();}
 }
 
-export async function extractBuildContext(archive: string, root: string, signal?: AbortSignal): Promise<Set<string>> {
-  const entries = await listArchiveEntries(archive);
+export async function extractBuildContext(archive: string, root: string, signal?: AbortSignal): Promise<void> {
+  await checkArchiveEntries(archive);
   await mkdir(root, { recursive: true, mode: 0o700 });
   const tar = spawn('tar', ['--extract', '--file=' + archive, '--directory=' + root, '--no-same-owner', '--same-permissions', '--warning=no-unknown-keyword'],
     { stdio: ['ignore', 'ignore', 'pipe'], ...(signal ? { signal } : {}) });
@@ -2659,7 +2988,6 @@ export async function extractBuildContext(archive: string, root: string, signal?
   tar.stderr?.on('data', (chunk: Buffer) => errors.push(Buffer.from(chunk)));
   const code = await waitForChild(tar);
   if (code !== 0) {throw new ImageEngineError(400, Buffer.concat(errors).toString('utf8').trim() || 'Build context is not a valid tar archive');}
-  return entries;
 }
 
 async function fingerprintBuildContext(root: string): Promise<string> {
@@ -2686,8 +3014,8 @@ async function fingerprintBuildContext(root: string): Promise<string> {
   return hash.digest('hex');
 }
 
-async function listArchiveEntries(archive: string): Promise<Set<string>> {
-  const child = spawn('tar', ['--list', '--file=' + archive], { stdio: ['ignore', 'pipe', 'pipe'] });
+async function checkArchiveEntries(archive: string): Promise<void> {
+  const child = spawn('tar', ['--list', '--quoting-style=escape', '--file=' + archive], { stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, LC_ALL: 'C' } });
   const output: Buffer[] = [];
   const errors: Buffer[] = [];
   let size = 0;
@@ -2700,40 +3028,106 @@ async function listArchiveEntries(archive: string): Promise<Set<string>> {
   const code = await waitForChild(child);
   if (size > MAX_CONTEXT_INDEX_BYTES) {throw new ImageEngineError(413, 'Build context contains too many entries');}
   if (code !== 0) {throw new ImageEngineError(400, Buffer.concat(errors).toString('utf8').trim() || 'Build context is not a valid tar archive');}
-  const entries = new Set<string>();
-  for (const line of Buffer.concat(output, size).toString('utf8').split('\n')) {
-    if (!line) {continue;}
-    const name = safeContextName(line);
-    if (name) {entries.add(name);}
+  for (const line of Buffer.concat(output, size).toString('latin1').split('\n')) {
+    const name = unescapeTarName(line);
+    if (name.split('/').includes('..')) {throw new ImageEngineError(400, 'Build context contains an unsafe path: ' + name);}
   }
-  return entries;
 }
 
-export function dockerfileBuildWarnings(source: string, options: Readonly<Record<string, string>>): DockerfileWarning[] {
-  return dockerfileWarnings(source, parseDockerfile(source), options);
+export type DockerfileLintOptions = Pick<BuildImageOptions, 'buildArgs' | 'platform' | 'target'> & Readonly<{
+  /** The rules that the client wants to skip or to add. */
+  check?: string;
+  /** The names of stages and images that the client replaces with a build context. */
+  replaced?: (name: string) => boolean;
+  dockerignore: () => Promise<string>;
+  baseImage: (reference: string, platform: string) => Promise<LintBaseImage | undefined>;
+}>;
+type DockerfileCheck = Readonly<{ warnings: readonly DockerfileWarning[]; error?: unknown }>;
+
+/** Checks the stages that a build uses before it starts, as Docker does. */
+export function checkDockerfile(source: string, options: DockerfileLintOptions): Promise<DockerfileCheck> {
+  return checkInstructions(source, options, (instructions) => new Set(
+    planBuildStages(instructions, options, new Map()) ?? instructions));
 }
 
-export function dockerfileLint(source: string, filename: string, options: Readonly<Record<string, string>>): Readonly<Record<string, Buffer>> {
+/** Checks a Dockerfile for a client that does not want to build it. Without a target, that is every stage. */
+export async function dockerfileLint(source: string, filename: string, options: DockerfileLintOptions): Promise<Readonly<Record<string, Buffer>>> {
+  const { warnings, error } = options.target ? await checkDockerfile(source, options) : await checkInstructions(source, options, () => undefined);
+  return lintResult(source, filename, warnings, error);
+}
+
+async function checkInstructions(source: string, options: DockerfileLintOptions,
+  usedInstructions: (instructions: readonly DockerInstruction[]) => ReadonlySet<DockerInstruction> | undefined): Promise<DockerfileCheck> {
+  const warnings: DockerfileWarning[] = [];
   try {
-    const instructions = parseDockerfile(source);
-    const firstFrom = instructions.findIndex((instruction) => instruction.name === 'FROM');
-    if (firstFrom < 0 || instructions.slice(0, firstFrom).some((instruction) => instruction.name !== 'ARG')) {
-      throw new ImageEngineError(400, 'Dockerfile must contain a FROM instruction');
-    }
-    for (const instruction of instructions) {
-      if (instruction.name === 'FROM') {parseFrom(instruction.value, instruction.line);}
-    }
-    return lintDockerfile(source, instructions, filename, options);
-  } catch (error) {return dockerfileLintError(source, filename, error);}
+    const instructions = readInstructions(source, { dockerfile: '', buildkit: true });
+    checkFirstStage(instructions);
+    await dockerfileWarnings(lintSource(source, instructions, options), {
+      check: options.check, used: usedInstructions(instructions), baseImage: options.baseImage,
+      platform: parseRequestedPlatform(options.platform), arguments: new Map(Object.entries(options.buildArgs)),
+      defaults: predefinedArguments({ ...options, buildArgs: {} }, targetName(instructions, options.target)), ...(options.replaced ? { replaced: options.replaced } : {}),
+      ignored: async () => {
+        const patterns = parseIgnorePatterns(await options.dockerignore());
+        // With exceptions it is not certain that nothing of a directory is left.
+        return patterns.length && patterns.every(({ excluded }) => excluded) ? (path) => isIgnored(path, patterns) : undefined;
+      },
+    }, warnings);
+    if (warnings.length && failsOnWarnings(source, options.check)) {throw warningsError(warnings);}
+    return { warnings };
+  } catch (error) {return { warnings, error };}
+}
+
+function lintSource(text: string, instructions: readonly DockerInstruction[], options: StageOptions): LintSource<DockerInstruction> {
+  const expand = (word: string, environment: DockerfileEnvironment, isFile = false): string => expandWord(word, environment,
+    { ...(instructions[0]?.escape ? { escape: instructions[0].escape } : {}), ...(isFile ? { keepQuotes: true } : {}) });
+  return { text, instructions, expand, trace: traceVariables,
+    stage: (instruction) => parseFrom(instruction),
+    checkStages: () => {
+      checkStages(instructions, options);
+      checkTarget(instructions, options.target);
+    },
+    trigger: (value, { line, endLine }) => ({ ...parseInstruction(value, line), ...(endLine ? { endLine } : {}) }),
+    imageSources: (instruction) => (instruction.name === 'COPY' ? [parseCopyArguments(instruction).from]
+      : instruction.name === 'RUN' ? parseRunOptions(instruction).mounts.map(({ from }) => from) : [])
+      .filter((from): from is string => !!from && !from.includes('$') && !/^\d+$/.test(from)),
+    contextSources: (instruction, environment) => {
+      const { from, sources } = parseCopyArguments(instruction, environment);
+      return from ? [] : sources.filter((source) => !(instruction.heredocs?.length && isHeredocSource(source))
+        && !/^(?:https?|git|ssh):\/\/|^git@/i.test(source));
+    } };
+}
+
+/**
+ * Expands everything in an instruction that can hold variables. Yields the variables that it sets, an ARG with its raw default,
+ * so that a later argument of the same instruction can use an earlier one.
+ */
+function* traceVariables(instruction: DockerInstruction, expand: (word: string, isFile?: boolean) => string): Generator<readonly [string, string | undefined]> {
+  switch (instruction.name) {
+    case 'ENV': yield* parseAssignments(instruction).map(([name, value]) => [expand(name), expand(value)] as const); return;
+    case 'ARG': for (const { name, fallback } of parseArguments(instruction)) {yield [name, fallback];} return;
+    case 'LABEL': for (const pair of parseAssignments(instruction)) {pair.forEach((word) => expand(word));} return;
+    case 'USER':
+    case 'WORKDIR': expand(instruction.value); return;
+    case 'STOPSIGNAL': stopSignal(expand(instruction.value)); return;
+    case 'EXPOSE': exposedPortKeys(splitArguments(instruction.value).flatMap((word) => splitArguments(expand(word)))); return;
+    case 'VOLUME': volumePaths(instruction, expand); return;
+    case 'RUN': parseRunOptions(instruction, expand); return;
+    case 'COPY':
+    case 'ADD':
+      parseCopyArguments(instruction, expand);
+      for (const heredoc of instruction.heredocs ?? []) {if (heredoc.expand) {expand(heredoc.content, true);}}
+      return;
+    default:
+  }
 }
 
 export function dockerfileTargets(source: string): Readonly<Record<string, Buffer>> {
   const instructions = parseDockerfile(source);
   const lines = source.replace(/\r\n?/g, '\n').split('\n');
   const stages = instructions.filter((instruction) => instruction.name === 'FROM');
-  if (!stages.length) {throw new ImageEngineError(400, 'Dockerfile must contain a FROM instruction');}
+  if (!stages.length) {throw new DockerfileError(NO_STAGE);}
   const targets = stages.map((instruction, index) => {
-    const stage = parseFrom(instruction.value, instruction.line);
+    const stage = parseFrom(instruction);
     const comments: string[] = [];
     for (let line = instruction.line - 2; line >= 0; line -= 1) {
       const comment = /^\s*#\s?(.*)$/.exec(lines[line] ?? '');
@@ -2781,20 +3175,21 @@ export function dockerfileOutline(source: string, target: string | undefined,
   const references = (value: string): string[] => [...value.matchAll(/\$(?:\{)?([A-Za-z_][A-Za-z0-9_]*)/g)].map((match) => match[1]!);
   for (const instruction of instructions) {
     if (instruction.name === 'ARG') {
-      const [name, fallback] = splitAssignment(instruction.value);
-      if (!validEnvName(name)) {throw dockerfileError(instruction, 'ARG requires a valid variable name');}
       const environment = stage?.environment ?? globalValues;
-      const value = overrides[name] ?? (fallback === undefined ? environment.get(name) ?? globalValues.get(name) ?? '' : expandArgument(fallback, instruction, environment));
-      const comment = description(name, instruction.line);
-      const arg: Argument = { name, value, line: instruction.line, dependencies: references(fallback ?? ''),
-        ...(comment ? { description: comment } : {}) };
-      environment.set(name, value);
-      if (stage) {stage.args.push(arg);}
-      else {globals.set(name, arg);}
+      for (const { name, fallback } of parseArguments(instruction)) {
+        const value = overrides[name] ?? (fallback === undefined ? environment.get(name) ?? globalValues.get(name) ?? ''
+          : expandWord(fallback, environment));
+        const comment = description(name, instruction.line);
+        const arg: Argument = { name, value, line: instruction.line, dependencies: references(fallback ?? ''),
+          ...(comment ? { description: comment } : {}) };
+        environment.set(name, value);
+        if (stage) {stage.args.push(arg);}
+        else {globals.set(name, arg);}
+      }
       continue;
     }
     if (instruction.name === 'FROM') {
-      const parsed = parseFrom(expand(instruction.value, globalValues), instruction.line);
+      const parsed = parseFrom(instruction, globalValues);
       const base = stages.findIndex((entry) => entry.name === parsed.image);
       const comment = parsed.name ? description(parsed.name, instruction.line) : undefined;
       stage = { ...(parsed.name ? { name: parsed.name } : {}), ...(comment ? { description: comment } : {}),
@@ -2805,8 +3200,9 @@ export function dockerfileOutline(source: string, target: string | undefined,
     }
     if (!stage) {continue;}
     if (instruction.name === 'ENV') {
-      for (const [name, value] of parseAssignments(instruction.value, instruction, stage.environment)) {
-        stage.environment.set(name, value);
+      const environment = new Map(stage.environment);
+      for (const [name, value] of parseAssignments(instruction)) {
+        stage.environment.set(expandWord(name, environment), expandWord(value, environment));
       }
     }
     if (instruction.name === 'COPY' || instruction.name === 'ADD') {
@@ -2817,7 +3213,7 @@ export function dockerfileOutline(source: string, target: string | undefined,
       }
     }
     if (instruction.name === 'RUN' && instruction.value.trimStart().startsWith('--')) {
-      const run = parseRunOptions(expand(instruction.value, stage.environment), instruction);
+      const run = parseRunOptions(instruction, stage.environment);
       for (const mount of run.mounts) {
         if (mount.from) {
           const index = stages.findIndex((entry, position) => entry.name === mount.from || String(position) === mount.from);
@@ -2868,9 +3264,20 @@ export function dockerfileOutline(source: string, target: string | undefined,
     version: Buffer.from('1.0.0') };
 }
 
+const DOCKERFILE_INSTRUCTIONS: ReadonlySet<string> = new Set(['ADD', 'ARG', 'CMD', 'COPY', 'ENTRYPOINT', 'ENV', 'EXPOSE', 'FROM', 'HEALTHCHECK',
+  'LABEL', 'MAINTAINER', 'ONBUILD', 'RUN', 'SHELL', 'STOPSIGNAL', 'USER', 'VOLUME', 'WORKDIR']);
+const CHANGE_INSTRUCTIONS = new Set(['CMD', 'ENTRYPOINT', 'ENV', 'EXPOSE', 'HEALTHCHECK', 'LABEL', 'ONBUILD', 'STOPSIGNAL', 'USER', 'VOLUME', 'WORKDIR']);
+const JSON_INSTRUCTIONS: ReadonlySet<string> = new Set(['RUN', 'CMD', 'ENTRYPOINT', 'SHELL', 'VOLUME', 'COPY', 'ADD']);
+const COPY_FLAGS: ReadonlySet<string> = new Set(['--from', '--chown', '--chmod', '--exclude', '--parents', '--link', '--unpack', '--checksum']);
+/** The options of RUN --mount in which BuildKit replaces variables. */
+const BUILDKIT_HISTORY_COMMENT = 'buildkit.dockerfile.v0';
+
 function parseDockerfile(source: string): DockerInstruction[] {
-  const logical: Array<{ text: string; line: number; heredocs?: readonly DockerfileHeredoc[] }> = [];
+  const logical: Array<{ text: string; line: number; endLine: number; heredocs?: readonly DockerfileHeredoc[];
+    comments: readonly string[]; emptyContinuation?: number }> = [];
   let pending = '';
+  let comments: string[] = [];
+  let hasEmptyLine = false;
   let startLine = 1;
   const lines = source.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').split('\n');
   let escape = '\\';
@@ -2882,7 +3289,7 @@ function parseDockerfile(source: string): DockerInstruction[] {
     if (key === 'escape') {
       const value = directive[2];
       if (value !== '\\' && value !== '`') {
-        throw new ImageEngineError(400, 'Dockerfile escape parser directive must be \\ or `');
+        throw new DockerfileSyntaxError("invalid escape token '" + value + "' does not match ` or \\");
       }
       escape = value;
     } else if (key !== 'syntax' && key !== 'check') {
@@ -2891,21 +3298,35 @@ function parseDockerfile(source: string): DockerInstruction[] {
   }
   for (let index = firstInstructionLine; index < lines.length; index += 1) {
     const line = lines[index]!;
-    if (/^\s*#/.test(line)) {continue;}
+    if (/^\s*#/.test(line)) {
+      const comment = line.trim().slice(1).trim();
+      if (!pending && comment) {comments.push(comment);} else if (!pending) {comments = [];}
+      continue;
+    }
+    // Docker skips empty lines inside an instruction and warns about them. The comments above stay with the next instruction.
+    if (!line.trim()) {
+      if (pending) {hasEmptyLine = true;}
+      continue;
+    }
     if (!pending) {startLine = index + 1;}
-    const trimmed = line.replace(/\s+$/, '');
-    if (trimmed.endsWith(escape)) {
-      pending += trimmed.slice(0, -1) + ' ';
+    const trimmed = line.replace(/[ \t]+$/, '');
+    if (trimmed.endsWith(escape) && trimmed.at(-2) !== escape) {
+      pending += trimmed.slice(0, -1);
     } else {
       const text = pending + line;
+      const details = { comments, ...(hasEmptyLine ? { emptyContinuation: index + 1 } : {}) };
+      comments = [];
+      hasEmptyLine = false;
       const header = text.trim();
       const match = /^([A-Za-z]+)(?:\s+([\s\S]*))?$/.exec(header);
       const name = match?.[1]?.toUpperCase() ?? '';
-      const markers = match?.[2] ? parseDockerfileHeredocMarkers(name, match[2], escape) : [];
+      const markers = match?.[2] ? heredocMarkers(name, match[2]) : [];
       if (markers.length > 0) {
         const heredocs: DockerfileHeredoc[] = [];
+        let trigger = '';
         for (const marker of markers) {
           let content = '';
+          let source = '\n';
           let terminated = false;
           while (index + 1 < lines.length) {
             const bodyLine = lines[++index]!;
@@ -2915,115 +3336,102 @@ function parseDockerfile(source: string): DockerInstruction[] {
               break;
             }
             content += normalizedLine + '\n';
+            source += bodyLine + '\n';
           }
           if (!terminated) {
-            throw new ImageEngineError(400, 'Unterminated Dockerfile heredoc ' + marker.delimiter + ' at line ' + startLine);
+            throw locateError(new DockerfileSyntaxError('unterminated heredoc'), { start: startLine, end: lines.length });
           }
           heredocs.push({ ...marker, content });
+          trigger += source + marker.delimiter;
         }
-        logical.push({ text, line: startLine, heredocs });
+        // The image keeps the text of an ONBUILD instruction, with its documents.
+        logical.push(name === 'ONBUILD' ? { text: header + trigger, line: startLine, endLine: index + 1, ...details }
+          : { text, line: startLine, endLine: index + 1, heredocs, ...details });
       } else {
-        logical.push({ text, line: startLine });
+        logical.push({ text, line: startLine, endLine: index + 1, ...details });
       }
       pending = '';
     }
   }
-  if (pending) {logical.push({ text: pending, line: startLine });}
+  if (pending) {logical.push({ text: pending, line: startLine, endLine: lines.length, comments });}
   const instructions: DockerInstruction[] = [];
   for (const line of logical) {
     const trimmed = line.text.trim();
     if (!trimmed) {continue;}
-    const match = /^([A-Za-z]+)(?:\s+([\s\S]*))?$/.exec(trimmed);
-    if (!match?.[1]) {throw new ImageEngineError(400, 'Invalid Dockerfile instruction at line ' + line.line);}
-    const name = match[1].toUpperCase();
-    if (name === 'COMMENT') {continue;}
+    const [, name = '', value = ''] = /^(\S+)(?:\s+([\s\S]*))?$/.exec(trimmed) ?? [];
     instructions.push({
-      name,
-      value: match[2] ?? '',
+      name: name.toUpperCase(),
+      keyword: name,
+      value,
       line: line.line,
+      endLine: line.endLine,
+      ...(line.comments.length ? { comments: line.comments } : {}),
+      ...(line.emptyContinuation ? { emptyContinuation: line.emptyContinuation } : {}),
+      ...(escape !== '\\' ? { escape } : {}),
       ...(line.heredocs ? { heredocs: line.heredocs } : {}),
     });
   }
   return instructions;
 }
 
-function parseDockerfileHeredocMarkers(
-  instruction: string,
-  value: string,
-  escape: string,
-): Array<Omit<DockerfileHeredoc, 'content'>> {
-  if (!['RUN', 'COPY', 'ADD'].includes(instruction) || (instruction === 'RUN' && value.trimStart().startsWith('['))) {return [];}
-  const markers: Array<Omit<DockerfileHeredoc, 'content'>> = [];
-  let quote = '';
-  for (let index = 0; index < value.length; index += 1) {
-    const character = value[index]!;
-    if (quote) {
-      if (character === quote) {quote = '';}
-      else if (character === escape && quote !== "'") {index += 1;}
-      continue;
-    }
-    if (character === escape) {index += 1; continue;}
-    if (character === "'" || character === '"') {quote = character; continue;}
-    if (character !== '<' || value[index + 1] !== '<' || value[index + 2] === '<') {continue;}
-    let end = index + 2;
-    let stripTabs = false;
-    if (value[end] === '-') {stripTabs = true; end += 1;}
-    while (/\s/.test(value[end] ?? '') && end < value.length) {end += 1;}
-    const delimiterQuote = value[end] === "'" || value[end] === '"' ? value[end]! : '';
-    const start = delimiterQuote ? end + 1 : end;
-    end = start;
-    while (end < value.length && (delimiterQuote ? value[end] !== delimiterQuote : !/\s/.test(value[end]!))) {end += 1;}
-    const delimiter = value.slice(start, end);
-    if (!delimiter || delimiter.startsWith('<')) {continue;}
-    if (delimiterQuote) {
-      if (value[end] !== delimiterQuote) {continue;}
-      end += 1;
-    }
-    markers.push({ marker: value.slice(index, end), delimiter, stripTabs, expand: !delimiterQuote });
-    index = end - 1;
+/** The here-documents that an instruction begins. ONBUILD can begin those of the instruction that it keeps. */
+function heredocMarkers(instruction: string, value: string): readonly HeredocMarker[] {
+  if (!value.includes('<<')) {return [];}
+  if (instruction === 'ONBUILD') {
+    const [, trigger = '', rest = ''] = /^(\S+)\s+([\s\S]*)$/.exec(value) ?? [];
+    return trigger.toUpperCase() === 'ONBUILD' ? [] : heredocMarkers(trigger.toUpperCase(), rest);
   }
-  return markers;
+  if (!['RUN', 'COPY', 'ADD'].includes(instruction) || isJsonForm(splitFlags(value).rest)) {return [];}
+  return findHeredocMarkers(value);
+}
+
+function isJsonForm(value: string): boolean {
+  try {return parseJsonForm(value) !== undefined;}
+  catch {return true;}
 }
 
 function isHeredocSource(value: string): boolean {
-  return /^(?:\d+)?<<-?/.test(value);
+  return parseHeredocMarker(value) !== undefined;
 }
 
+/** Reads the instruction that ONBUILD keeps for later images. */
 function parseInstruction(value: string, line: number): DockerInstruction {
-  const match = /^([A-Za-z]+)(?:\s+([\s\S]*))?$/.exec(value.trim());
-  if (!match?.[1]) {throw new ImageEngineError(400, 'Invalid ONBUILD instruction at line ' + line);}
-  const name = match[1].toUpperCase();
+  const [instruction, ...others] = parseDockerfile(value);
+  if (!instruction || others.length > 0 || !/^[A-Z]+$/.test(instruction.name)) {throw new ImageEngineError(400, 'Invalid ONBUILD instruction at line ' + line);}
+  const { name, keyword, heredocs, escape } = instruction;
   if (name === 'FROM' || name === 'MAINTAINER' || name === 'ONBUILD') {throw new ImageEngineError(400, 'ONBUILD does not support ' + name + ' at line ' + line);}
-  return { name, value: match[2] ?? '', line };
+  return { name, keyword, value: instruction.value, line, ...(heredocs ? { heredocs } : {}), ...(escape ? { escape } : {}) };
 }
 
-function buildStageSources(instruction: DockerInstruction): string[] {
+function buildStageSources(instruction: DockerInstruction, environment?: DockerfileEnvironment): string[] {
   if (instruction.name === 'COPY' || instruction.name === 'ADD') {
-    const source = parseCopyArguments(instruction.value, instruction).from;
+    const source = parseCopyArguments(instruction, environment).from;
     return source ? [source] : [];
   }
   if (instruction.name === 'RUN') {
-    return parseRunOptions(instruction.value, instruction).mounts.flatMap((mount) => mount.from ? [mount.from] : []);
+    return parseRunOptions(instruction, environment).mounts.flatMap((mount) => mount.from ? [mount.from] : []);
   }
   return [];
 }
 
-function planBuildStages(instructions: readonly DockerInstruction[], suppliedArgs: ReadonlyMap<string, string>, target: string | undefined,
+type StageOptions = Pick<BuildImageOptions, 'buildArgs' | 'platform' | 'target'>;
+
+function planBuildStages(instructions: readonly DockerInstruction[], options: StageOptions,
   extraDependencies: ReadonlyMap<number, readonly string[]>): readonly DockerInstruction[] | undefined {
-  const globalArgs = new Map(suppliedArgs);
+  const { target } = options;
+  const globalArgs = predefinedArguments(options, targetName(instructions, target));
   const stages: Array<{ from: ParsedFrom; instruction: DockerInstruction; instructions: DockerInstruction[] }> = [];
   const names = new Map<string, number>();
   const circular = new ImageEngineError(400, 'Circular dependency detected in build stages');
   try {
     for (const instruction of instructions) {
       if (instruction.name === 'FROM') {
-        const from = parseFrom(expand(instruction.value, globalArgs), instruction.line);
+        const from = parseFrom(instruction, globalArgs);
         if (from.name && names.has(from.name)) {return undefined;}
         if (from.name) {names.set(from.name, stages.length);}
         stages.push({ from, instruction, instructions: [] });
       } else if (!stages.length && instruction.name === 'ARG') {
-        const [name, fallback] = splitAssignment(instruction.value);
-        if (!globalArgs.has(name) && fallback !== undefined) {globalArgs.set(name, expandArgument(fallback, instruction, globalArgs));}
+        declareGlobalArguments(instruction, globalArgs, options.buildArgs);
       } else {stages.at(-1)?.instructions.push(instruction);}
     }
     const selected = target ? names.get(target.toLowerCase()) ?? (/^\d+$/.test(target) ? Number(target) : -1) : stages.length - 1;
@@ -3042,12 +3450,10 @@ function planBuildStages(instructions: readonly DockerInstruction[], suppliedArg
         for (const instruction of stages[baseIndex]!.instructions) {
           if (instruction.name !== 'ONBUILD') {continue;}
           const trigger = parseInstruction(instruction.value, instruction.line);
-          if ((trigger.name === 'COPY' || trigger.name === 'ADD') && trigger.value.includes('$')) {continue;}
           dependencies.push(...buildStageSources(trigger).map((source) => ({ source })));
         }
       }
       for (const instruction of stage.instructions) {
-        if ((instruction.name === 'COPY' || instruction.name === 'ADD') && instruction.value.includes('$')) {continue;}
         dependencies.push(...buildStageSources(instruction).map((source) => ({ source })));
       }
       dependencies.push(...(extraDependencies.get(index) ?? []).map((source) => ({ source })));
@@ -3069,20 +3475,66 @@ function planBuildStages(instructions: readonly DockerInstruction[], suppliedArg
   } catch (error) {if (error === circular) {throw error;} return undefined;}
 }
 
-function parseFrom(value: string, line: number): ParsedFrom {
-  const words = parseWords(value, { name: 'FROM', value, line });
-  const filtered: string[] = [];
+function parseFrom(instruction: DockerInstruction, environment?: DockerfileEnvironment): ParsedFrom {
+  const { flags, rest } = splitFlags(instruction.value);
+  const expandOne = (word: string): string => environment ? expandWord(word, environment) : word;
   let platform: string | undefined;
-  for (const word of words) {
-    if (word.startsWith('--platform=')) {platform = word.slice('--platform='.length);}
-    else {filtered.push(word);}
+  for (const flag of flags) {
+    if (!flag.startsWith('--platform=')) {throw unknownFlag(instruction, flag, ['platform']);}
+    platform = flag.slice('--platform='.length);
+    if (environment) {platform = stagePlatform(platform, expandOne(platform), environment);}
   }
-  const asIndex = filtered.findIndex((word) => word.toUpperCase() === 'AS');
-  if (filtered.length < 1) {throw new ImageEngineError(400, 'FROM requires an image at line ' + line);}
-  const image = filtered[0]!;
-  const name = asIndex >= 0 ? filtered[asIndex + 1]?.toLowerCase() : undefined;
-  if (asIndex >= 0 && (!name || !/^[a-z0-9][a-z0-9_.-]*$/.test(name))) {throw new ImageEngineError(400, 'FROM AS requires a valid stage name at line ' + line);}
+  const words = splitArguments(rest);
+  if (words.length !== 1 && (words.length !== 3 || words[1]!.toLowerCase() !== 'as')) {
+    throw dockerfileError(instruction, 'FROM requires either one or three arguments');
+  }
+  const image = expandOne(words[0]!);
+  if (!image) {throw new DockerfileError('base name (' + words[0]! + ') should not be blank');}
+  const name = words[2]?.toLowerCase();
+  if (name !== undefined && !/^[a-z][a-z0-9-_.]*$/.test(name)) {
+    throw dockerfileError(instruction, 'invalid name for build stage: ' + JSON.stringify(words[2]) + ', name can\'t start with a number or contain symbols');
+  }
   return { image, ...(name ? { name } : {}), ...(platform ? { platform } : {}) };
+}
+
+function stagePlatform(text: string, value: string, environment: DockerfileEnvironment): string {
+  const [, variable = ''] = /\$\{?(\w+)/.exec(text) ?? [];
+  if (!value) {throw new DockerfileError(withSuggestion('empty platform value from expression ' + text, variable, environment.keys()));}
+  try {parseOciPlatform(value);}
+  catch (error) {throw new DockerfileError('failed to parse platform ' + text + ': ' + (error instanceof Error ? error.message : String(error)));}
+  return value;
+}
+
+/** Only ARG can stand before the first FROM. */
+function checkFirstStage(instructions: readonly DockerInstruction[]): void {
+  const misplaced = instructions.find((instruction) => instruction.name !== 'ARG');
+  if (misplaced?.name !== 'FROM') {throw locateError(new DockerfileError(NO_STAGE), linesOf(misplaced ?? instructions[0]!));}
+}
+
+/** Checks the names and platforms of all stages, as Docker does before it runs anything. */
+function checkStages(instructions: readonly DockerInstruction[], options: StageOptions): void {
+  const environment = predefinedArguments(options, targetName(instructions, options.target));
+  let inStage = false;
+  for (const instruction of instructions) {
+    try {
+      if (instruction.name === 'FROM') {
+        inStage = true;
+        parseFrom(instruction, environment);
+      } else if (!inStage) {declareGlobalArguments(instruction, environment, options.buildArgs);}
+    } catch (error) {throw locateError(error, linesOf(instruction));}
+  }
+  for (const instruction of instructions) {
+    const { from } = instruction.name === 'COPY' ? parseCopyArguments(instruction) : {};
+    if (from !== undefined && expandWord(from, new Map()) !== from) {
+      throw new DockerfileError('variable expansion is not supported for --from, define a new stage with FROM using ARG from global scope as a workaround');
+    }
+  }
+}
+
+function checkTarget(instructions: readonly DockerInstruction[], target: string | undefined): void {
+  const names = instructions.filter(({ name }) => name === 'FROM').map((instruction) => parseFrom(instruction).name ?? '');
+  if (!target || names.includes(target.toLowerCase()) || (/^\d+$/.test(target) && Number(target) < names.length)) {return;}
+  throw new DockerfileError(withSuggestion('target stage ' + JSON.stringify(target) + ' could not be found', target, names.filter(Boolean)));
 }
 
 function withDefaultImageTag(reference: string): string {
@@ -3091,304 +3543,73 @@ function withDefaultImageTag(reference: string): string {
   return parsed.digest !== undefined || parsed.tag !== undefined ? reference : parsed.familiarName + ':latest';
 }
 
-function parseRunCommand(value: string, shell: readonly string[], line: number): Readonly<{ entrypoint: readonly string[]; cmd: readonly string[] }> {
-  const trimmed = value.trim();
-  if (trimmed.startsWith('[')) {return { entrypoint: [], cmd: parseJsonArray(trimmed, { name: 'RUN', value, line }) };}
-  if (!trimmed) {throw new ImageEngineError(400, 'RUN requires a command at line ' + line);}
-  return { entrypoint: shell.slice(0, -1), cmd: [...shell.slice(-1), trimmed] };
+function parseRunCommand(value: string, shell: readonly string[]): Readonly<{ entrypoint: readonly string[]; cmd: readonly string[] }> {
+  const args = parseJsonForm(value);
+  if (args) {return { entrypoint: [], cmd: args };}
+  return { entrypoint: shell.slice(0, -1), cmd: [...shell.slice(-1), value] };
 }
 
-function runCommandWithHeredocs(command: string, heredocs: readonly DockerfileHeredoc[] | undefined, line: number): string {
-  if (!heredocs || heredocs.length === 0) {return command;}
-  if (heredocs.length === 1) {
-    const heredoc = heredocs[0]!;
-    const markerIndex = command.indexOf(heredoc.marker);
-    if (markerIndex >= 0 && (command.slice(0, markerIndex) + command.slice(markerIndex + heredoc.marker.length)).trim() === '') {
-      const shebang = /^#!\s*([^\n]+)(?:\n|$)/.exec(heredoc.content);
-      if (shebang?.[1]) {
-        const instruction = { name: 'RUN', value: command, line };
-        const interpreter = parseWords(shebang[1], instruction).map(shellQuote).join(' ');
-        const delimiter = shellQuote(heredoc.delimiter);
-        const content = heredoc.content.endsWith('\n') ? heredoc.content : heredoc.content + '\n';
-        return interpreter + ' <<' + delimiter + '\n' + content + heredoc.delimiter + '\n';
-      }
-      return heredoc.content.trim() ? heredoc.content : ':';
-    }
-  }
-  const bodies = heredocs.map((heredoc) => {
-    const content = heredoc.content.endsWith('\n') ? heredoc.content : heredoc.content + '\n';
-    return content + heredoc.delimiter + '\n';
-  }).join('');
-  return command + '\n' + bodies;
+/** A here-document that is the whole command and names its interpreter runs as a program. */
+function heredocScript(command: string, heredocs: readonly DockerfileHeredoc[] | undefined): Readonly<{ path: string; content: string }> | undefined {
+  const heredoc = onlyHeredoc(command, heredocs);
+  return heredoc?.content.startsWith('#!') ? { path: '/dev/pipes/' + heredoc.delimiter, content: heredoc.content } : undefined;
 }
 
-function shellQuote(value: string): string {
-  return "'" + value.replace(/'/g, "'\\''") + "'";
+function onlyHeredoc(command: string, heredocs: readonly DockerfileHeredoc[] | undefined): DockerfileHeredoc | undefined {
+  const heredoc = heredocs?.length === 1 ? heredocs[0] : undefined;
+  return heredoc && command.trim() === heredoc.marker.trim() ? heredoc : undefined;
 }
 
-function parseRunOptions(value: string, instruction: DockerInstruction): ParsedRunOptions {
-  let command = value.trimStart();
+function runCommandWithHeredocs(command: string, heredocs: readonly DockerfileHeredoc[] | undefined): string {
+  if (!heredocs || heredocs.length === 0) {return command.trim();}
+  const only = onlyHeredoc(command, heredocs);
+  if (only) {return only.content;}
+  return [command.trim(), ...heredocs.map((heredoc) => {
+    const content = heredoc.content && !heredoc.content.endsWith('\n') ? heredoc.content + '\n' : heredoc.content;
+    return content + heredoc.delimiter;
+  })].join('\n');
+}
+
+/** A relative mount target starts at the working directory of the stage. */
+function replaceVariables(word: string, values: WordValues, escape?: string): string {
+  return typeof values === 'function' ? values(word) : expandWord(word, values, { ...(escape ? { escape } : {}) });
+}
+
+function parseRunOptions(instruction: DockerInstruction, environment?: WordValues, directory?: unknown): ParsedRunOptions {
+  const { flags, rest } = splitFlags(instruction.value);
   let networkMode: string | undefined;
   const mounts: RunMount[] = [];
-  const targets = new Set<string>();
-  while (true) {
-    const leading = readLeadingRunOption(command);
-    if (!leading) {break;}
-    if (leading.token.startsWith('--network=')) {
-      networkMode = leading.token.slice('--network='.length);
+  for (const flag of flags) {
+    if (flag.startsWith('--network=')) {
+      networkMode = flag.slice('--network='.length);
       if (!['default', 'none', 'host'].includes(networkMode)) {
-        throw dockerfileError(instruction, 'RUN --network must be default, none, or host');
+        throw dockerfileError(instruction, 'invalid network mode: ' + JSON.stringify(networkMode));
       }
-    } else if (leading.token.startsWith('--mount=')) {
-      const mount = parseRunMount(leading.token.slice('--mount='.length), instruction);
-      if (mount.target && targets.has(mount.target)) {throw dockerfileError(instruction, 'RUN --mount target is repeated: ' + mount.target);}
-      if (mount.target) {targets.add(mount.target);}
+    } else if (flag.startsWith('--mount=')) {
+      checkMountSyntax(flag.slice('--mount='.length), instruction);
+      const mount = parseRunMount(flag.slice('--mount='.length), typeof directory === 'string' && directory ? directory : '/',
+        environment ? (word) => replaceVariables(word, environment) : undefined);
+      // A later mount hides an earlier one at the same place.
+      const hidden = mount.target ? mounts.findIndex(({ target }) => target === mount.target) : -1;
+      if (hidden >= 0) {mounts.splice(hidden, 1);}
       mounts.push(mount);
-    } else {
-      break;
-    }
-    command = leading.rest.trimStart();
+    } else {throw unknownFlag(instruction, flag, ['mount', 'network', 'security', 'device']);}
   }
-  return { command, ...(networkMode ? { networkMode } : {}), mounts };
+  return { command: rest, ...(networkMode ? { networkMode } : {}), mounts };
 }
 
-function readLeadingRunOption(value: string): Readonly<{ token: string; rest: string }> | undefined {
-  if (!value.startsWith('--')) {return undefined;}
-  let quote = '';
-  let escaped = false;
-  for (let index = 0; index < value.length; index += 1) {
-    const character = value[index]!;
-    if (escaped) {escaped = false; continue;}
-    if (character === '\\' && quote !== "'") {escaped = true; continue;}
-    if (quote) {
-      if (character === quote) {quote = '';}
-      continue;
-    }
-    if (character === '"' || character === "'") {quote = character; continue;}
-    if (/\s/.test(character)) {return { token: value.slice(0, index), rest: value.slice(index + 1) };}
-  }
-  return { token: value, rest: '' };
+/** Reports a mount that is not a line of comma-separated values as a mistake in the syntax of the Dockerfile. */
+function checkMountSyntax(value: string, instruction: DockerInstruction): void {
+  try {mountFields(value);}
+  catch (error) {throw error instanceof DockerfileError ? dockerfileError(instruction, error.message) : error;}
 }
 
-function parseRunMount(value: string, instruction: DockerInstruction): RunMount {
-  const values = new Map<string, string>();
-  const flags = new Set<string>();
-  for (const field of splitRunMountCsv(value, instruction)) {
-    const separator = field.indexOf('=');
-    const key = (separator < 0 ? field : field.slice(0, separator)).toLowerCase();
-    if (!key) {throw dockerfileError(instruction, 'RUN --mount contains an empty option');}
-    if (separator < 0) {
-      if (!['ro', 'readonly', 'rw', 'readwrite'].includes(key)) {
-        throw dockerfileError(instruction, 'RUN --mount option requires a value: ' + key);
-      }
-      if (flags.has(key)) {throw dockerfileError(instruction, 'RUN --mount option is repeated: ' + key);}
-      flags.add(key);
-      continue;
-    }
-    if (values.has(key) || flags.has(key)) {throw dockerfileError(instruction, 'RUN --mount option is repeated: ' + key);}
-    values.set(key, field.slice(separator + 1));
-  }
-  if ([...values.values()].some((item) => item.includes('\0'))) {
-    throw dockerfileError(instruction, 'RUN --mount option contains an invalid character');
-  }
-
-  const typeValue = (values.get('type') ?? 'bind').toLowerCase();
-  if (!['bind', 'cache', 'tmpfs', 'secret', 'ssh'].includes(typeValue)) {
-    throw dockerfileError(instruction, 'RUN --mount type is not supported: ' + typeValue);
-  }
-  const type = typeValue as RunMount['type'];
-  const aliases = new Map<string, string>();
-  for (const [canonical, names] of [
-    ['source', ['source', 'src']],
-    ['target', ['target', 'dst', 'destination']],
-  ] as const) {
-    const found = names.flatMap((name) => values.has(name) ? [name] : []);
-    if (found.length > 1) {throw dockerfileError(instruction, 'RUN --mount repeats ' + canonical);}
-    if (found[0]) {aliases.set(canonical, values.get(found[0])!);}
-  }
-  const allowed = type === 'bind'
-    ? new Set(['type', 'from', 'source', 'src', 'target', 'dst', 'destination', 'readonly', 'ro', 'rw', 'readwrite'])
-    : type === 'cache'
-      ? new Set(['type', 'from', 'source', 'src', 'target', 'dst', 'destination', 'readonly', 'ro', 'rw', 'readwrite', 'id', 'sharing', 'mode', 'uid', 'gid'])
-      : type === 'tmpfs'
-        ? new Set(['type', 'target', 'dst', 'destination', 'readonly', 'ro', 'rw', 'readwrite', 'size'])
-        : type === 'secret'
-          ? new Set(['type', 'id', 'source', 'src', 'target', 'dst', 'destination', 'readonly', 'ro', 'rw', 'readwrite', 'mode', 'uid', 'gid', 'required', 'env'])
-          : new Set(['type', 'id', 'target', 'dst', 'destination', 'readonly', 'ro', 'rw', 'readwrite', 'mode', 'uid', 'gid', 'required']);
-  for (const key of [...values.keys(), ...flags]) {
-    if (!allowed.has(key)) {throw dockerfileError(instruction, 'RUN --mount option is not supported for type ' + type + ': ' + key);}
-  }
-
-  const readOnlyValue = values.get('readonly') ?? values.get('ro');
-  const readWriteValue = values.get('readwrite') ?? values.get('rw');
-  if ((readOnlyValue !== undefined && (values.has('ro') && values.has('readonly')))
-    || (readWriteValue !== undefined && values.has('rw') && values.has('readwrite'))
-    || ((readOnlyValue !== undefined || flags.has('ro') || flags.has('readonly'))
-      && (readWriteValue !== undefined || flags.has('rw') || flags.has('readwrite')))) {
-    throw dockerfileError(instruction, 'RUN --mount cannot combine read-only and read-write options');
-  }
-  const readOnly = readOnlyValue !== undefined ? parseRunMountBoolean(readOnlyValue, instruction, 'readonly')
-    : readWriteValue !== undefined ? !parseRunMountBoolean(readWriteValue, instruction, 'readwrite')
-      : flags.has('ro') || flags.has('readonly') ? true
-        : flags.has('rw') || flags.has('readwrite') ? false
-          : type === 'bind' || type === 'secret' || type === 'ssh';
-
-  const targetValue = aliases.get('target') ?? '';
-  if (targetValue && (!targetValue.startsWith('/') || targetValue.split('/').includes('..'))) {
-    throw dockerfileError(instruction, 'RUN --mount target must be a safe absolute path');
-  }
-  let target = targetValue ? normalize(targetValue).replace(/\/+$/, '') || '/' : '';
-  if (!target && type !== 'secret' && type !== 'ssh') {throw dockerfileError(instruction, 'RUN --mount requires target=');}
-  const source = aliases.get('source');
-  const from = values.get('from');
-  if (values.has('from') && !from) {throw dockerfileError(instruction, 'RUN --mount from must not be empty');}
-  if (type === 'cache' && source !== undefined && !from) {
-    throw dockerfileError(instruction, 'RUN cache mount source requires from=');
-  }
-  if (type === 'secret' || type === 'ssh') {
-    if (!readOnly) {throw dockerfileError(instruction, 'RUN --mount type=' + type + ' is read-only');}
-    if (from) {throw dockerfileError(instruction, 'RUN --mount type=' + type + ' does not support from=');}
-    if (type === 'ssh' && source !== undefined) {throw dockerfileError(instruction, 'RUN SSH mount does not support source=');}
-    if (type === 'secret' && values.has('id') && source !== undefined) {throw dockerfileError(instruction, 'RUN --mount cannot combine id= and source=');}
-    const idValue = values.get('id') ?? source;
-    const env = values.get('env');
-    if (env !== undefined && !validEnvName(env)) {throw dockerfileError(instruction, 'RUN secret mount env must be a valid variable name');}
-    if (type === 'secret') {
-      const id = idValue || (target ? basename(target) : '');
-      if (!id) {throw dockerfileError(instruction, 'RUN secret mount requires id= when target= and env= are omitted');}
-      const required = parseRunMountBoolean(values.get('required') ?? 'false', instruction, 'required');
-      if (!target && !env) {target = '/run/secrets/' + id;}
-      const modeValue = values.get('mode');
-      const mode = modeValue === undefined ? undefined : parseRunMountMode(modeValue, instruction);
-      const uid = parseRunMountId(values.get('uid'), instruction, 'uid');
-      const gid = parseRunMountId(values.get('gid'), instruction, 'gid');
-      return {
-        type,
-        target,
-        readOnly,
-        id,
-        required,
-        ...(env !== undefined ? { env } : {}),
-        ...(mode !== undefined ? { mode } : {}),
-        ...(uid !== undefined ? { uid } : {}),
-        ...(gid !== undefined ? { gid } : {}),
-      };
-    }
-    const id = idValue || 'default';
-    const required = parseRunMountBoolean(values.get('required') ?? 'false', instruction, 'required');
-    const modeValue = values.get('mode');
-    const mode = modeValue === undefined ? undefined : parseRunMountMode(modeValue, instruction);
-    const uid = parseRunMountId(values.get('uid'), instruction, 'uid');
-    const gid = parseRunMountId(values.get('gid'), instruction, 'gid');
-    return {
-      type,
-      target,
-      readOnly,
-      id,
-      required,
-      ...(mode !== undefined ? { mode } : {}),
-      ...(uid !== undefined ? { uid } : {}),
-      ...(gid !== undefined ? { gid } : {}),
-    };
-  }
-  if (type === 'tmpfs') {
-    const sizeValue = values.get('size');
-    return {
-      type,
-      target,
-      readOnly,
-      ...(sizeValue !== undefined ? { size: parseRunMountSize(sizeValue, instruction) } : {}),
-    };
-  }
-  if (type === 'bind') {
-    return { type, target, readOnly, source: source || '.', ...(from ? { from } : {}) };
-  }
-
-  const id = values.get('id') || target;
-  const sharingValue = (values.get('sharing') ?? 'shared').toLowerCase();
-  if (!['shared', 'private', 'locked'].includes(sharingValue)) {
-    throw dockerfileError(instruction, 'RUN --mount sharing must be shared, private, or locked');
-  }
-  const modeValue = values.get('mode');
-  const mode = modeValue === undefined ? undefined : parseRunMountMode(modeValue, instruction);
-  const uid = parseRunMountId(values.get('uid'), instruction, 'uid');
-  const gid = parseRunMountId(values.get('gid'), instruction, 'gid');
-  return {
-    type,
-    target,
-    readOnly,
-    ...(source ? { source } : {}),
-    ...(from ? { from } : {}),
-    id,
-    sharing: sharingValue as NonNullable<RunMount['sharing']>,
-    ...(mode !== undefined ? { mode } : {}),
-    ...(uid !== undefined ? { uid } : {}),
-    ...(gid !== undefined ? { gid } : {}),
-  };
+function parseCommand(value: string, shell: readonly string[], buildkit: boolean): readonly string[] {
+  const command = value.trim();
+  return parseJsonForm(value) ?? [...shell, ...(command || buildkit ? [command] : [])];
 }
 
-function splitRunMountCsv(value: string, instruction: DockerInstruction): string[] {
-  const fields: string[] = [];
-  let current = '';
-  let quote = '';
-  let escaped = false;
-  for (const character of value) {
-    if (escaped) {current += character; escaped = false; continue;}
-    if (character === '\\' && quote !== "'") {escaped = true; continue;}
-    if (quote) {
-      if (character === quote) {quote = '';}
-      else {current += character;}
-      continue;
-    }
-    if (character === '"' || character === "'") {quote = character; continue;}
-    if (character === ',') {fields.push(current.trim()); current = ''; continue;}
-    current += character;
-  }
-  if (quote || escaped) {throw dockerfileError(instruction, 'RUN --mount contains an unterminated quoted value');}
-  fields.push(current.trim());
-  return fields.filter(Boolean);
-}
-
-function parseRunMountBoolean(value: string, instruction: DockerInstruction, option: string): boolean {
-  if (['true', '1'].includes(value.toLowerCase())) {return true;}
-  if (['false', '0'].includes(value.toLowerCase())) {return false;}
-  throw dockerfileError(instruction, 'RUN --mount ' + option + ' must be true or false');
-}
-
-function parseRunMountMode(value: string, instruction: DockerInstruction): number {
-  if (!/^0?[0-7]{3,4}$/.test(value)) {throw dockerfileError(instruction, 'RUN --mount mode must be an octal file mode');}
-  return Number.parseInt(value, 8);
-}
-
-function parseRunMountId(value: string | undefined, instruction: DockerInstruction, field: 'uid' | 'gid'): number | undefined {
-  if (value === undefined) {return undefined;}
-  if (!/^\d+$/.test(value)) {throw dockerfileError(instruction, 'RUN --mount ' + field + ' must be a numeric ID');}
-  const result = Number(value);
-  if (!Number.isSafeInteger(result) || result < 0 || result > 0xffff_ffff) {
-    throw dockerfileError(instruction, 'RUN --mount ' + field + ' must be an unsigned 32-bit integer');
-  }
-  return result;
-}
-
-function parseRunMountSize(value: string, instruction: DockerInstruction): number {
-  const match = /^(\d+)(b|k|kb|kib|m|mb|mib|g|gb|gib)?$/i.exec(value);
-  if (!match?.[1]) {throw dockerfileError(instruction, 'RUN --mount size must be a byte size');}
-  const suffix = match[2]?.toLowerCase();
-  const multiplier = suffix === 'k' || suffix === 'kb' || suffix === 'kib' ? 1024
-    : suffix === 'm' || suffix === 'mb' || suffix === 'mib' ? 1024 ** 2
-      : suffix === 'g' || suffix === 'gb' || suffix === 'gib' ? 1024 ** 3 : 1;
-  const size = Number(match[1]) * multiplier;
-  if (!Number.isSafeInteger(size) || size <= 0) {throw dockerfileError(instruction, 'RUN --mount size must be a positive safe byte size');}
-  return size;
-}
-
-function parseCommand(value: string, instruction: DockerInstruction, shell: readonly string[]): readonly string[] {
-  const trimmed = value.trim();
-  if (trimmed.startsWith('[')) {return parseJsonArray(trimmed, instruction);}
-  return [...shell.slice(0, -1), shell.at(-1) ?? '-c', trimmed];
-}
-
-function parseCopyArguments(value: string, instruction: DockerInstruction): Readonly<{
+function parseCopyArguments(instruction: DockerInstruction, environment?: WordValues): Readonly<{
   sources: readonly string[];
   destination: string;
   from?: string;
@@ -3400,7 +3621,8 @@ function parseCopyArguments(value: string, instruction: DockerInstruction): Read
   unpack?: boolean;
   checksum?: string;
 }> {
-  const words = value.trim().startsWith('[') ? parseJsonArray(value, instruction) : parseWords(value, instruction);
+  const { flags, rest } = splitFlags(instruction.value);
+  const expandOne = (word: string): string => environment ? replaceVariables(word, environment, instruction.escape) : word;
   let from: string | undefined;
   let mode: CopyMode | undefined;
   let owner: string | undefined;
@@ -3409,53 +3631,62 @@ function parseCopyArguments(value: string, instruction: DockerInstruction): Read
   let parents = false;
   let link = false;
   const excludes: string[] = [];
+  for (const flag of flags) {
+    const separator = flag.indexOf('=');
+    const name = separator < 0 ? flag : flag.slice(0, separator);
+    const value = separator < 0 ? undefined : flag.slice(separator + 1);
+    if (value === undefined && !['--link', '--parents', '--unpack', '--keep-git-dir'].includes(name)) {
+      if (COPY_FLAGS.has(name)) {throw dockerfileError(instruction, 'missing a value on flag: ' + name);}
+      throw unknownFlag(instruction, flag, [...COPY_FLAGS].map((item) => item.slice(2)));
+    }
+    if (name !== '--exclude' && flags.some((other) => other !== flag && other.split('=', 1)[0] === name)) {
+      throw dockerfileError(instruction, 'duplicate flag specified: ' + name);
+    }
+    const enabled = (): boolean => value === undefined || parseDockerfileBoolean(value, instruction, name);
+    switch (name) {
+      case '--from': from = value!; break;
+      case '--chown': owner = expandOne(value!); break;
+      case '--chmod': {
+        const text = expandOne(value!);
+        // Without an environment only the dependencies of the instruction matter.
+        if (!environment && text.includes('$')) {break;}
+        try {mode = parseCopyMode(text);}
+        catch {throw new DockerfileError('invalid chmod parameter: ' + JSON.stringify(text) + '. it should be octal string and between 0 and 07777, or a symbolic mode');}
+        break;
+      }
+      case '--exclude': excludes.push(expandOne(value!)); break;
+      case '--parents': parents = enabled(); break;
+      case '--link': link = enabled(); break;
+      case '--unpack':
+        if (instruction.name !== 'ADD') {throw unknownFlag(instruction, flag, []);}
+        unpack = enabled();
+        break;
+      case '--checksum': {
+        if (instruction.name !== 'ADD') {throw unknownFlag(instruction, flag, []);}
+        const text = expandOne(value!);
+        if (!environment && text.includes('$')) {break;}
+        checksum = text;
+        break;
+      }
+      default: throw unknownFlag(instruction, flag, [...COPY_FLAGS].map((item) => item.slice(2)));
+    }
+  }
   const operands: string[] = [];
+  const words = parseJsonForm(rest) ?? splitArguments(rest);
   for (let index = 0; index < words.length; index += 1) {
     let word = words[index]!;
     if ((word === '<<' || word === '<<-') && words[index + 1]) {word += words[++index]!;}
-    if (operands.length === 0 && word.startsWith('--')) {
-      if (word.startsWith('--from=')) {from = word.slice('--from='.length); continue;}
-      if (word.startsWith('--chown=')) {
-        owner = word.slice('--chown='.length);
-        if (!owner) {throw dockerfileError(instruction, 'COPY --chown requires a user or group');}
-        continue;
-      }
-      if (word.startsWith('--chmod=')) {
-        try {mode = parseCopyMode(word.slice('--chmod='.length));}
-        catch {throw dockerfileError(instruction, instruction.name + ' --chmod requires a valid mode');}
-        continue;
-      }
-      if (word.startsWith('--exclude=')) {
-        const pattern = word.slice('--exclude='.length);
-        if (!pattern) {throw dockerfileError(instruction, instruction.name + ' --exclude requires a path pattern');}
-        excludes.push(pattern);
-        continue;
-      }
-      if (word === '--parents' || word.startsWith('--parents=')) {
-        parents = word === '--parents' || parseDockerfileBoolean(word.slice('--parents='.length), instruction, '--parents');
-        continue;
-      }
-      if (word === '--link' || word.startsWith('--link=')) {
-        link = word === '--link' || parseDockerfileBoolean(word.slice('--link='.length), instruction, '--link');
-        continue;
-      }
-      if (word.startsWith('--unpack=')) {
-        if (instruction.name !== 'ADD') {throw dockerfileError(instruction, 'COPY does not support --unpack');}
-        unpack = parseDockerfileBoolean(word.slice('--unpack='.length), instruction, '--unpack');
-        continue;
-      }
-      if (word.startsWith('--checksum=')) {
-        if (instruction.name !== 'ADD' || !/^sha256:[a-f0-9]{64}$/.test(word.slice('--checksum='.length))) {
-          throw dockerfileError(instruction, 'ADD --checksum requires a sha256 digest');
-        }
-        checksum = word.slice('--checksum='.length);
-        continue;
-      }
-      throw dockerfileError(instruction, 'COPY flag is not supported: ' + word);
-    }
-    operands.push(word);
+    operands.push(instruction.heredocs?.length && isHeredocSource(word) ? word : expandOne(word));
   }
-  if (operands.length < 2) {throw dockerfileError(instruction, instruction.name + ' requires a source and destination');}
+  if (instruction.heredocs?.length && isHeredocSource(operands.at(-1) ?? '')) {
+    throw dockerfileError(instruction, instruction.name + ' cannot accept a heredoc as a destination');
+  }
+  if (operands.length < 2) {
+    throw dockerfileError(instruction, instruction.name + ' requires at least two arguments, but only one was provided. Destination could not be determined');
+  }
+  if (environment && checksum && (operands.length !== 2 || !isRemoteSource(instruction, operands[0]!))) {
+    throw new DockerfileError('checksum requires HTTP(S) or Git sources');
+  }
   return {
     sources: operands.slice(0, -1),
     destination: operands.at(-1)!,
@@ -3471,9 +3702,10 @@ function parseCopyArguments(value: string, instruction: DockerInstruction): Read
 }
 
 function parseDockerfileBoolean(value: string, instruction: DockerInstruction, option: string): boolean {
-  if (['true', '1'].includes(value.toLowerCase())) {return true;}
-  if (['false', '0'].includes(value.toLowerCase())) {return false;}
-  throw dockerfileError(instruction, instruction.name + ' ' + option + ' must be true or false');
+  if (!value) {throw dockerfileError(instruction, 'missing a value on flag: ' + option);}
+  if (value.toLowerCase() === 'true') {return true;}
+  if (value.toLowerCase() === 'false') {return false;}
+  throw dockerfileError(instruction, 'expecting boolean value for flag ' + option + ', not: ' + value);
 }
 
 function preserveCopySourcePath(sourcePattern: string, sourceRelativePath: string): string {
@@ -3520,105 +3752,282 @@ function copyPathPatternMatches(pattern: readonly string[], value: readonly stri
     && copyPathPatternMatches(pattern.slice(1), value.slice(1));
 }
 
-function parseAssignments(value: string, instruction: DockerInstruction, environment?: ReadonlyMap<string, string>): Array<[string, string]> {
-  const words = parseWords(value, instruction, environment);
-  if (words.length === 0) {throw dockerfileError(instruction, instruction.name + ' requires a value');}
-  if (words.some((word) => word.includes('='))) {
-    return words.map((word) => {
-      const separator = word.indexOf('=');
-      if (separator <= 0) {throw dockerfileError(instruction, 'Expected KEY=value form');}
-      return [word.slice(0, separator), word.slice(separator + 1)];
-    });
-  }
-  if (words.length < 2) {throw dockerfileError(instruction, instruction.name + ' requires a value');}
-  return [[words[0]!, words.slice(1).join(' ')]];
+function parseAssignments(instruction: DockerInstruction): Array<readonly [string, string]> {
+  const pairs = parseNameValues(instruction.name, instruction.value, instruction.escape);
+  if (!pairs.length) {throw dockerfileError(instruction, instruction.name + ' requires at least one argument');}
+  if (pairs.some(([name]) => !name)) {throw dockerfileError(instruction, instruction.name + ' names can not be blank');}
+  return pairs;
 }
 
-function splitAssignment(value: string): [string, string | undefined] {
-  const separator = value.indexOf('=');
-  return separator < 0 ? [value.trim(), undefined] : [value.slice(0, separator).trim(), value.slice(separator + 1)];
-}
-
-function parseJsonOrWords(value: string, instruction: DockerInstruction): readonly string[] {
-  const trimmed = value.trim();
-  return trimmed.startsWith('[') ? parseJsonArray(trimmed, instruction) : parseWords(trimmed, instruction);
-}
-
-function parseJsonArray(value: string, instruction: DockerInstruction): readonly string[] {
-  let parsed: unknown;
-  try {parsed = JSON.parse(value) as unknown;}
-  catch {throw dockerfileError(instruction, 'Expected a valid JSON array');}
-  if (!Array.isArray(parsed) || !parsed.every((item) => typeof item === 'string')) {throw dockerfileError(instruction, 'Expected a JSON array of strings');}
-  return parsed;
-}
-
-function expandArgument(value: string, instruction: DockerInstruction, environment: ReadonlyMap<string, string>): string {
-  return parseWords(value, instruction, environment, false)[0] ?? '';
-}
-
-function parseWords(value: string, instruction: DockerInstruction, environment?: ReadonlyMap<string, string>, split = true): string[] {
-  const words: string[] = [];
-  let current = '';
-  let pending = '';
-  let quote = '';
-  let escaped = false;
-  let started = false;
-  // Expand source text once. Literal characters and substituted values stay in their word.
-  const flush = () => {
-    current += environment && quote !== "'" ? expand(pending, environment) : pending;
-    pending = '';
-  };
-  for (const character of split ? value.trim() : value) {
-    if (escaped) {current += character; escaped = false; continue;}
-    if (split && !quote && /\s/.test(character)) {
-      flush();
-      if (current || (environment && started)) {words.push(current); current = ''; started = false;}
-      continue;
-    }
-    started = true;
-    if (character === '\\' && quote !== "'") {flush(); escaped = true; continue;}
-    if (quote ? character === quote : character === '"' || character === "'") {
-      flush();
-      quote = quote ? '' : character;
-      continue;
-    }
-    pending += character;
-  }
-  if (quote) {throw dockerfileError(instruction, 'Unterminated quoted value');}
-  flush();
-  if (escaped) {current += '\\';}
-  if (current || (environment && started)) {words.push(current);}
-  return words;
-}
-
-function expand(value: string, environment: ReadonlyMap<string, string>): string {
-  return value.replace(/\$([A-Za-z_][A-Za-z0-9_]*)|\$\{([A-Za-z_][A-Za-z0-9_]*)(?:(:-|:\+)([^}]*))?\}/g, (_match, shortName: string | undefined, longName: string | undefined, operator: string | undefined, fallback: string | undefined) => {
-    const name = shortName ?? longName ?? '';
-    const current = environment.get(name);
-    if (operator === ':-') {return current ? current : fallback ?? '';}
-    if (operator === ':+') {return current ? fallback ?? '' : '';}
-    return current ?? '';
+/** Reads the names and the raw default values of an ARG instruction. One instruction can declare several arguments. */
+function parseArguments(instruction: DockerInstruction): ReadonlyArray<Readonly<{ name: string; fallback?: string }>> {
+  const words = splitQuotedWords(instruction.value, instruction.escape);
+  if (!words.length) {throw dockerfileError(instruction, 'ARG requires at least one argument');}
+  return words.map((word) => {
+    const separator = word.indexOf('=');
+    const name = separator < 0 ? word : word.slice(0, separator);
+    if (!name) {throw dockerfileError(instruction, 'ARG names can not be blank');}
+    return { name, ...(separator < 0 ? {} : { fallback: word.slice(separator + 1) }) };
   });
 }
 
-function buildEnvironment(args: ReadonlyMap<string, string>, environment?: ReadonlyMap<string, string>): Map<string, string> {
-  return new Map([...args, ...(environment ?? new Map())]);
+/** Applies an ARG that stands before the first FROM. A value from the client wins over the default. */
+function declareGlobalArguments(instruction: DockerInstruction, globalArgs: Map<string, string>, supplied: Readonly<Record<string, string>>): void {
+  for (const { name, fallback } of parseArguments(instruction)) {
+    const value = buildArgument(supplied, name)
+      ?? (fallback === undefined ? undefined : expandWord(fallback, globalArgs, { ...(instruction.escape ? { escape: instruction.escape } : {}) }));
+    if (value !== undefined) {globalArgs.set(name, value);}
+  }
 }
 
-function writeEnvironment(stage: BuildStage): void {
+function stopSignal(value: string): string {
+  try {normalizeSignal(value);}
+  catch {throw new DockerfileError('invalid signal: ' + value);}
+  return value;
+}
+
+function parseShell(instruction: DockerInstruction): readonly string[] {
+  const shell = parseJsonForm(instruction.value);
+  if (!shell) {throw dockerfileError(instruction, 'SHELL requires the arguments to be in JSON form');}
+  if (!shell.length) {throw dockerfileError(instruction, 'SHELL requires at least one argument');}
+  return shell;
+}
+
+function parseHealthcheck(instruction: DockerInstruction): Record<string, unknown> {
+  try {return parseHealthcheckInstruction(instruction.value);}
+  catch (error) {throw dockerfileError(instruction, error instanceof Error ? error.message : String(error));}
+}
+
+/** The ports of an EXPOSE instruction. Docker sorts the words before it expands them, which shows in the image history. */
+function exposedPorts(instruction: DockerInstruction, environment: DockerfileEnvironment): readonly string[] {
+  const specifications = splitArguments(instruction.value).sort(compareText).flatMap((word) => expandWords(word, environment));
+  try {return exposedPortKeys(specifications);}
+  catch (error) {throw new DockerfileError(error instanceof Error ? error.message : String(error));}
+}
+
+function volumePaths(instruction: DockerInstruction, environment: WordValues): readonly string[] {
+  return (parseJsonForm(instruction.value) ?? splitArguments(instruction.value)).map((word) => {
+    const path = replaceVariables(word, environment).trim();
+    if (!path) {throw new DockerfileError('VOLUME specified can not be an empty string');}
+    return path;
+  });
+}
+
+function compareText(left: string, right: string): number {
+  return left < right ? -1 : left > right ? 1 : 0;
+}
+
+/**
+ * Reads a Dockerfile and checks what can be checked without running a step. Docker does this for the whole file first,
+ * so a mistake in the last line does not wait for the steps before it.
+ */
+function readInstructions(source: string, options: Pick<BuildImageOptions, 'buildkit' | 'dockerfile'>): readonly DockerInstruction[] {
+  let instructions: readonly DockerInstruction[];
+  let current: DockerInstruction | undefined;
+  try {
+    instructions = parseDockerfile(source);
+    for (const instruction of instructions) {
+      current = instruction;
+      if (['ENV', 'LABEL'].includes(instruction.name)) {parseNameValues(instruction.name, instruction.value, instruction.escape);}
+      else if (JSON_INSTRUCTIONS.has(instruction.name)) {parseJsonForm(splitFlags(instruction.value).rest);}
+    }
+  } catch (error) {
+    if (current) {locateError(error, linesOf(current));}
+    if (!(error instanceof DockerfileSyntaxError) || options.buildkit) {throw error;}
+    throw new DockerfileError('failed to parse ' + options.dockerfile + ': ' + error.message);
+  }
+  if (!source) {throw new DockerfileError('the Dockerfile ' + (options.buildkit ? '' : '(' + options.dockerfile + ') ') + 'cannot be empty');}
+  if (!instructions.length) {
+    throw locateError(new DockerfileError((options.buildkit ? '' : 'failed to parse ' + options.dockerfile + ': ') + 'file with no instructions'), { start: 1, end: 1 });
+  }
+  for (const instruction of instructions) {checkInstruction(instruction);}
+  return instructions;
+}
+
+function checkInstruction(instruction: DockerInstruction): void {
+  const { name, value } = instruction;
+  if (!DOCKERFILE_INSTRUCTIONS.has(name)) {throw unknownInstruction(instruction);}
+  const { flags, rest } = splitFlags(value);
+  if (flags.length && !['FROM', 'RUN', 'COPY', 'ADD', 'HEALTHCHECK', 'ONBUILD'].includes(name)) {throw unknownFlag(instruction, flags[0]!, []);}
+  switch (name) {
+    case 'ARG': parseArguments(instruction); return;
+    case 'ENV':
+    case 'LABEL': parseAssignments(instruction); return;
+    case 'FROM': parseFrom(instruction); return;
+    case 'COPY':
+    case 'ADD': parseCopyArguments(instruction); return;
+    case 'SHELL': parseShell(instruction); return;
+    case 'HEALTHCHECK': parseHealthcheck(instruction); return;
+    case 'EXPOSE':
+    case 'VOLUME':
+      if (!rest) {throw dockerfileError(instruction, name + ' requires at least one argument');}
+      if (name === 'VOLUME' && parseJsonForm(rest)?.some((path) => !path.trim())) {
+        throw dockerfileError(instruction, 'VOLUME specified can not be an empty string');
+      }
+      return;
+    case 'WORKDIR':
+    case 'USER':
+    case 'STOPSIGNAL':
+    case 'MAINTAINER':
+      if (!rest) {throw dockerfileError(instruction, name + ' requires exactly one argument');}
+      return;
+    case 'ONBUILD': {
+      const trigger = /^\S*/.exec(value)![0].toUpperCase();
+      if (!trigger) {throw dockerfileError(instruction, 'ONBUILD requires at least one argument');}
+      if (trigger === 'ONBUILD') {throw dockerfileError(instruction, "Chaining ONBUILD via `ONBUILD ONBUILD` isn't allowed");}
+      if (trigger === 'MAINTAINER' || trigger === 'FROM') {throw dockerfileError(instruction, trigger + " isn't allowed as an ONBUILD trigger");}
+      return;
+    }
+    default:
+  }
+}
+
+/**
+ * Applies the instructions of `docker commit --change` and `docker import --change`. They follow the rules of the classic
+ * builder, and only those that set the configuration are allowed.
+ */
+export function applyImageChanges(config: Record<string, unknown>, changes: string): void {
+  if (!changes) {return;}
+  const instructions = parseDockerfile(changes);
+  if (!instructions.length) {throw new DockerfileError('file with no instructions');}
+  for (const { name } of instructions) {
+    if (!CHANGE_INSTRUCTIONS.has(name)) {throw new DockerfileError(name + ' is not a valid change command');}
+  }
+  for (const instruction of instructions) {
+    try {checkInstruction(instruction);}
+    catch (error) {
+      // The lines of a list of changes mean nothing to the user.
+      throw new DockerfileError((error instanceof Error ? error.message : String(error)).replace(/^dockerfile parse error on line \d+: /, ''));
+    }
+  }
+  const shell = stringArray(config, 'Shell');
+  const stage: ConfiguredStage = { config, shell: shell.length ? shell : ['/bin/sh', '-c'], environment: environmentFromConfig(config),
+    buildArgs: new Map(), argsAfterEnvironment: new Set() };
+  for (const instruction of instructions) {applyConfiguration(stage, instruction, { labels: {} });}
+}
+
+/** The variables that an instruction of the stage sees. */
+function stageEnvironment(stage: ConfiguredStage): Map<string, string> {
+  const environment = new Map([...stage.buildArgs, ...stage.environment]);
+  for (const name of stage.argsAfterEnvironment) {
+    const value = stage.buildArgs.get(name);
+    if (value !== undefined) {environment.set(name, value);}
+  }
+  return environment;
+}
+
+function workingDirectory(stage: BuildStage, instruction: DockerInstruction): string {
+  return resolveContainerPath(stage, expandWord(instruction.value, stageEnvironment(stage),
+    { ...(instruction.escape ? { escape: instruction.escape } : {}) }));
+}
+
+/** Records what a later instruction needs to know, also when the result of this one came from the build cache. */
+function noteInstruction(stage: BuildStage, instruction: DockerInstruction, environment: DockerfileEnvironment): void {
+  if (instruction.name === 'CMD') {stage.commandIsSet = true;}
+  else if (instruction.name === 'MAINTAINER') {stage.author = instruction.value;}
+  else if (instruction.name === 'ENV') {
+    for (const [name] of parseAssignments(instruction)) {stage.argsAfterEnvironment.delete(expandWord(name, environment));}
+  }
+}
+
+/**
+ * The text that `docker history` shows for a step, in the words of the builder that the client asked for.
+ * Returns undefined for a step that BuildKit leaves out of the history.
+ */
+function describeInstruction(stage: BuildStage, instruction: DockerInstruction, environment: DockerfileEnvironment,
+  buildkit: boolean): string | undefined {
+  const { name, value } = instruction;
+  const expandOne = (word: string): string => expandWord(word, environment, { ...(instruction.escape ? { escape: instruction.escape } : {}) });
+  const pairs = (items: ReadonlyArray<readonly [string, string]>): string => items.map(([key, item]) => key + '=' + item).join(' ');
+  if (name === 'RUN') {
+    const { rest } = splitFlags(value);
+    const command = parseRunCommand(heredocScript(rest, instruction.heredocs)?.path ?? runCommandWithHeredocs(rest, instruction.heredocs), stage.shell);
+    const text = [...command.entrypoint, ...command.cmd].join(' ');
+    // BuildKit lists all arguments. The classic builder lists those that have a value and are not hidden by an ENV.
+    const names = buildkit ? [...stage.declaredArgs]
+      : [...stage.declaredArgs].filter((item) => stage.buildArgs.has(item) && !stage.environment.has(item)).sort(compareText);
+    const args = names.length ? '|' + names.length + ' ' + names.map((item) => item + '=' + (environment.get(item) ?? '')).join(' ') + ' ' : '';
+    return buildkit ? 'RUN ' + args + text + ' # buildkit' : args + text;
+  }
+  const text = ((): string | undefined => {
+    switch (name) {
+      case 'ARG':
+        return 'ARG ' + [...stage.writtenArgs ?? []].map(([item, current]) => item + (current === undefined ? '' : '=' + current)).join(' ');
+      case 'ENV':
+      case 'LABEL': return name + ' ' + pairs(parseAssignments(instruction).map(([key, item]) => [expandOne(key), expandOne(item)] as const));
+      case 'WORKDIR': return 'WORKDIR ' + String(stage.config.WorkingDir);
+      case 'USER':
+      case 'STOPSIGNAL': return name + ' ' + expandOne(value);
+      case 'EXPOSE':
+        return 'EXPOSE ' + (buildkit ? exposedPorts(instruction, environment)
+          : splitArguments(value).sort(compareText).flatMap((word) => expandWords(word, environment))).join(' ');
+      case 'VOLUME': return 'VOLUME [' + volumePaths(instruction, environment).join(' ') + ']';
+      case 'SHELL': return 'SHELL [' + stage.shell.join(' ') + ']';
+      case 'CMD':
+      case 'ENTRYPOINT': {
+        const command = stringArray(stage.config, name === 'CMD' ? 'Cmd' : 'Entrypoint');
+        return name + ' [' + command.map((item) => JSON.stringify(item)).join(' ') + ']';
+      }
+      case 'HEALTHCHECK': return 'HEALTHCHECK ' + (buildkit ? '' : '&') + describeHealthcheck(stage.config.Healthcheck);
+      case 'COPY':
+      case 'ADD': return describeCopy(instruction, environment, buildkit);
+      case 'ONBUILD': return buildkit ? undefined : 'ONBUILD ' + value;
+      default: return name + ' ' + value;
+    }
+  })();
+  if (text === undefined || buildkit) {return text;}
+  const separator = ['WORKDIR', 'COPY', 'ADD'].includes(name) ? ' ' : '  ';
+  return stage.shell.join(' ') + ' #(nop)' + separator + text + (name === 'COPY' || name === 'ADD' ? ' ' : '');
+}
+
+function describeCopy(instruction: DockerInstruction, environment: DockerfileEnvironment, buildkit: boolean): string {
+  const parsed = parseCopyArguments(instruction, environment);
+  const flag = (name: string): string | undefined => splitFlags(instruction.value).flags.find((item) => item.startsWith('--' + name + '='))
+    ?.slice(name.length + 3);
+  const mode = flag('chmod');
+  const heredocs = instruction.heredocs ?? [];
+  const files = parsed.sources.filter((source) => !heredocs.length || !isHeredocSource(source));
+  return [instruction.name, ...(parsed.parents ? ['--parents'] : []), ...(parsed.owner ? ['--chown=' + parsed.owner] : []),
+    ...(mode ? ['--chmod=' + expandWord(mode, environment)] : []), ...files, ...heredocs.map((heredoc) => '<<' + heredoc.delimiter),
+    ...(buildkit ? [] : ['in']), parsed.destination].join(' ') + (buildkit ? ' # buildkit' : '');
+}
+
+function describeHealthcheck(value: unknown): string {
+  const check = objectValue(value);
+  const duration = (name: string): string => formatDuration(Number(check[name] ?? 0));
+  return '{Test:[' + stringArray(check, 'Test').join(' ') + '] Interval:' + duration('Interval') + ' Timeout:' + duration('Timeout')
+    + ' StartPeriod:' + duration('StartPeriod') + ' StartInterval:' + duration('StartInterval') + ' Retries:' + Number(check.Retries ?? 0) + '}';
+}
+
+/** Writes nanoseconds as Go does, for example 1m30s. */
+function formatDuration(nanoseconds: number): string {
+  if (nanoseconds === 0) {return '0s';}
+  if (nanoseconds < 1e9) {
+    const [size, unit] = nanoseconds < 1e3 ? [1, 'ns'] : nanoseconds < 1e6 ? [1e3, '\u00b5s'] : [1e6, 'ms'];
+    return String(nanoseconds / Number(size)) + unit;
+  }
+  const seconds = nanoseconds / 1e9;
+  const hours = Math.floor(seconds / 3600);
+  const minutes = Math.floor(seconds % 3600 / 60);
+  const rest = Number((seconds % 60).toFixed(9));
+  return (hours ? hours + 'h' : '') + (hours || minutes ? minutes + 'm' : '') + rest + 's';
+}
+
+function setCommand(config: Record<string, unknown>, name: 'Cmd' | 'Entrypoint', command: readonly string[]): void {
+  if (command.length) {config[name] = command;} else {delete config[name];}
+}
+
+function writeEnvironment(stage: ConfiguredStage): void {
   stage.config.Env = [...stage.environment].map(([key, value]) => key + '=' + value);
 }
 
-function resolveContainerPath(stage: BuildStage, value: string): string {
+function resolveContainerPath(stage: Pick<BuildStage, 'config'>, value: string): string {
   const workdir = typeof stage.config.WorkingDir === 'string' ? stage.config.WorkingDir : '/';
   const fullPath = value.startsWith('/') ? value : workdir.replace(/\/$/, '') + '/' + value;
   const parts: string[] = [];
   for (const part of fullPath.split('/')) {
     if (!part || part === '.') {continue;}
-    if (part === '..') {
-      if (parts.length === 0) {throw new ImageEngineError(400, 'Dockerfile path escapes the image root: ' + value);}
-      parts.pop();
-    } else {parts.push(part);}
+    if (part === '..') {parts.pop();} else {parts.push(part);}
   }
   return '/' + parts.join('/');
 }
@@ -3626,17 +4035,6 @@ function resolveContainerPath(stage: BuildStage, value: string): string {
 function rootPath(root: string, containerPath: string): string {
   const destination = resolve(root, '.' + containerPath);
   if (destination !== root && !destination.startsWith(root + sep)) {throw new ImageEngineError(400, 'Dockerfile path escapes the image root: ' + containerPath);}
-  return destination;
-}
-
-async function resolveCopyDestination(root: string, containerPath: string, link: boolean): Promise<string> {
-  if (link) {
-    await ensureLinkedDirectory(root, dirname(containerPath));
-    return rootPath(root, containerPath);
-  }
-  rootPath(root, containerPath);
-  const destination = await resolveRootfsPath(root, containerPath);
-  await ensureSafeParents(root, dirname('/' + rootfsRelative(root, destination)));
   return destination;
 }
 
@@ -3649,6 +4047,35 @@ function sourcePath(root: string, value: string): string {
 
 async function ensureDirectory(rootfs: string, containerPath: string): Promise<void> {
   await ensureSafeParents(rootfs, '/' + rootfsRelative(rootfs, await resolveRootfsPath(rootfs, containerPath)));
+}
+
+/** BuildKit gives the directories that WORKDIR creates to the user of the stage. The classic builder leaves them to root. */
+async function createWorkingDirectory(rootfs: string, containerPath: string, owner?: Readonly<{ uid: number; gid: number }>): Promise<void> {
+  if (!owner || (owner.uid === 0 && owner.gid === 0)) {return ensureDirectory(rootfs, containerPath);}
+  const target = await resolveRootfsPath(rootfs, containerPath);
+  const created: string[] = [];
+  for (let current = target; current !== rootfs && !await lstatOrUndefined(current); current = dirname(current)) {created.push(current);}
+  await ensureDirectory(rootfs, containerPath);
+  if (created.length === 0) {return;}
+  if (rootlessOwnership()) {
+    const owners = await readOwnership(rootfs);
+    for (const path of created) {setOwnership(owners, rootfsRelative(rootfs, path), owner, true);}
+    await writeOwnership(rootfs, owners);
+  } else {
+    for (const path of created) {await chown(path, owner.uid, owner.gid);}
+  }
+}
+
+async function workingDirectoryOwner(rootfs: string, value: string): Promise<Readonly<{ uid: number; gid: number }>> {
+  const [user = '', group = ''] = value.split(':', 2);
+  const find = async (file: string, name: string): Promise<readonly string[] | undefined> =>
+    (await readRootfsFile(rootfs, '/etc/' + file) ?? '').split('\n').map((line) => line.split(':')).find(([entry]) => entry === name);
+  const numeric = /^\d+$/;
+  const account = numeric.test(user) ? undefined : await find('passwd', user);
+  const uid = numeric.test(user) ? Number(user) : Number(account?.[2] ?? 0);
+  const gid = numeric.test(group) ? Number(group) : group ? Number((await find('group', group))?.[2] ?? 0)
+    : numeric.test(user) ? uid : Number(account?.[3] ?? 0);
+  return { uid: Number.isSafeInteger(uid) ? uid : 0, gid: Number.isSafeInteger(gid) ? gid : 0 };
 }
 
 async function ensureLinkedDirectory(rootfs: string, containerPath: string): Promise<void> {
@@ -3671,25 +4098,14 @@ async function ensureSafeParents(rootfs: string, relativePath: string): Promise<
   for (const part of normalized.split(sep).filter(Boolean)) {
     current = join(current, part);
     const existing = await lstatOrUndefined(current);
-    if (existing && (!existing.isDirectory() || existing.isSymbolicLink())) {throw new ImageEngineError(400, 'Dockerfile path traverses a non-directory image entry');}
+    if (existing && (!existing.isDirectory() || existing.isSymbolicLink())) {throw new ImageEngineError(400, 'lstat /' + normalized + ': not a directory');}
     if (!existing) {await mkdir(current, { mode: 0o755 });}
   }
 }
 
-async function ensureNoSymlinkParents(root: string, path: string): Promise<void> {
-  const relativePath = relative(root, path);
-  if (relativePath.startsWith('..') || relativePath.split(sep).some((part) => part === '..')) {
-    throw new ImageEngineError(400, 'Dockerfile source escapes its root');
-  }
-  const parts = relativePath.split(sep).filter(Boolean).slice(0, -1);
-  let current = root;
-  for (const part of parts) {
-    current = join(current, part);
-    const info = await lstatOrUndefined(current);
-    if (info && (!info.isDirectory() || info.isSymbolicLink())) {
-      throw new ImageEngineError(400, 'Dockerfile source traverses a symlink or non-directory path');
-    }
-  }
+/** A link matches a pattern of COPY, but its target does not exist. */
+class MissingCopySource extends Error {
+  constructor(readonly path: string) {super('COPY source does not exist: ' + path);}
 }
 
 type ContextCopySource = Readonly<{ path: string; contextPath: string; requestedPath: string }>;
@@ -3705,6 +4121,7 @@ async function contextCopySources(context: BuildContext, source: string): Promis
     const path = await resolveRootfsPath(context.root, requestedPath);
     const contextPath = rootfsRelative(context.root, path);
     const info = await lstatOrUndefined(path);
+    if (!info && !throughLink) {throw new MissingCopySource(requestedPath);}
     if (!info || (throughLink && requestedPath === contextPath)) {continue;}
     if (!info.isDirectory() && isIgnored(contextPath, context.ignored)) {continue;}
     sources.push({ path, contextPath, requestedPath });
@@ -3713,9 +4130,8 @@ async function contextCopySources(context: BuildContext, source: string): Promis
 }
 
 async function expandContextPattern(root: string, source: string, ignored: readonly BuildIgnorePattern[]): Promise<string[]> {
-  const input = source.replace(/^\/+/, '');
-  if (input.split('/').some((part) => part === '..')) {throw new ImageEngineError(400, 'COPY source escapes the build context: ' + source);}
-  const pattern = normalize(input).replace(/^\.\//, '').replace(/\/+$/, '');
+  // The context is the root directory of its files, so `..` cannot lead out of it.
+  const pattern = normalize('/' + source).replace(/^\/+/, '').replace(/\/+$/, '');
   if (pattern === '' || pattern === '.') {return [root];}
   const candidates: Array<Readonly<{ path: string; contextPath: string; directory: boolean }>> = [];
   await walk(root, async (path, relativePath, directory) => {
@@ -3752,48 +4168,23 @@ async function expandContextPattern(root: string, source: string, ignored: reado
   return selected;
 }
 
-async function copyContextEntry(
-  source: string,
-  destination: string,
-  contextPath: string,
-  ignored: readonly BuildIgnorePattern[],
-  mode?: CopyMode,
-  owner?: Readonly<{ uid: number; gid: number }>,
-  excludes: readonly RegExp[] = [],
-  destinationRoot?: string,
-  link = false,
-  owners?: Ownership,
-  copyRelativePath = '',
-): Promise<boolean> {
-  destination = await resolveCopyFilesystemPath(destinationRoot, destination, link);
+/** Copies an entry of the context for a mount. Returns false when `.dockerignore` leaves nothing of it. */
+async function copyFromContext(context: BuildContext, source: string, root: string, path: string, signal: AbortSignal | undefined): Promise<boolean> {
+  const name = rootfsRelative(context.root, source);
   const info = await lstat(source);
-  if (link && destinationRoot && info.isDirectory()) {
-    await ensureLinkedDirectory(destinationRoot, '/' + relative(destinationRoot, destination).split(sep).join('/'));
-  }
-  const relativeSource = copyRelativePath || (info.isDirectory() ? '' : basename(source));
-  const excluded = (contextPath !== '' && isIgnored(contextPath, ignored)) || isCopyExcluded(relativeSource, excludes);
-  if (!info.isDirectory()) {
-    if (excluded) {return false;}
-    await copyEntry(source, destination, mode, owner, excludes, relativeSource, destinationRoot, link, owners);
-    return true;
-  }
+  const ignored = name !== '' && isIgnored(name, context.ignored);
+  if (ignored && !info.isDirectory()) {return false;}
+  await copyFiles({ source, sourceRoot: context.root, target: { root, path }, workDirectory: root, owner: { uid: 0, gid: 0 }, received: true,
+    includes: contextFilter(context, name), signal });
+  if (!info.isDirectory()) {return true;}
+  await chmod(path, name ? info.mode & 0o7777 : 0o755);
+  return !ignored || (await readdir(path)).length > 0;
+}
 
-  let includedChild = false;
-  for (const entry of await readdir(source)) {
-    const childPath = contextPath ? contextPath + '/' + entry : entry;
-    const childCopyPath = relativeSource ? relativeSource + '/' + entry : entry;
-    if (await copyContextEntry(join(source, entry), join(destination, entry), childPath, ignored, mode, owner, excludes, destinationRoot, link, owners, childCopyPath)) {
-      includedChild = true;
-    }
-  }
-  if (excluded && !includedChild) {return false;}
-  const directoryMode = applyCopyMode(mode, contextPath ? info.mode : 0o755, true);
-  await mkdir(destination, { recursive: true, mode: directoryMode });
-  await chmod(destination, directoryMode);
-  if (owner && (process.getuid?.() ?? 1) === 0) {await chown(destination, owner.uid, owner.gid);}
-  recordCopyOwner(owners, destinationRoot, destination, owner, true);
-  await utimes(destination, info.atime, info.mtime);
-  return true;
+/** Says which entries below a directory of the context can be copied, or nothing if that is true of all of them. */
+function contextFilter(context: BuildContext, directory: string, excluded?: (path: string) => boolean): ((path: string) => boolean) | undefined {
+  if (context.ignored.length === 0 && !excluded) {return undefined;}
+  return (path) => !excluded?.(path) && !isIgnored(directory ? directory + '/' + path : path, context.ignored);
 }
 
 /** Finds COPY sources in another stage or image. Links are followed inside that root filesystem. */
@@ -3817,8 +4208,14 @@ async function expandImagePattern(root: string, source: string): Promise<readonl
     }
   };
   await visit('');
-  return matches.sort((left, right) => left.localeCompare(right))
-    .map((path) => ({ path: join(base, path), relativePath: literal ? literal + '/' + path : path }));
+  const sources: Array<Readonly<{ path: string; relativePath: string }>> = [];
+  for (const match of matches.sort((left, right) => left.localeCompare(right))) {
+    const relativePath = literal ? literal + '/' + match : match;
+    const path = await resolveRootfsPath(root, relativePath);
+    if (!await lstatOrUndefined(path)) {throw new MissingCopySource(relativePath);}
+    sources.push({ path, relativePath });
+  }
+  return sources;
 }
 
 async function walk(root: string, visit: (path: string, relativePath: string, directory: boolean) => Promise<void>, current = ''): Promise<void> {
@@ -3839,122 +4236,52 @@ async function copyTree(source: string, destination: string, preserveOwnership =
   if (preserveOwnership) {await copyOwnership(source, destination);}
 }
 
-function recordCopyOwner(owners: Ownership | undefined, root: string | undefined, path: string,
-  owner: Readonly<{ uid: number; gid: number }> | undefined, directory = false): void {
-  if (!owners || !root) {return;}
-  setOwnership(owners, relative(root, path).split(sep).join('/'), owner ?? { uid: 0, gid: 0 }, directory);
-}
+const invalidUser = (): DockerfileError => new DockerfileError('failed to load cache key: invalid user index -1');
 
-async function copyEntry(
-  source: string,
-  destination: string,
-  mode?: CopyMode,
-  owner?: Readonly<{ uid: number; gid: number }>,
-  excludes: readonly RegExp[] = [],
-  relativeSourcePath = '',
-  destinationRoot?: string,
-  link = false,
-  owners?: Ownership,
-): Promise<void> {
-  if (relativeSourcePath && isCopyExcluded(relativeSourcePath, excludes)) {return;}
-  destination = await resolveCopyFilesystemPath(destinationRoot, destination, link);
-  const info = await lstat(source);
-  if (info.isDirectory()) {
-    const existing = await lstatOrUndefined(destination);
-    if (existing && (!existing.isDirectory() || existing.isSymbolicLink())) {await rm(destination, { recursive: true, force: true });}
-    const directoryMode = applyCopyMode(mode, info.mode, true);
-    await mkdir(destination, { recursive: true, mode: directoryMode });
-    for (const entry of await readdir(source)) {
-      const childPath = relativeSourcePath ? relativeSourcePath + '/' + entry : entry;
-      await copyEntry(join(source, entry), join(destination, entry), mode, owner, excludes, childPath, destinationRoot, link, owners);
-    }
-    await chmod(destination, directoryMode);
-    if (owner && (process.getuid?.() ?? 1) === 0) {await chown(destination, owner.uid, owner.gid);}
-    recordCopyOwner(owners, destinationRoot, destination, owner, true);
-    await utimes(destination, info.atime, info.mtime);
-    return;
-  }
-  await mkdir(dirname(destination), { recursive: true, mode: 0o755 });
-  const existing = await lstatOrUndefined(destination);
-  if (existing) {await rm(destination, { recursive: true, force: true });}
-  if (info.isSymbolicLink()) {
-    await symlink(await readlink(source), destination);
-    if (owner && (process.getuid?.() ?? 1) === 0) {await lchown(destination, owner.uid, owner.gid);}
-    recordCopyOwner(owners, destinationRoot, destination, owner);
-    return;
-  }
-  if (info.isFile()) {
-    await copyFile(source, destination);
-    await chmod(destination, applyCopyMode(mode, info.mode, false));
-    if (owner && (process.getuid?.() ?? 1) === 0) {await chown(destination, owner.uid, owner.gid);}
-    recordCopyOwner(owners, destinationRoot, destination, owner);
-    await utimes(destination, info.atime, info.mtime);
-  }
-}
-
-async function resolveCopyFilesystemPath(root: string | undefined, destination: string, link: boolean): Promise<string> {
-  if (!root) {return destination;}
-  const relativeDestination = relative(root, resolve(destination));
-  if (relativeDestination === '..' || relativeDestination.startsWith('..' + sep) || isAbsolute(relativeDestination)) {
-    throw new ImageEngineError(400, 'Dockerfile destination escapes the image root');
-  }
-  const containerPath = relativeDestination ? '/' + relativeDestination.split(sep).join('/') : '/';
-  return resolveCopyDestination(root, containerPath, link);
-}
-
-function isCopyExcluded(path: string, patterns: readonly RegExp[]): boolean {
-  if (patterns.length === 0) {return false;}
-  const components = path.replace(/\\/g, '/').replace(/^\/+/, '').split('/').filter(Boolean);
-  for (let index = 1; index <= components.length; index += 1) {
-    const parent = components.slice(0, index).join('/');
-    if (patterns.some((pattern) => pattern.test(parent))) {return true;}
-  }
-  return false;
-}
-
-async function resolveOwnership(rootfs: string, value: string, instruction: DockerInstruction): Promise<Readonly<{ uid: number; gid: number }>> {
+async function resolveOwnership(rootfs: string, value: string, buildkit: boolean): Promise<Readonly<{ uid: number; gid: number }>> {
   const [userValue, groupValue] = value.split(':', 2);
-  if (!userValue && !groupValue) {throw dockerfileError(instruction, 'COPY --chown requires a user or group');}
-  const passwd = await readFile(join(rootfs, 'etc', 'passwd'), 'utf8').catch(() => '');
-  const groups = await readFile(join(rootfs, 'etc', 'group'), 'utf8').catch(() => '');
+  const accounts = async (name: string): Promise<string | undefined> => readFile(await resolveRootfsPath(rootfs, '/etc/' + name), 'utf8').catch(() => undefined);
+  const [userFile, groupFile] = await Promise.all(['passwd', 'group'].map(accounts));
+  const passwd = userFile ?? '';
+  const groups = groupFile ?? '';
   const user = userValue && userValue !== 'root' && !/^\d+$/.test(userValue)
     ? passwd.split('\n').map((line) => line.split(':')).find((parts) => parts[0] === userValue) : undefined;
   const group = groupValue && groupValue !== 'root' && !/^\d+$/.test(groupValue)
     ? groups.split('\n').map((line) => line.split(':')).find((parts) => parts[0] === groupValue) : undefined;
-  const uid = userValue === 'root' ? 0 : userValue ? user ? Number(user[2]) : Number(userValue) : 0;
-  const gid = groupValue === 'root' ? 0 : groupValue ? group ? Number(group[2]) : Number(groupValue) : user ? Number(user[3]) : uid;
+  const id = (name: string, account: readonly string[] | undefined, kind: 'user' | 'group'): number => {
+    if (account) {return Number(account[2]);}
+    if (name === 'root') {return 0;}
+    if (/^\d+$/.test(name)) {return Number(name);}
+    // BuildKit takes a name that the image does not have for root, but needs a file with the names.
+    if (buildkit && (kind === 'user' ? userFile : groupFile) !== undefined) {return 0;}
+    if (buildkit) {throw invalidUser();}
+    const short = kind === 'user' ? 'uid' : 'gid';
+    throw new DockerfileError("unable to convert uid/gid chown string to host mapping: can't find " + short + ' for ' + kind + ' ' + name
+      + ': no such ' + kind + ': ' + name);
+  };
+  const uid = userValue || !buildkit ? id(userValue ?? '', user, 'user') : 0;
+  const gid = groupValue ? id(groupValue, group, 'group') : user ? Number(user[3]) : uid;
   if (!Number.isSafeInteger(uid) || uid < 0 || uid > 0xfffffffe
     || !Number.isSafeInteger(gid) || gid < 0 || gid > 0xfffffffe) {
-    throw dockerfileError(instruction, 'COPY --chown user and group must exist in the image or be numeric IDs');
+    throw buildkit ? invalidUser() : new DockerfileError('failed to copy files: lchown: invalid argument');
   }
   return { uid, gid };
 }
 
-async function chownEntry(path: string, owner: Readonly<{ uid: number; gid: number }>): Promise<void> {
-  const info = await lstat(path);
-  if (info.isSymbolicLink()) {await lchown(path, owner.uid, owner.gid);}
-  else {await chown(path, owner.uid, owner.gid);}
+/** Tells whether a file is a tar archive, compressed or not. Its name says nothing about that. */
+async function isArchive(path: string): Promise<boolean> {
+  const child = spawn('tar', ['--list', '--file=' + path], { stdio: ['ignore', 'pipe', 'ignore'] });
+  const closed = waitForChild(child);
+  let hasEntries = false;
+  child.stdout.once('data', () => {hasEntries = true; child.kill();});
+  await closed;
+  return hasEntries;
 }
 
-async function extractTarInto(source: string, destination: string, owner?: Readonly<{ uid: number; gid: number }>): Promise<void> {
-  const entries = await listArchiveEntries(source);
-  const rootful = (process.getuid?.() ?? 1) === 0;
-  const tar = spawn('tar', ['--extract', '--file=' + source, '--directory=' + destination,
-    rootful && !owner ? '--same-owner' : '--no-same-owner', '--numeric-owner', '--same-permissions', '--warning=no-unknown-keyword'], { stdio: ['ignore', 'ignore', 'pipe'] });
-  const errors: Buffer[] = [];
-  tar.stderr?.on('data', (chunk: Buffer) => errors.push(Buffer.from(chunk)));
-  const code = await waitForChild(tar);
-  if (code !== 0) {throw new ImageEngineError(400, Buffer.concat(errors).toString('utf8').trim() || 'ADD could not unpack archive ' + basename(source));}
-  if (rootful && owner) {
-    for (const entry of [...entries].sort((a, b) => b.length - a.length)) {
-      const path = join(destination, entry);
-      await ensureNoSymlinkParents(destination, path);
-      await chownEntry(path, owner);
-    }
-  }
+/** The patterns of a `.dockerignore` file in the form that BuildKit clients use to leave files out. */
+export function dockerignorePatterns(value: string): readonly string[] {
+  return parseIgnorePatterns(value).map(({ pattern, excluded }) => (excluded ? '' : '!') + pattern);
 }
-
-function isTarFile(value: string): boolean {return /\.(?:tar|tar\.gz|tgz|tar\.bz2|tbz2|tar\.xz|txz|tar\.zst|tzst)$/i.test(value);}
 
 function parseIgnorePatterns(value: string): BuildIgnorePattern[] {
   return value.replace(/^\uFEFF/, '').split('\n').flatMap((line, index) => {
@@ -3967,7 +4294,7 @@ function parseIgnorePatterns(value: string): BuildIgnorePattern[] {
       pattern = pattern.slice(1).trim();
       if (!pattern) {throw new ImageEngineError(400, 'Invalid .dockerignore exclusion pattern on line ' + (index + 1));}
     }
-    pattern = normalize(pattern).replace(/^\//, '');
+    pattern = posix.normalize(pattern).replace(/(?<=.)\/+$/, '').replace(/^\/(?=.)/, '');
     return [{ pattern, excluded, regex: globRegex(pattern) }];
   });
 }
@@ -3985,82 +4312,13 @@ function isIgnored(path: string, patterns: readonly BuildIgnorePattern[]): boole
   return ignored;
 }
 
-export function globRegex(pattern: string): RegExp {
-  let expression = '^';
-  for (let index = 0; index < pattern.length; index += 1) {
-    const character = pattern[index]!;
-    if (character === '*' && pattern[index + 1] === '*') {
-      index += 1;
-      if (pattern[index + 1] === '/') {index += 1; expression += '(?:.*/)?';}
-      else if (index + 1 === pattern.length) {expression += '.*';}
-      else {expression += '(?:.*/)?';}
-    } else if (character === '*') {expression += '[^/]*';}
-    else if (character === '?') {expression += '[^/]';}
-    else if (character === '[') {
-      const parsed = globCharacterClass(pattern, index);
-      expression += parsed.expression;
-      index = parsed.end;
-    } else if (character === '\\') {
-      const escaped = pattern[index + 1];
-      if (escaped === undefined) {throw new ImageEngineError(400, 'Invalid path pattern: ' + pattern);}
-      expression += escapeRegexLiteral(escaped);
-      index += 1;
-    } else {expression += escapeRegexLiteral(character);}
-  }
-  try {return new RegExp(expression + '$', 'u');}
-  catch {throw new ImageEngineError(400, 'Invalid path pattern: ' + pattern);}
-}
-
-function globCharacterClass(pattern: string, start: number): Readonly<{ expression: string; end: number }> {
-  let index = start + 1;
-  const negated = pattern[index] === '^';
-  if (negated) {index += 1;}
-  let contents = '';
-  let members = 0;
-  while (index < pattern.length && pattern[index] !== ']') {
-    const lower = readGlobClassRune(pattern, index);
-    index = lower.end;
-    if (pattern[index] === '-' && pattern[index + 1] !== undefined && pattern[index + 1] !== ']') {
-      const upper = readGlobClassRune(pattern, index + 1);
-      contents += escapeRegexClassRune(lower.value, true) + '-' + escapeRegexClassRune(upper.value, true);
-      index = upper.end;
-    } else {
-      contents += escapeRegexClassRune(lower.value);
-    }
-    members += 1;
-  }
-  if (members === 0 || pattern[index] !== ']') {throw new ImageEngineError(400, 'Invalid path pattern: ' + pattern);}
-  return { expression: '(?!/)[' + (negated ? '^' : '') + contents + ']', end: index };
-}
-
-function readGlobClassRune(pattern: string, start: number): Readonly<{ value: string; end: number }> {
-  let index = start;
-  const escaped = pattern[index] === '\\';
-  if (escaped) {index += 1;}
-  const value = pattern[index];
-  if (value === undefined || (!escaped && (value === '-' || value === ']'))) {
-    throw new ImageEngineError(400, 'Invalid path pattern: ' + pattern);
-  }
-  return { value, end: index + 1 };
-}
-
-function escapeRegexLiteral(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
-function escapeRegexClassRune(value: string, rangeEndpoint = false): string {
-  let escaped = '';
-  for (const character of value) {
-    escaped += ['\\', ']', '[', '^', ...(rangeEndpoint ? [] : ['-'])].includes(character) ? '\\' + character : character;
-  }
-  return escaped;
-}
-
-function contextPath(root: string, value: string): string {
-  const name = safeContextName(value);
-  const path = resolve(root, name);
-  if (path !== root && !path.startsWith(root + sep)) {throw new ImageEngineError(400, 'Dockerfile path escapes the build context');}
-  return path;
+/** Reads a file of a build context. Links lead to other files of the context, never to files of the host. */
+async function readContextFile(root: string, name: string): Promise<string> {
+  const path = await resolveRootfsPath(root, name);
+  const info = await lstat(path);
+  // Reading a directory says so itself. Reading a pipe would never end.
+  if (!info.isFile() && !info.isDirectory()) {throw new ImageEngineError(400, 'failed to read ' + name + ': not a regular file');}
+  return readFile(path, 'utf8');
 }
 
 function safeContextName(value: string): string {
@@ -4071,13 +4329,7 @@ function safeContextName(value: string): string {
 }
 
 function parseRequestedPlatform(value?: string): OciPlatform {
-  if (!value) {return { os: 'linux', architecture: nativeBuildArchitecture() };}
-  const parts = value.split('/');
-  const [os = 'linux', architecture = nativeBuildArchitecture(), variant] = parts;
-  if (parts.length < 2 || parts.length > 3 || parts.some((part) => !/^[a-z0-9_.-]+$/i.test(part))) {
-    throw new ImageEngineError(400, 'Invalid build platform: ' + value);
-  }
-  return normalizeOciPlatform({ os, architecture, ...(variant ? { variant } : {}) });
+  return value ? normalizeOciPlatform(parseOciPlatform(value)) : { os: 'linux', architecture: nativeBuildArchitecture() };
 }
 
 async function resolveBuildRegistryAuth(options: BuildImageOptions, image: string): Promise<RegistryAuth | undefined> {
@@ -4103,10 +4355,24 @@ function stringArray(value: Readonly<Record<string, unknown>>, key: string): str
   return Array.isArray(result) ? result.filter((entry): entry is string => typeof entry === 'string') : [];
 }
 
-function validEnvName(value: string): boolean {return /^[A-Za-z_][A-Za-z0-9_]*$/.test(value);}
-
 function dockerfileError(instruction: DockerInstruction, message: string): ImageEngineError {
-  return new ImageEngineError(400, message + ' (line ' + instruction.line + ')');
+  return locateError(new DockerfileError('dockerfile parse error on line ' + instruction.line + ': ' + message), linesOf(instruction));
+}
+
+function linesOf(instruction: DockerInstruction): DockerfileLines {
+  return { start: instruction.line, end: instruction.endLine ?? instruction.line };
+}
+
+function unknownFlag(instruction: DockerInstruction, flag: string, known: readonly string[]): ImageEngineError {
+  const name = flag.split('=', 1)[0]!;
+  return dockerfileError(instruction, withSuggestion('unknown flag: ' + name, name.slice(2), known));
+}
+
+function unknownInstruction(instruction: DockerInstruction): ImageEngineError {
+  const { keyword } = instruction;
+  const match = closestName(keyword.toUpperCase(), DOCKERFILE_INSTRUCTIONS);
+  return dockerfileError(instruction, 'unknown instruction: ' + keyword
+    + (match ? ' (did you mean ' + (keyword === keyword.toLowerCase() ? match.toLowerCase() : match) + '?)' : ''));
 }
 
 function waitForChild(child: ReturnType<typeof spawn>): Promise<number> {
@@ -4123,8 +4389,6 @@ async function runSimpleCommand(command: string, args: readonly string[]): Promi
   const code = await waitForChild(child);
   if (code !== 0) {throw new ImageEngineError(500, Buffer.concat(errors).toString('utf8').trim() || command + ' failed');}
 }
-
-function digest(bytes: Uint8Array): string {return 'sha256:' + createHash('sha256').update(bytes).digest('hex');}
 
 function abortError(): Error {return new DOMException('The operation was aborted', 'AbortError');}
 

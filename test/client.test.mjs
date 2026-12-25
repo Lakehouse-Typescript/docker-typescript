@@ -6,9 +6,9 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import test from 'node:test';
 
-import { generate } from 'selfsigned';
 import { DockerApiError, DockerClient } from 'docker-typescript';
 import { DockerClient as DockerClientSubpath } from 'docker-typescript/client';
+import { localhostCertificate } from './fixtures/certificates.mjs';
 
 assert.equal(DockerClientSubpath, DockerClient);
 
@@ -178,15 +178,7 @@ test('typed Docker client waits longer than its request timeout for container pr
 });
 
 test('typed Docker client connects with mutual TLS', async (t) => {
-  const { cert, private: key } = await generate([{ name: 'commonName', value: 'localhost' }], {
-    keyType: 'ec', curve: 'P-256', algorithm: 'sha256',
-    extensions: [
-      { name: 'basicConstraints', cA: true },
-      { name: 'keyUsage', digitalSignature: true, keyCertSign: true },
-      { name: 'extKeyUsage', serverAuth: true, clientAuth: true },
-      { name: 'subjectAltName', altNames: [{ type: 7, ip: '127.0.0.1' }] },
-    ],
-  });
+  const { cert, private: key } = await localhostCertificate();
   const server = createTlsServer({ ca: cert, cert, key, requestCert: true, rejectUnauthorized: true }, (request, response) => {
     if (request.url.includes('/wait')) {setTimeout(() => sendJson(response, 200, { StatusCode: 0 }), 1500);}
     else {sendJson(response, 200, { ApiVersion: '1.57' });}

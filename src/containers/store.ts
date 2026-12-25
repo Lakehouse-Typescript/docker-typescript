@@ -43,6 +43,11 @@ export class ContainerStore {
     return structuredClone((await this.containerView()).sorted);
   }
 
+  /** The images that containers were created from. The records are shared, so callers must not change them. */
+  async images(): Promise<readonly NonNullable<StoredContainer['imageSnapshot']>[]> {
+    return (await this.containerView()).sorted.flatMap((container) => container.imageSnapshot ? [container.imageSnapshot] : []);
+  }
+
   async listActive(include: readonly string[] = []): Promise<readonly StoredContainer[]> {
     const ids = new Set(include);
     const records = (await this.records.records()).values();
@@ -56,12 +61,15 @@ export class ContainerStore {
       || network.secondaryEndpoints?.some((endpoint) => endpoint.networkId === networkId)));
   }
 
-  async imageUsageCounts(): Promise<ReadonlyMap<string, number>> {
-    const counts = new Map<string, number>();
+  /** The containers of each image. */
+  async idsByImage(): Promise<ReadonlyMap<string, readonly string[]>> {
+    const ids = new Map<string, string[]>();
     for (const container of (await this.containerView()).sorted) {
-      counts.set(container.imageId, (counts.get(container.imageId) ?? 0) + 1);
+      if (container.hidden) {continue;}
+      const others = ids.get(container.imageId);
+      if (others) {others.push(container.id);} else {ids.set(container.imageId, [container.id]);}
     }
-    return counts;
+    return ids;
   }
 
   async get(reference: string): Promise<StoredContainer> {
@@ -74,14 +82,12 @@ export class ContainerStore {
     const names = view.names.get(normalized) ?? [];
     const matches = new Set(names.length ? names : reference.startsWith('/') ? [] : ids);
     if (matches.size === 1) {return structuredClone(matches.values().next().value!);}
-    if (matches.size > 1) {throw new ImageEngineError(409, 'Container identifier is ambiguous: ' + reference);}
+    if (matches.size > 1) {throw new ImageEngineError(400, 'multiple IDs found with provided prefix: ' + normalized);}
     throw new ImageEngineError(404, 'No such container: ' + reference);
   }
 
   async ensureNameAvailable(name: string): Promise<void> {
-    if (!containerNamePattern.test(name)) {
-      throw new ImageEngineError(400, 'Invalid container name: ' + name);
-    }
+    validateContainerName(name);
     const normalized = name.replace(/^\//, '');
     const owner = (await this.containerView()).names.get(normalized)?.[0];
     if (owner) {throw nameConflict(normalized, owner.id);}
@@ -147,7 +153,7 @@ export class ContainerStore {
   }
 
   async rename(reference: string, name: string): Promise<StoredContainer> {
-    if (!containerNamePattern.test(name)) {throw new ImageEngineError(400, 'Invalid container name: ' + name);}
+    validateContainerName(name);
     const normalized = name.replace(/^\//, '');
     return this.withWriteLock(async () => {
       const current = await this.get(reference);
@@ -285,4 +291,10 @@ async function syncDirectory(path: string): Promise<void> {
 function nameConflict(name: string, ownerId: string): ImageEngineError {
   return new ImageEngineError(409, 'Conflict. The container name "/' + name + '" is already in use by container "' + ownerId
     + '". You have to remove (or rename) that container to be able to reuse that name.');
+}
+
+function validateContainerName(name: string): void {
+  if (containerNamePattern.test(name)) {return;}
+  throw new ImageEngineError(400, 'invalid container name (' + name + '): ' + (/^\/?[a-zA-Z0-9]?$/.test(name)
+    ? 'name must be at least 2 characters' : 'only [a-zA-Z0-9][a-zA-Z0-9_.-] are allowed'));
 }

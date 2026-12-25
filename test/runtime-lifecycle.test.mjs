@@ -4,10 +4,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
-import { readLogBatch } from '../dist/containers/log-storage.js';
 import { isKillSignal, normalizeSignal, RuncRuntime } from '../dist/containers/runtime.js';
 import { ContainerStore } from '../dist/containers/store.js';
 import { initialContainerState } from '../dist/containers/types.js';
+import { readLogBatch } from './fixtures/log-batch.mjs';
 
 test('Runtime lifecycle tracks a supervised process and resource updates', { timeout: 30000 }, async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'docker-ts-runtime-lifecycle-'));
@@ -25,6 +25,7 @@ const save = (state) => fs.writeFileSync(statePath, JSON.stringify(state));
 switch (operation) {
   case 'run': {
     const pidPath = args[args.indexOf('--pid-file') + 1];
+    fs.mkdirSync(root + '/runc/fixture', { recursive: true });
     save({ status: 'running', pid: process.pid });
     fs.writeFileSync(pidPath, String(process.pid));
     process.stdout.write('ready\\n');
@@ -33,7 +34,7 @@ switch (operation) {
     break;
   }
   case 'state': process.stdout.write(JSON.stringify(read())); break;
-  case 'delete': fs.rmSync(statePath, { force: true }); break;
+  case 'delete': fs.rmSync(statePath, { force: true }); fs.rmSync(root + '/runc/fixture', { recursive: true, force: true }); break;
   case 'pause': save({ ...read(), status: 'paused' }); break;
   case 'resume': save({ ...read(), status: 'running' }); break;
   case 'kill': {
@@ -60,7 +61,7 @@ switch (operation) {
   await store.create(container);
   const events = [];
   const runtime = new RuncRuntime(store, { binary, cdiSpecDirs: [] }, async (id) => events.push(['exit', id]),
-    async (id, automatic) => events.push(['start', id, automatic]), (current, signal) => events.push(['signal', current.id, signal]));
+    async (id) => events.push(['start', id]), (current, signal) => events.push(['signal', current.id, signal]));
   t.after(async () => {
     const current = await store.get(container.id).catch(() => undefined);
     if (current?.state.running) {await runtime.stop(current, 'SIGKILL', 0).catch(() => undefined);}
@@ -78,7 +79,7 @@ switch (operation) {
   assert.equal((await runtime.refreshState(container.id)).state.status, 'paused');
   current = await runtime.resume(current);
   assert.equal(current.state.paused, false);
-  await assert.rejects(runtime.resume(current), { statusCode: 409 });
+  await assert.rejects(runtime.resume(current), { statusCode: 500 });
   await runtime.updateResources(current, { Memory: 1048576 }, ['Memory']);
   assert.equal(JSON.parse(await readFile(updates, 'utf8')).memory.limit, 1048576);
   await runtime.signal(current, 'SIGTERM');
@@ -92,7 +93,7 @@ switch (operation) {
   current = await runtime.stop(current, 'SIGTERM', 2);
   assert.equal(current.state.manuallyStopped, true);
   assert.equal(current.state.running, false);
-  assert.deepEqual(events.filter(([name]) => name === 'start'), [['start', 'fixture', false], ['start', 'fixture', false]]);
+  assert.deepEqual(events.filter(([name]) => name === 'start'), [['start', 'fixture'], ['start', 'fixture']]);
   assert.equal(events.filter(([name]) => name === 'exit').length, 2);
   await runtime.remove(current);
   await assert.rejects(readFile(statePath), { code: 'ENOENT' });

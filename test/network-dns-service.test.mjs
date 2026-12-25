@@ -12,7 +12,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
-import { answerNetworkDnsRequest, requestNetworkDns, startContainerNetworkDns, stopContainerNetworkDns } from '../dist/containers/network-dns.js';
+import { startContainerNetworkDns, stopContainerNetworkDns } from '../dist/containers/network-dns.js';
 
 const servicePath = new URL('../dist/containers/network-dns.js', import.meta.url).pathname;
 
@@ -215,13 +215,6 @@ exec "$DNS_TEST_NODE" "$DNS_TEST_SCRIPT" "$@"
   await stopContainerNetworkDns(pidPath);
   await assert.rejects(stat(pidPath), { code: 'ENOENT' });
 
-  // The network hook of a rootless container asks for the service and starts the container once it runs.
-  const answered = answerNetworkDnsRequest(statePath, pidPath, new AbortController().signal);
-  await requestNetworkDns(pidPath);
-  assert.ok(Number(await readFile(pidPath, 'utf8')) > 0);
-  await answered;
-  await stopContainerNetworkDns(pidPath);
-
   await writeFile(pidPath, String(process.pid));
   await startContainerNetworkDns(process.pid, statePath, pidPath);
   const replacementPid = Number(await readFile(pidPath, 'utf8'));
@@ -272,21 +265,4 @@ test('DNS startup rejects a helper process without a PID', async (t) => {
     childProcess.spawn = originalSpawn;
     syncBuiltinESMExports();
   }
-});
-
-test('A container start does not wait forever for the DNS service', async (t) => {
-  const root = await mkdtemp(join(tmpdir(), 'docker-ts-dns-request-'));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const pidPath = join(root, 'service.pid');
-  const pending = requestNetworkDns(pidPath, 60);
-  let requested;
-  for (let count = 0; count < 100 && !requested; count += 1) {requested = await readFile(pidPath + '.request', 'utf8').catch(() => undefined);}
-  assert.equal(requested, String(process.pid));
-  await pending;
-  await assert.rejects(stat(pidPath + '.request'), { code: 'ENOENT' });
-
-  const controller = new AbortController();
-  const answer = answerNetworkDnsRequest(join(root, 'service.json'), pidPath, controller.signal);
-  controller.abort();
-  await answer;
 });

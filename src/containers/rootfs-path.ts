@@ -3,6 +3,9 @@ import { lstat, readlink } from 'node:fs/promises';
 import { join, relative, sep } from 'node:path';
 import { ImageEngineError } from '../images/errors.js';
 
+/** Paths that the daemon adds to every container. They are not part of a new image. */
+export const RUNTIME_PATHS: readonly string[] = ['/proc', '/dev', '/sys', '/.dockerenv', '/etc/hosts', '/etc/hostname', '/etc/resolv.conf', '/etc/mtab'];
+
 const MAX_LINKS = 40;
 
 /**

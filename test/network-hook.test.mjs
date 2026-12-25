@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer as httpServer } from 'node:http';
@@ -8,7 +9,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import {
   configureContainerNetwork, connectContainerEndpoint, disconnectContainerEndpoint,
-  ensureSwarmNetworkBridge, hostVethName, removeRootlessBridge, removeSharedPortBindings, runNetworkCommand,
+  ensureSwarmNetworkBridge, hostVethName, removeInterface, removeRootlessBridge, removeSharedPortBindings, runNetworkCommand,
   rootlessProxyTargets, slirpApi, startSlirp, stopRootlessNetwork,
 } from '../dist/containers/network-hook.js';
 import { NetworkManager } from '../dist/containers/network.js';
@@ -20,7 +21,7 @@ async function fixture(t) {
   const oldEnv = { PATH: process.env.PATH, HOOK_LOG: process.env.HOOK_LOG,
     HOOK_FAIL_MASTER: process.env.HOOK_FAIL_MASTER, HOOK_SHOW_LINKS: process.env.HOOK_SHOW_LINKS,
     HOOK_FAIL_BRIDGE: process.env.HOOK_FAIL_BRIDGE, HOOK_IP_ADDR4: process.env.HOOK_IP_ADDR4,
-    HOOK_IP_ADDR6: process.env.HOOK_IP_ADDR6, HOOK_FDB: process.env.HOOK_FDB };
+    HOOK_IP_ADDR6: process.env.HOOK_IP_ADDR6, HOOK_FDB: process.env.HOOK_FDB, HOOK_FAIL_RULES: process.env.HOOK_FAIL_RULES };
   const script = [
     '#!/bin/sh',
     'name=${0##*/}',
@@ -28,6 +29,9 @@ async function fixture(t) {
     'case "$name" in',
     '  ip)',
     '    case "$*" in',
+    '      "-batch -") while IFS= read -r line; do printf "ip %s\\n" "$line" >> "$HOOK_LOG"',
+    '        case "$line" in *" master "*) if [ "$HOOK_FAIL_MASTER" = 1 ]; then printf "master failed" >&2; exit 1; fi ;; esac',
+    '      done ;;',
     '      "link show dev "*) [ "$HOOK_SHOW_LINKS" = 1 ] && exit 0; exit 1 ;;',
     '      "-details link show "*) printf "vxlan id 999\\n" ;;',
     '      "-o -4 address show "*) printf "%s" "$HOOK_IP_ADDR4" ;;',
@@ -37,17 +41,23 @@ async function fixture(t) {
     '  bridge) case "$*" in *"fdb show dev "*) printf "%s" "$HOOK_FDB" ;; esac ;;',
     '  nsenter)',
     '    case " $* " in',
+    '      *" ip -batch - "*) while IFS= read -r line; do printf "nsenter ip %s\\n" "$line" >> "$HOOK_LOG"',
+    '        case "$line" in *" master "*) [ "$HOOK_FAIL_MASTER" = 1 ] && printf "master failed" >&2 && exit 1 ;; esac',
+    '      done ;;',
     '      *" link show dev "*) [ "$HOOK_SHOW_LINKS" = 1 ] && exit 0; exit 1 ;;',
     '      *" master "*) [ "$HOOK_FAIL_MASTER" = 1 ] && printf "master failed" >&2 && exit 1 ;;',
     '      *" link add "*) [ "$HOOK_FAIL_BRIDGE" = 1 ] && exit 1 ;;',
     '      *" -C "*) exit 1 ;;',
     '    esac ;;',
+    '  iptables-restore|ip6tables-restore)',
+    '    if [ "$HOOK_FAIL_RULES" = 1 ]; then printf "no such module" >&2; exit 1; fi',
+    '    while IFS= read -r line; do printf "%s: %s\\n" "$name" "$line" >> "$HOOK_LOG"; done ;;',
     '  iptables|ip6tables)',
     '    case " $* " in *" -C "*) exit 1 ;; esac ;;',
     'esac',
     'exit 0',
   ].join('\n');
-  for (const name of ['ip', 'nsenter', 'sysctl', 'iptables', 'ip6tables', 'bridge']) {
+  for (const name of ['ip', 'nsenter', 'sysctl', 'iptables', 'ip6tables', 'iptables-restore', 'ip6tables-restore', 'bridge']) {
     await writeFile(join(root, name), script, { mode: 0o700 });
     await chmod(join(root, name), 0o700);
   }
@@ -59,6 +69,7 @@ async function fixture(t) {
   delete process.env.HOOK_IP_ADDR4;
   delete process.env.HOOK_IP_ADDR6;
   delete process.env.HOOK_FDB;
+  delete process.env.HOOK_FAIL_RULES;
   t.after(async () => {
     for (const [name, value] of Object.entries(oldEnv)) {
       if (value === undefined) {delete process.env[name];}
@@ -89,9 +100,12 @@ test('Bridge hooks configure dual-stack routes and published ports, then remove 
   let output = await commands();
   assert.match(output, /ip link add dts-test type bridge/);
   assert.match(output, /ip -6 address replace fd42:70::1\/64 dev dts-test/);
+  assert.deepEqual(output.split('\n').filter((line) => line.startsWith('nsenter ip ')).map((line) => line.slice(11)), [
+    'link set pabcdef1234567 name eth0', 'address add 172.28.70.2/24 broadcast + dev eth0', 'address add fd42:70::2/64 dev eth0 nodad',
+    'link set eth0 address 02:42:ac:1c:46:02', 'link set eth0 up', 'link set lo up',
+    'route replace default via 172.28.70.1 dev eth0', 'route replace ::/0 via fd42:70::1 dev eth0']);
   assert.match(output, /sysctl -w net\.ipv4\.ip_forward=1/);
   assert.match(output, /ip6tables .* -A POSTROUTING/);
-  assert.match(output, /nsenter .* ip -6 route replace default via fd42:70::1 dev eth0/);
   assert.match(output, /iptables .* -A PREROUTING .* --to-destination 172\.28\.70\.2:80/);
   assert.match(output, /iptables .* -A OUTPUT .* --to-destination 172\.28\.70\.2:80/);
   assert.match(output, /sysctl -w net\/ipv4\/conf\/dts-test\/route_localnet=1/);
@@ -145,17 +159,47 @@ test('Bridge hooks clean up failed connections and validate overlay interfaces',
   ] });
 });
 
+test('Network interfaces are deleted only while they exist', async (t) => {
+  const { commands } = await fixture(t);
+  await removeInterface('dts-missing0');
+  await removeInterface('lo');
+  await removeInterface('dts-unknown0', 2 ** 22 + 1);
+  assert.equal(await commands(), 'ip link del lo\nnsenter --user --preserve-credentials --target 4194305 --net ip link del dts-unknown0\n'
+    .replace(process.getuid() === 0 ? '--user --preserve-credentials ' : '', ''));
+});
+
+test('A rootless bridge is set up once for each network namespace', async (t) => {
+  const { endpoint, plan, state, root, commands } = await fixture(t);
+  const holder = spawn('/bin/sleep', ['60'], { stdio: 'ignore' });
+  t.after(() => holder.kill());
+  // The loopback device stands for a bridge that exists in the namespace.
+  const rootless = { ...plan, bridgeName: 'lo', rootless: true, rootlessNamespace: { pid: holder.pid, directory: root }, ports: {} };
+  const bridgeCommands = async () => (await commands()).split('\n').filter((line) => /address replace|iptables/.test(line)).length;
+  await configureContainerNetwork(state, rootless);
+  const first = await bridgeCommands();
+  assert.ok(first > 0);
+  await configureContainerNetwork(state, rootless);
+  assert.equal(await bridgeCommands(), first);
+  await configureContainerNetwork(state, { ...rootless, gateway: '172.28.70.254' });
+  assert.equal(await bridgeCommands(), 2 * first);
+  await removeRootlessBridge({ ...endpoint, bridgeName: 'lo', ports: {} }, rootless.rootlessNamespace);
+  const removed = await bridgeCommands();
+  await configureContainerNetwork(state, rootless);
+  assert.equal(await bridgeCommands(), removed + first);
+});
+
 test('Rootless namespace hooks configure and remove bridge rules without host commands', async (t) => {
   const { endpoint, plan, state, root, commands } = await fixture(t);
-  const namespace = { pid: 23456, directory: root };
+  // No process can have this ID, so nothing on this computer is inspected.
+  const namespace = { pid: 2 ** 22 + 1, directory: root };
   const rootless = { ...plan, rootless: true, rootlessNamespace: namespace, ports: {} };
   await configureContainerNetwork(state, rootless);
   await configureContainerNetwork(state, { ...rootless, ipamPools: [] });
   await configureContainerNetwork(state, { ...rootless, ipamPools: [
     { family: 4, subnet: endpoint.subnet, gateway: '', prefixLength: endpoint.prefixLength },
   ] });
-  await removeRootlessBridge({ ...endpoint, ports: {}, rootless: true }, namespace.pid);
-  await removeRootlessBridge({ ...endpoint, ports: {}, rootless: true, ipamPools: [] }, namespace.pid);
+  await removeRootlessBridge({ ...endpoint, ports: {}, rootless: true }, namespace);
+  await removeRootlessBridge({ ...endpoint, ports: {}, rootless: true, ipamPools: [] }, namespace);
   const output = await commands();
   assert.match(output, /ip link set lo up/);
   assert.match(output, /nsenter .* ip link add dts-test type bridge/);
@@ -449,18 +493,23 @@ test('Swarm network assignments synchronize peers, routes and address cleanup', 
     { virtualIP: 'invalid', publishedPort: 0, targetPort: 1, protocol: 'invalid' },
   ]);
   output = await commands();
-  assert.match(output, /iptables .* -A DTS-SWARM-SVC .* --probability 0\.5 .* --to-destination 172\.28\.90\.6/);
-  assert.match(output, /ip6tables .* -A DTS-SWARM-SVC .* --to-destination \[fd42:90::6\]:80/);
+  assert.match(output, /^iptables-restore: -A DTS-SWARM-SVC .* --probability 0\.5 .* --to-destination 172\.28\.90\.6/m);
+  assert.match(output, /^ip6tables-restore: -A DTS-SWARM-SVC .* --to-destination \[fd42:90::6\]:80/m);
   assert.match(output, /ip address del 172\.28\.90\.99\/24/);
   assert.match(output, /ip -6 address del fd42:90::99\/64/);
   assert.match(output, /ip -6 address replace fd42:90::5\/128/);
   await networks.updateSwarmNetworkReservations(assignment.Id, ['172.28.90.8', 'invalid']);
   await networks.refreshSwarmNetworkRoutes();
+  const errors = t.mock.method(console, 'error', () => {});
+  process.env.HOOK_FAIL_RULES = '1';
+  await networks.updateSwarmNetworkRoutingTargets(assignment.Id, [{ virtualIP: '172.28.90.5', backends: ['172.28.90.9'] }]);
+  assert.match(errors.mock.calls[0].arguments.join(' '), /^Swarm services have no virtual IPv4 addresses: .*no such module/);
+  delete process.env.HOOK_FAIL_RULES;
+  const before = (await commands()).length;
   await networks.removeNetwork(assignment.Id);
-  await networks.syncSwarmNetworkRules([
-    { virtualIP: 'invalid', backends: ['192.0.2.6'] },
-    { publishedPort: 18080, targetPort: 80, protocol: 'invalid', backends: [] },
-  ], []);
+  output = (await commands()).slice(before);
+  assert.match(output, /^iptables-restore: :DTS-SWARM-SVC - \[0:0\]$/m);
+  assert.doesNotMatch(output, /-A DTS-SWARM/);
   await assert.rejects(networks.inspectNetwork(assignment.Id), { statusCode: 404 });
   await assert.rejects(networks.importSwarmNetwork({ ...assignment, Driver: 'missing' }, 4789, 'local'), { statusCode: 501 });
   await assert.rejects(networks.importSwarmNetwork(assignment, 0, 'local'), { statusCode: 400 });

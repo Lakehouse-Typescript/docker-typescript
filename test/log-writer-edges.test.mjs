@@ -5,7 +5,8 @@ import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { containerLogEventsPath, listLogSegments } from '../dist/containers/log-storage.js';
 import { driverLogPath } from '../dist/containers/log-format.js';
-import { ContainerLogWriter, subscribeLiveLogs } from '../dist/containers/log-writer.js';
+import { ContainerLogWriter } from '../dist/containers/log-writer.js';
+import { subscribeLiveOutput } from '../dist/containers/live-output.js';
 
 async function fixture(t) {
   const root = await mkdtemp(join(tmpdir(), 'docker-ts-log-writer-'));
@@ -52,7 +53,7 @@ test('Log writer reports missing remote context before opening transports', asyn
   }), /Logging plugins are unavailable/);
 });
 
-test('Log writer keeps local records when remote delivery fails and surfaces file failures on close', async (t) => {
+test('A log that cannot be delivered or written does not stop the container', async (t) => {
   const paths = await fixture(t);
   const writer = await ContainerLogWriter.open(paths.stdoutPath, paths.stderrPath, { Type: 'json-file' });
   const errors = [];
@@ -60,12 +61,11 @@ test('Log writer keeps local records when remote delivery fails and surfaces fil
   console.error = (...args) => errors.push(args);
   t.after(() => {console.error = originalError;});
   writer.transport = { async send() {}, async close() {} };
-  await writer.append(1, Buffer.alloc(0));
   await write(writer.stdout, 'first\n');
-  writer.lastRemoteError = 0;
+  writer.reports.clear();
   writer.transport.send = async () => {throw new Error('remote unavailable');};
   await write(writer.stderr, 'second\n');
-  writer.lastRemoteError = 0;
+  writer.reports.clear();
   writer.transport.send = async () => {throw 'remote string failure';};
   await write(writer.stdout, 'third\n');
   assert.equal(errors.length, 2);
@@ -77,16 +77,27 @@ test('Log writer keeps local records when remote delivery fails and surfaces fil
 
   const failedPaths = await fixture(t);
   const failed = await ContainerLogWriter.open(failedPaths.stdoutPath, failedPaths.stderrPath, { Type: 'json-file' });
-  failed.append = async () => {throw new Error('disk write failed');};
-  const writeError = await new Promise((resolve) => failed.stdout.write('broken\n', (error) => resolve(error)));
-  assert.match(writeError.message, /disk write failed/);
-  await assert.rejects(failed.close(), /disk write failed/);
+  const { driver } = failed.handles;
+  const writeFileToDisk = driver.writeFile.bind(driver);
+  driver.writeFile = async () => {
+    await writeFileToDisk('{"log":"half a rec');
+    throw new Error('ENOSPC: no space left on device');
+  };
+  await write(failed.stdout, 'lost\n');
+  await write(failed.stdout, 'lost too\n');
+  driver.writeFile = writeFileToDisk;
+  await write(failed.stdout, 'kept\n');
+  await failed.close();
+  assert.equal(errors.length, 3);
+  assert.match(errors[2].join(' '), /Container log write failed: ENOSPC/);
+  const kept = (await readFile(driverLogPath(failedPaths, 'json-file'), 'utf8')).trim().split('\n').map(JSON.parse);
+  assert.deepEqual(kept.map(({ log }) => log), ['kept\n']);
 });
 
 test('Log writer removes failed live listeners and closes repeatedly after partial records', async (t) => {
   const paths = await fixture(t);
   let calls = 0;
-  const unsubscribe = subscribeLiveLogs(paths.stdoutPath, async () => {calls++; throw new Error('closed client');});
+  const unsubscribe = subscribeLiveOutput(paths.stdoutPath, async () => {calls++; throw new Error('closed client');});
   const live = await ContainerLogWriter.open(paths.stdoutPath, paths.stderrPath, { Type: 'none' });
   await write(live.stdout, 'discarded');
   await write(live.stdout, 'again');
@@ -102,7 +113,7 @@ test('Log writer removes failed live listeners and closes repeatedly after parti
   const secondClose = writer.close();
   await Promise.all([firstClose, secondClose]);
   const records = (await readFile(driverLogPath(recordPaths, 'json-file'), 'utf8')).trim().split('\n').map(JSON.parse);
-  assert.deepEqual(records.map(({ log }) => log), ['part', 'ial\n']);
+  assert.deepEqual(records.map(({ log }) => log), ['partial\n']);
 });
 
 test('Log writer starts a fresh segment when the latest compressed files are reopened', async (t) => {

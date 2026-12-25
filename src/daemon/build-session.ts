@@ -9,6 +9,7 @@ import { bytesCodec, credentialsCodec, grpcMessages, policyCodec } from './build
 import { SourcePolicyError } from './buildkit-source-policy.js';
 import { SessionContentStore } from './buildkit-content-store.js';
 import type { RegistryAuth } from '../images/types.js';
+import { canChangeOwners } from '../engine/privileges.js';
 
 const SECRET_METHOD = '/moby.buildkit.secrets.v1.Secrets/GetSecret';
 const SSH_CHECK_METHOD = '/moby.sshforward.v1.SSH/CheckAgent';
@@ -91,13 +92,13 @@ export class BuildSessionManager {
   }
 
   async receiveFiles(sessionId: string, name: string, destination: string, followPaths: readonly string[], signal?: AbortSignal,
-    patterns?: Readonly<{ include?: readonly string[]; exclude?: readonly string[] }>): Promise<void> {
+    patterns?: Readonly<{ include?: readonly string[]; exclude?: readonly string[] }>): Promise<number> {
     const session = await this.waitForSession(sessionId, signal);
     if (!session || session.closed || session.connection.destroyed
       || !session.methods.has('/moby.filesync.v1.FileSync/DiffCopy'.toLowerCase())) {
       throw new ImageEngineError(400, 'Build session does not provide local files');
     }
-    await receiveBuildkitFiles(session.connection, name, destination, followPaths, signal, patterns);
+    return await receiveBuildkitFiles(session.connection, name, destination, followPaths, signal, patterns);
   }
 
   async *receiveUpload(sessionId: string, url: URL, signal?: AbortSignal): AsyncGenerator<Buffer> {
@@ -204,8 +205,8 @@ export class BuildSessionManager {
       throw Object.assign(new Error('SSH agent socket path exceeds the Linux Unix socket limit'), { code: 'ENAMETOOLONG' });
     }
     const check = await requestGrpcUnary(session.connection, SSH_CHECK_METHOD, encodeStringField(1, id));
-    if (check.status === 5 || check.status === 12) {return undefined;}
-    if (check.status !== 0) {throw new Error('Build session SSH agent check failed with gRPC status ' + check.status);}
+    // Clients always offer this service. The check fails when they do not forward an agent with this ID.
+    if (check.status !== 0) {return undefined;}
 
     const connections = new Set<Socket>();
     const listener: Server = createServer((connection) => {
@@ -222,9 +223,7 @@ export class BuildSessionManager {
         listener.listen(socketPath);
       });
       await chmod(socketPath, options.mode);
-      const daemonUid = process.getuid?.() ?? 0;
-      const daemonGid = process.getgid?.() ?? daemonUid;
-      if (daemonUid === 0) {await chown(socketPath, options.uid, options.gid);}
+      if (canChangeOwners()) {await chown(socketPath, options.uid, options.gid);}
       else if (options.uid !== 0 || options.gid !== 0) {
         throw new ImageEngineError(501, 'RUN SSH mount ownership requires a rootful daemon');
       }

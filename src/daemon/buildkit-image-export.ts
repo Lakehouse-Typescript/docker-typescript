@@ -4,14 +4,14 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { linkBlobToPath, loadImageArchive, ociBlobPath, type PreparedImageArchive } from '../images/archive.js';
+import { archiveNameAnnotations, linkBlobToPath, loadImageArchive, ociBlobPath, type PreparedImageArchive } from '../images/archive.js';
 import { imageForEpoch, imageForExport, parseImageExportOptions } from '../images/export-compression.js';
 import { parseImageReference, imageReferenceTag } from '../images/reference.js';
 import type { ImageStore } from '../images/store.js';
 import type { OciDescriptor, OciPlatform, StoredImage } from '../images/types.js';
 import { buildAttestationDescriptors, type BuildAttestationRecord } from './buildkit-provenance.js';
 
-export type PreparedBuildImage = PreparedImageArchive & Readonly<{
+export type PreparedBuildImage = Omit<PreparedImageArchive, 'entries'> & Readonly<{
   paths: readonly string[];
   digest: string;
   configDigest: string;
@@ -126,7 +126,7 @@ export async function prepareBuildImageExport(store: ImageStore, variants: reado
       } else {output = manifests[0]!;}
       const indexExtra = manifests.length > 1 ? annotations(attrs, 'index-descriptor') : {};
       const rootDescriptors = (tags.length ? tags : [undefined]).map((tag) => ({ ...output,
-        annotations: { ...output.annotations, ...indexExtra, ...(tag ? { 'org.opencontainers.image.ref.name': imageReferenceTag(parseImageReference(tag)) } : {}) } }));
+        annotations: { ...output.annotations, ...indexExtra, ...(tag ? archiveNameAnnotations(imageReferenceTag(parseImageReference(tag))) : {}) } }));
       await writeFile(join(directory, 'oci-layout'), JSON.stringify({ imageLayoutVersion: '1.0.0' }));
       await writeFile(join(directory, 'index.json'), JSON.stringify({ schemaVersion: 2, mediaType: layoutType, manifests: rootDescriptors }));
       return { directory, cleanup, paths: ['oci-layout', 'index.json', 'blobs'], digest: output.digest,

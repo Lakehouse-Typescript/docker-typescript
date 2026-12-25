@@ -14,7 +14,7 @@ test('Starting a container synchronizes plugin interface and gateway details fro
     gateway: '', prefixLength: 24, macAddress: '02:42:00:00:00:02', bridgeName: '',
     subnet: '192.0.2.0/24', rootless: false, namespacePath: '', ports: {},
   };
-  let current = { id: 'container', bundlePath: root, network, links: [], mounts: [] };
+  let current = { id: 'container', bundlePath: root, network, links: [], mounts: [], state: { running: false } };
   let updates = 0;
   const dns = [];
   const engine = Object.assign(Object.create(ContainerEngine.prototype), {
@@ -23,6 +23,8 @@ test('Starting a container synchronizes plugin interface and gateway details fro
       async update(_id, update) {updates++; current = update(current); return current;},
     },
     runtime: { async start() {return current;} },
+    networks: { async missingEndpoints() {return [];} },
+    volumes: { async mountLocalVolumes() {} },
     networkDns: { async refreshAll(id) {dns.push(id);} },
   });
   await engine.start('container');
@@ -52,10 +54,12 @@ test('Starting a container synchronizes plugin interface and gateway details fro
 
 test('Starting a container refreshes DNS after a runtime failure', async () => {
   const calls = [];
-  const container = { id: 'container', links: [], mounts: [], network: { mode: 'none' }, hostConfig: {} };
+  const container = { id: 'container', links: [], mounts: [], network: { mode: 'none' }, hostConfig: {}, state: { running: false } };
   const engine = Object.assign(Object.create(ContainerEngine.prototype), {
     containers: { async get() {return container;} },
     runtime: { async start() {throw new Error('runtime failed');} },
+    networks: { async missingEndpoints() {return [];} },
+    volumes: { async mountLocalVolumes() {} },
     networkDns: { async refreshAll(id) {calls.push(id); if (!id) {throw new Error('DNS unavailable');}} },
   });
   await assert.rejects(engine.start('container'), /runtime failed/);

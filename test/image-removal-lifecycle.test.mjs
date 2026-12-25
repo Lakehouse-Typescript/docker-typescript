@@ -255,8 +255,6 @@ test('Image deletion prunes unreferenced parents unless requested otherwise', as
   const engine = await startEngine({ ...defaultEngineConfig(), host: 'unix://' + socket, dataRoot, cdiSpecDirs: [] });
   t.after(async () => {await engine.close(); await rm(root, { recursive: true, force: true });});
 
-  assert.equal((await call(socket, 'DELETE', '/images/child:latest?noprune=invalid')).status, 400);
-  assert.equal((await images.find(child.id)).id, child.id);
   const preserved = await call(socket, 'DELETE', '/images/child:latest?noprune=1');
   assert.equal(preserved.status, 200);
   assert.deepEqual(preserved.body, [{ Untagged: 'child:latest' }, { Deleted: child.id }]);

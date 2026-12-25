@@ -19,8 +19,8 @@ async function fixture(t) {
     network: { mode: 'none', namespacePath: '', networkId: 'none' } };
   const store = { dataRoot: root, async get() {return { state: { running: true, pid: 1234 }, hostConfig: { IpcMode: 'shareable' } };} };
   const runtime = new RuncRuntime(store, { cdiSpecDirs: [join(root, 'cdi')] });
-  const bundle = async (hostConfig = {}, extra = {}) => {
-    await runtime.createBundle({ ...container, hostConfig, ...extra });
+  const bundle = async (hostConfig = {}, extra = {}, joined = {}) => {
+    await runtime.createBundle({ ...container, hostConfig, ...extra }, joined);
     return JSON.parse(await readFile(join(container.bundlePath, 'config.json'), 'utf8'));
   };
   return { root, container, runtime, bundle };
@@ -95,7 +95,7 @@ test('OCI bundles include user groups, resources, mounts and network plans', asy
   ], network: { mode: 'none', namespacePath: '', networkId: 'none' } });
   assert.equal(spec.ociVersion, '1.3.0');
   assert.equal(spec.root.readonly, true);
-  assert.deepEqual(spec.process.user, { uid: 123, gid: 456, additionalGids: [789, 999, 1000], umask: 18 });
+  assert.deepEqual(spec.process.user, { uid: 123, gid: 456, additionalGids: [456, 999, 1000], umask: 18 });
   assert.deepEqual(spec.process.env, ['PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin', 'HOSTNAME=app', 'A=container', 'B=image']);
   assert.deepEqual(spec.linux.resources.memory, { limit: 1048576, reservation: 524288, swap: 2097152, swappiness: 10 });
   assert.deepEqual(spec.linux.resources.cpu, { shares: 512, period: 100000, quota: 50000, cpus: '0-1' });
@@ -160,10 +160,16 @@ test('OCI bundle validation reports invalid namespaces, groups and resource opti
   const processLimit = infinite.process.rlimits.find((limit) => limit.type === 'RLIMIT_NPROC');
   assert.equal(processLimit.soft, Number('18446744073709551615'));
   assert.equal(processLimit.hard, Number('18446744073709551615'));
-  const spec = await bundle({ PidMode: 'container:other', IpcMode: 'container:other', UTSMode: 'host', CgroupnsMode: 'private' });
+  const spec = await bundle({ PidMode: 'container:other', IpcMode: 'container:other', UTSMode: 'host', CgroupnsMode: 'private' }, {},
+    { pid: '/proc/1234/ns/pid', ipc: '/proc/1234/ns/ipc', sharedMemory: '/run/other/shm' });
   assert.ok(spec.linux.namespaces.some((ns) => ns.type === 'pid' && ns.path === '/proc/1234/ns/pid'));
   assert.equal(spec.hostname, undefined);
-  assert.ok(spec.mounts.some((mount) => mount.destination === '/dev/shm' && mount.source === '/proc/1234/root/dev/shm'));
+  assert.ok(spec.mounts.some((mount) => mount.destination === '/dev/shm' && mount.source === '/run/other/shm'));
+  const sharedMemory = async () => (await bundle({ IpcMode: 'shareable' })).mounts.find((mount) => mount.destination === '/dev/shm').source;
+  const uid = t.mock.method(process, 'getuid', () => 0);
+  assert.match(await sharedMemory(), /run\/shm$/);
+  uid.mock.mockImplementation(() => 1000);
+  assert.equal(await sharedMemory(), 'shm', 'an ordinary user cannot mount memory outside of the container');
 });
 
 test('OCI bundles create unprivileged mappings and reject root-only host namespaces', async (t) => {
@@ -180,23 +186,24 @@ test('OCI bundles create unprivileged mappings and reject root-only host namespa
 });
 
 test('OCI bundles honor shared namespaces and validate namespace-specific sysctls', async (t) => {
-  const { bundle, runtime } = await fixture(t);
+  const { bundle } = await fixture(t);
   const network = { mode: 'container', namespacePath: '/proc/1234/ns/net', networkId: 'shared' };
-  const shared = await bundle({ PidMode: 'container:other', IpcMode: 'container:other' }, { network });
+  const shared = await bundle({ PidMode: 'container:other', IpcMode: 'container:other' }, { network }, { network: network.namespacePath });
   assert.ok(shared.linux.namespaces.some((ns) => ns.type === 'network' && ns.path === network.namespacePath));
+  const files = (spec) => spec.mounts.map((mount) => mount.destination).filter((path) => path.startsWith('/etc/'));
+  assert.deepEqual(files(shared), ['/etc/hostname', '/etc/hosts', '/etc/resolv.conf']);
+  const own = { type: 'bind', name: '', source: '/tmp/hosts', destination: '/etc/hosts', readWrite: true };
+  const mounted = await bundle({}, { network, mounts: [own] });
+  assert.deepEqual(files(mounted).sort(), ['/etc/hostname', '/etc/hosts', '/etc/resolv.conf']);
+  assert.equal(mounted.mounts.find((mount) => mount.destination === '/etc/hosts').source, '/tmp/hosts');
   const noShm = await bundle({ IpcMode: 'none', Sysctls: { 'net.ipv4.ip_forward': '0', 'kernel.sem': '1 2 3 4', 'fs.mqueue.msg_max': '10' } });
   assert.ok(!noShm.mounts.some((mount) => mount.destination === '/dev/shm'));
   assert.equal(noShm.linux.sysctl['kernel.sem'], '1 2 3 4');
   for (const [host, extra] of [
-    [{ PidMode: 'container:' }, {}], [{ IpcMode: 'container:' }, {}],
     [{ Sysctls: [] }, {}], [{ Sysctls: { 'net..invalid': '1' } }, {}], [{ Sysctls: { 'net.ipv4.ip_forward': 1 } }, {}],
     [{ Sysctls: { 'net.ipv4.ip_forward': '1' } }, { network }],
     [{ IpcMode: 'container:other', Sysctls: { 'kernel.sem': '1' } }, {}],
   ]) {await assert.rejects(bundle(host, extra), { statusCode: 400 });}
-  runtime.containers.get = async () => ({ state: { running: false, pid: 0 }, hostConfig: {} });
-  await assert.rejects(bundle({ PidMode: 'container:stopped' }), /must be running/);
-  runtime.containers.get = async () => ({ state: { running: true, pid: 1234 }, hostConfig: { IpcMode: 'private' } });
-  await assert.rejects(bundle({ IpcMode: 'container:private' }), /shareable IPC/);
   if (process.getuid?.() === 0) {
     const host = await bundle({ PidMode: 'host', IpcMode: 'host', UTSMode: 'host', CgroupnsMode: 'host' },
       { network: { mode: 'host', namespacePath: '', networkId: 'host' } });

@@ -10,6 +10,8 @@ import { ownedTar, readOwnership } from './root-ownership.js';
 
 export type BuildImageLayer = Readonly<{
   createdBy: string;
+  author?: string;
+  comment?: string;
   rootfs?: string;
   lower?: string;
   descriptor?: OciDescriptor;
@@ -49,6 +51,7 @@ export async function saveLayeredBuildImage(images: ImageStore, options: Readonl
   platform: OciPlatform;
   config: Readonly<Record<string, unknown>>;
   tags: readonly string[];
+  author?: string;
   annotations?: Readonly<Record<string, string>>;
   signal?: AbortSignal;
 }>): Promise<StoredImage> {
@@ -76,13 +79,15 @@ export async function saveLayeredBuildImage(images: ImageStore, options: Readonl
         previous = step.rootfs;
       }
       if (step.history) {history.push(...step.history);}
-      else {history.push({ created, created_by: step.createdBy, ...(!step.rootfs && !step.descriptor ? { empty_layer: true } : {}) });}
+      else {history.push({ created, created_by: step.createdBy, ...(step.author ? { author: step.author } : {}),
+        ...(step.comment ? { comment: step.comment } : {}), ...(!step.rootfs && !step.descriptor ? { empty_layer: true } : {}) });}
     }
     const { variant: baseVariant, osVersion: baseOsVersion, ...baseConfig } = base?.config ?? {};
     const samePlatform = base?.platform.os === options.platform.os && base?.platform.architecture === options.platform.architecture;
     const variant = options.platform.variant ?? (samePlatform ? baseVariant : undefined);
     const osVersion = options.platform.osVersion ?? (samePlatform ? baseOsVersion : undefined);
     const imageConfig: OciImageConfiguration = { ...baseConfig, created, os: options.platform.os, architecture: options.platform.architecture,
+      ...(options.author ? { author: options.author } : {}),
       ...(variant ? { variant } : {}),
       ...(osVersion ? { osVersion } : {}),
       config: options.config, rootfs: { type: 'layers', diff_ids: diffIds }, history };

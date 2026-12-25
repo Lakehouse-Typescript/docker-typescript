@@ -1,23 +1,16 @@
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { createHash, createPrivateKey, X509Certificate } from 'node:crypto';
 import test from 'node:test';
-import { generate } from 'selfsigned';
 import { swarmKitApi } from '../dist/swarm/proto.js';
-import { createCertificateSigningRequest, createNodeIdentity, joinTokenDigestMatches, signCertificateRequest, validateCertificateRequest } from '../dist/swarm/certificates.js';
+import { createCertificateSigningRequest, createNodeIdentity, createRootCertificate, joinTokenDigestMatches, signCertificateRequest, validateCertificateRequest } from '../dist/swarm/certificates.js';
 import { renewWorkerCertificate, requestJoinCertificate } from '../dist/swarm/client.js';
+import { certificateAuthority, certificateWithoutCommonName } from './fixtures/certificates.mjs';
 
 const NO_RESPONSE = Symbol('no RPC response');
 
 async function createAuthority(commonName = 'swarm-ca') {
-  return generate([{ name: 'commonName', value: commonName }], {
-    keyType: 'ec',
-    curve: 'P-256',
-    algorithm: 'sha256',
-    extensions: [
-      { name: 'basicConstraints', cA: true, critical: true },
-      { name: 'keyUsage', keyCertSign: true, cRLSign: true, critical: true },
-    ],
-  });
+  return certificateAuthority(commonName);
 }
 
 function joinToken(certificate) {
@@ -261,9 +254,7 @@ test('Worker certificate renewal maps RPC errors, deadlines and invalid certific
   await assert.rejects(renew({ certificate: 'invalid' }), { statusCode: 400 });
   await assert.rejects(renew({ nodeId: 'different-node' }), { statusCode: 400 });
 
-  const noSubjectIdentity = await generate([{ name: 'countryName', value: 'US' }], {
-    keyType: 'ec', curve: 'P-256', algorithm: 'sha256',
-  });
+  const noSubjectIdentity = await certificateWithoutCommonName();
   await assert.rejects(renew({ nodeId: undefined, certificate: noSubjectIdentity.cert }), { statusCode: 400 });
 
   rpc.missingIssue = true;
@@ -301,4 +292,17 @@ test('Worker certificate renewal maps RPC errors, deadlines and invalid certific
   rpc.reportedNodeId = 'worker-node';
   rpc.statusCertificate = undefined;
   await assert.rejects(renew(), /invalid renewed node certificate/);
+});
+
+test('The root certificate can only sign certificates and lasts twenty years', async () => {
+  const { certificate, privateKey } = await createRootCertificate();
+  const root = new X509Certificate(certificate);
+  assert.deepEqual([root.subject, root.issuer, root.ca, root.verify(root.publicKey), root.checkPrivateKey(createPrivateKey(privateKey))],
+    ['CN=swarm-ca', 'CN=swarm-ca', true, true, true]);
+  assert.equal(new Date(root.validTo).getUTCFullYear() - new Date(root.validFrom).getUTCFullYear(), 20);
+  const text = execFileSync('openssl', ['x509', '-noout', '-text'], { input: certificate, encoding: 'utf8' });
+  assert.match(text, /Basic Constraints: critical\s+CA:TRUE/);
+  assert.match(text, /Key Usage: critical\s+Certificate Sign, CRL Sign/);
+  const node = new X509Certificate((await createNodeIdentity(certificate, privateKey, 'cluster', 'node', 'manager')).certificate);
+  assert.equal(node.checkIssued(root) && node.verify(root.publicKey), true);
 });

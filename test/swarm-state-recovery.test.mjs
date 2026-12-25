@@ -34,36 +34,33 @@ test('Swarm restart restores missing endpoint allocations and bounds old task hi
   await writeFile(path, JSON.stringify(state));
   const restarted = new SwarmEngine(root, defaultEngineConfig());
   await restarted.initialize();
+  await restarted.reconcileTasks();
   const restored = JSON.parse(await readFile(path, 'utf8'));
   assert.ok(restored.services[0].allocatedEndpointPorts[0].PublishedPort >= 30000);
-  assert.equal(restored.tasks.filter((item) => item.status.State === 'complete').length, 1);
-  assert.equal(restored.tasks.find((item) => item.id === task.ID).attempt, 0);
+  assert.deepEqual(restored.tasks.map((item) => item.id), [task.ID]);
   assert.ok((await restarted.inspectService(ID)).Endpoint.Ports[0].PublishedPort >= 30000);
   await restarted.initialize();
-  assert.equal((await restarted.listTasks({})).length, 2);
+  await restarted.reconcileTasks();
+  assert.equal((await restarted.listTasks({})).length, 1);
 });
 
-test('Task history retains retry attempts and failures within the restart window', async (t) => {
+test('Task history keeps the attempts that the restart policy counts', async (t) => {
   const { root, swarm, path } = await fixture(t);
   const { ID } = await swarm.createService({ Name: 'retry', Mode: { Replicated: { Replicas: 1 } },
-    TaskTemplate: { ContainerSpec: { Image: 'example' },
-      RestartPolicy: { Condition: 'on-failure', Delay: 0, MaxAttempts: 2, Window: 60_000_000_000 } } });
+    TaskTemplate: { ContainerSpec: { Image: 'example' }, RestartPolicy: { Condition: 'on-failure', Delay: 0, MaxAttempts: 2 } } });
   const [task] = await swarm.scheduleService(ID);
   const state = JSON.parse(await readFile(path, 'utf8'));
   const stored = state.tasks.find((item) => item.id === task.ID);
-  const now = new Date().toISOString();
-  const old = '2020-01-01T00:00:00Z';
-  for (const [version, status, timestamp] of [[99, 'failed', old], [100, 'rejected', now],
-    [101, 'failed', old], [102, 'rejected', old], [103, 'failed', old], [104, 'complete', old]]) {
-    state.tasks.push({ ...stored, id: 'history-' + version, version, desiredState: 'shutdown',
-      status: { State: status, Timestamp: timestamp } });
+  for (const minute of [1, 2, 3, 4]) {
+    state.tasks.push({ ...stored, id: 'history-' + minute, desiredState: 'shutdown', createdAt: '2020-01-01T00:0' + minute + ':00Z',
+      status: { State: 'failed', Timestamp: '2020-01-01T00:0' + minute + ':30Z' } });
   }
   await writeFile(path, JSON.stringify(state));
   const restarted = new SwarmEngine(root, defaultEngineConfig());
   await restarted.initialize();
-  const retained = await restarted.listTasks({ service: [ID] });
-  assert.deepEqual(retained.map((item) => item.ID).sort(),
-    [task.ID, ...[100, 101, 102, 103, 104].map((version) => 'history-' + version)].sort());
+  await restarted.reconcileTasks();
+  // The limit of this swarm is one task for each replica, but two attempts need the history of three.
+  assert.deepEqual((await restarted.listTasks({ service: [ID] })).map((item) => item.ID).sort(), [task.ID, 'history-3', 'history-4'].sort());
 });
 
 test('Swarm startup reports malformed persisted state and leaves it intact', async (t) => {
@@ -120,5 +117,9 @@ test('Swarm node changes enforce versions and retain valid settings', async (t) 
   assert.equal(updated.Spec.Availability, 'pause');
   assert.equal((await swarm.listNodes({ 'node.label': ['zone=west'] })).length, 1);
   await assert.rejects(swarm.removeNode('missing', true), { statusCode: 404 });
-  await assert.rejects(swarm.removeNode(nodeId, false), { statusCode: 409 });
+  for (const force of [false, true]) {
+    await assert.rejects(swarm.removeNode(nodeId, force), { statusCode: 400, message: 'rpc error: code = FailedPrecondition desc = node ' + nodeId
+      + ' is a cluster manager and is a member of the raft cluster. It must be demoted to worker before removal' });
+  }
+  assert.equal((await swarm.inspectNode('manager')).ID, nodeId);
 });

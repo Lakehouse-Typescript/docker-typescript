@@ -11,9 +11,10 @@ import { ContainerEngine } from '../dist/containers/engine.js';
 import { encodePluginLog } from '../dist/containers/log-format.js';
 import { containerLogConfig, mergeLogConfig, parseLogConfig } from '../dist/containers/log-config.js';
 import { readPluginLogs, pluginCanRead, LogPluginTransport } from '../dist/containers/log-plugin.js';
-import { ContainerLogWriter, subscribeLiveLogs } from '../dist/containers/log-writer.js';
-import { readLogBatch } from '../dist/containers/log-storage.js';
+import { ContainerLogWriter } from '../dist/containers/log-writer.js';
+import { joinLiveOutput, subscribeLiveOutput } from '../dist/containers/live-output.js';
 import { callPluginSocket } from '../dist/plugins/client.js';
+import { readLogBatch } from './fixtures/log-batch.mjs';
 
 function write(stream, text) {
   return new Promise((resolve, reject) => stream.write(text, (error) => error ? reject(error) : resolve()));
@@ -106,7 +107,7 @@ test('Plugin receives framed logs and supplies native reads without a cache', { 
   container.logPluginRead = true;
   assert.equal(await pluginCanRead(client, config.Type), true);
   const live = [];
-  const unsubscribe = subscribeLiveLogs(container.stdoutPath, async (stream, data) => live.push([stream, data.toString()]));
+  const unsubscribe = subscribeLiveOutput(container.stdoutPath, async (stream, data) => live.push([stream, data.toString()]));
   t.after(unsubscribe);
   const writer = await ContainerLogWriter.open(container.stdoutPath, container.stderrPath, config, {}, 'sample', { client, container });
   await write(writer.stdout, 'hello\n');
@@ -234,7 +235,7 @@ test('Native plugin logs reach the engine and attach replay', async (t) => {
     readPluginLogs: (current, options) => readPluginLogs(client, current, parseLogConfig(config, true), options),
     refreshState: async () => container,
   };
-  const engine = Object.assign(Object.create(ContainerEngine.prototype), {
+  const engine = Object.assign(Object.create(ContainerEngine.prototype), { logReaders: new Map(),
     containers: { get: async () => container }, runtime,
   });
   const query = new URLSearchParams('stdout=1&stderr=1');
@@ -257,7 +258,7 @@ test('Native plugin follow streams close when the client disconnects', { timeout
     canReadPluginLogs: () => pluginCanRead(client, config.Type),
     readPluginLogs: (current, options) => readPluginLogs(client, current, parseLogConfig(config, true), options),
   };
-  const engine = Object.assign(Object.create(ContainerEngine.prototype), {
+  const engine = Object.assign(Object.create(ContainerEngine.prototype), { logReaders: new Map(),
     containers: { get: async () => container }, runtime,
   });
   const controller = new AbortController();
@@ -267,4 +268,32 @@ test('Native plugin follow streams close when the client disconnects', { timeout
   controller.abort();
   assert.equal((await stream.next()).done, true);
   await followClosed;
+});
+
+test('Attach continues the log of a plugin without repeating lines', { timeout: 10000 }, async (t) => {
+  const { client, container, config, waitForRecords } = await fixture(t, true);
+  container.logPluginRead = true;
+  const writer = await ContainerLogWriter.open(container.stdoutPath, container.stderrPath, config, {}, 'sample', { client, container });
+  let expected = '';
+  for (let index = 0; index < 20; index++) {
+    expected += 'before ' + index + '\n';
+    await write(writer.stdout, 'before ' + index + '\n');
+    await waitForRecords(2 * index + 1);
+    let text = '';
+    const joined = joinLiveOutput(container.stdoutPath, async (_stream, data) => {text += data;}, async (last) => ({
+      close: async () => {},
+      async* read() {
+        for await (const { stream, content } of readPluginLogs(client, container, parseLogConfig(config, true), { tail: Infinity, follow: false, last })) {yield { stream, data: content };}
+      },
+    }));
+    // In the same millisecond, most likely.
+    expected += 'after ' + index + '\n';
+    await write(writer.stdout, 'after ' + index + '\n');
+    await joined.replayed;
+    await joined.delivered();
+    joined.leave();
+    assert.equal(text, expected);
+    await waitForRecords(2 * index + 2);
+  }
+  await writer.close();
 });

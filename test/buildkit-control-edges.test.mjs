@@ -10,7 +10,11 @@ import { BuildkitControl } from '../dist/daemon/buildkit-control.js';
 import { controlMethod, gatewayMethod, grpcFrame, grpcMessages } from '../dist/daemon/buildkit-codec.js';
 import { BuildCommandError, ImageEngineError } from '../dist/images/errors.js';
 import { createImageIndex, saveFilesystemImage } from '../dist/images/create.js';
+import { InvalidImageReferenceError } from '../dist/images/reference.js';
 import { ImageStore } from '../dist/images/store.js';
+import { keepAlive } from './fixtures/keep-alive.mjs';
+
+keepAlive();
 
 class RpcStream extends EventEmitter {
   destroyed = false;
@@ -291,9 +295,10 @@ test('BuildKit gateway return completes empty and failed builds', async () => {
   assert.deepEqual(await emptyActive, {});
 
   const failedActive = control.gatewayBuild({ ref: 'failed-return', session: 'session' }, new RpcStream());
+  const failure = assert.rejects(failedActive, /frontend rejected request/);
   assert.deepEqual(await control.gateway('Return', { error: { code: 7, message: 'frontend rejected request' } },
     'failed-return', new RpcStream()), {});
-  await assert.rejects(failedActive, /frontend rejected request/);
+  await failure;
 
   const missingImageActive = control.gatewayBuild({ ref: 'missing-image-return', session: 'session',
     exporters: [{ type: 'image' }] }, new RpcStream());
@@ -331,8 +336,7 @@ test('BuildKit solve records completion and removes listeners after an unsupport
   await assert.rejects(control.solve({ ref: 'unsupported-solve', frontend: 'unknown' }, stream, undefined, parent.signal),
     (error) => error.status === 12);
   assert.equal(state.done, true);
-  assert.equal(published.length, 3);
-  assert.match(published[1].vertexes[0].error, /Unsupported BuildKit frontend/);
+  assert.deepEqual(published, [{}]);
   await assert.rejects(control.solve({ frontend: 'dockerfile.v0' }, new RpcStream()), /requires a reference/);
   await assert.rejects(control.solve({ ref: 'no-session', frontend: 'dockerfile.v0' }, new RpcStream()), /requires a local build session/);
   await assert.rejects(control.externalFrontend({}, new AbortController().signal), (error) => error.status === 3);
@@ -726,6 +730,9 @@ test('BuildKit Dockerfile solves reuse registry credentials for repeated base ho
       return new Response(manifest, { headers: { 'content-type': image.manifest.mediaType,
         'docker-content-digest': image.manifestDigest } });
     }
+    if (url.pathname.endsWith('/blobs/' + encodeURIComponent(image.configDigest)) || url.pathname.endsWith('/blobs/' + image.configDigest)) {
+      return new Response(await images.readBlob(image.configDigest));
+    }
     return new Response(null, { status: 404 });
   });
   const control = new BuildkitControl(images, {}, { serverVersion: '1.2.3', insecureRegistries: ['registry.example.test'] }, {
@@ -837,9 +844,9 @@ test('BuildKit clients list and prune the build cache', async (t) => {
 test('BuildKit reports errors in a build differently from faults of the builder', async () => {
   const control = makeControl();
   for (const [error, status] of [
-    [new BuildCommandError(3, 'command failed'), '2'], [new ImageEngineError(400, 'invalid'), '3'],
-    [new ImageEngineError(404, 'missing'), '5'], [new ImageEngineError(403, 'denied'), '7'],
-    [new ImageEngineError(500, 'fault'), '13'], [new Error('fault'), '13'],
+    [new BuildCommandError(3, 'command failed'), '2'], [new ImageEngineError(400, 'invalid'), '2'],
+    [new ImageEngineError(404, 'missing'), '2'], [new InvalidImageReferenceError('a:', 'invalid'), '2'],
+    [new ImageEngineError(501, 'not supported'), '12'], [new Error('fault'), '13'],
   ]) {
     control.solve = async () => {throw error;};
     const stream = await dispatch(control, '/moby.buildkit.v1.Control/Solve', controlMethod('Solve'), { ref: 'failed', frontend: 'dockerfile.v0' });

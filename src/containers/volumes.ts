@@ -1,9 +1,10 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { cp, lstat, mkdir, readFile, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises';
-import { dirname, join, posix, relative, resolve, sep } from 'node:path';
+import { lstat, mkdir, readFile, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { dirname, join, relative, resolve, sep } from 'node:path';
 import { ImageEngineError } from '../images/errors.js';
 import { type OciImageConfiguration } from '../images/types.js';
+import { cleanPath, mountTmpfsOptions, parseBind, parseTmpfsOptions, parseVolumesFrom } from './mount-options.js';
 import { ensureRootfsDestination } from './rootfs.js';
 import { lstatOrUndefined, resolveRootfsPath } from './rootfs-path.js';
 import { type ContainerMount, type JsonObject } from './types.js';
@@ -54,13 +55,23 @@ export class VolumeManager {
 
   async create(nameValue: string | undefined, driver = 'local', labels: Readonly<Record<string, string>> = {}, options: Readonly<Record<string, string>> | null = null, anonymous = false): Promise<VolumeRecord> {
     const name = nameValue || randomBytes(32).toString('hex');
-    if (!/^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(name)) {throw new ImageEngineError(400, 'Invalid volume name: ' + name);}
+    if (!/^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(name)) {
+      throw new ImageEngineError(400, 'create ' + name + ': "' + name + '" includes invalid characters for a local volume name, only '
+        + '"[a-zA-Z0-9][a-zA-Z0-9_.-]" are allowed. If you intended to pass a host directory, use absolute path');
+    }
     if (name.length < 2) {
-      throw new ImageEngineError(400, 'volume name is too short, names should be at least two alphanumeric characters');
+      throw new ImageEngineError(400, 'create ' + name + ': volume name is too short, names should be at least two alphanumeric characters');
     }
     if (anonymous) {labels = { ...labels, [ANONYMOUS_VOLUME_LABEL]: '' };}
     const normalizedOptions = normalizeVolumeOptions(options);
-    const normalizedDriver = driver === 'local' ? driver : this.requirePluginClient().canonicalName(driver);
+    let normalizedDriver = driver;
+    if (driver !== 'local') {
+      try {normalizedDriver = this.requirePluginClient().canonicalName(driver);}
+      catch (error) {
+        if (!(error instanceof ImageEngineError) || error.statusCode !== 404) {throw error;}
+        throw new ImageEngineError(404, 'create ' + name + ': error looking up volume plugin ' + driver + ': ' + error.message, { cause: error });
+      }
+    }
     if (normalizedDriver === 'local') {validateLocalVolumeOptions(normalizedOptions);}
     return this.withWriteLock(async () => {
       const existing = await this.getIfExists(name);
@@ -131,6 +142,7 @@ export class VolumeManager {
     return volume;
   }
 
+  /** Prepares the mounts of a new container. Anonymous volumes are removed again when that fails. */
   async attach(
     id: string,
     rootfs: string,
@@ -139,11 +151,32 @@ export class VolumeManager {
     config: JsonObject,
     resolveImageMount: ImageMountResolver,
   ): Promise<readonly ContainerMount[]> {
+    const created = new Set<string>();
+    try {return await this.attachMounts(id, rootfs, hostConfig, imageConfig, config, resolveImageMount, created);}
+    catch (error) {
+      for (const name of created) {await this.remove(name).catch(() => undefined);}
+      throw error;
+    }
+  }
+
+  private async attachMounts(
+    id: string,
+    rootfs: string,
+    hostConfig: JsonObject,
+    imageConfig: OciImageConfiguration,
+    config: JsonObject,
+    resolveImageMount: ImageMountResolver,
+    createdAnonymousVolumes: Set<string>,
+  ): Promise<readonly ContainerMount[]> {
     const mounts: ContainerMount[] = [];
     const clientMounts: ContainerMount[] = [];
-    const clientMountDestinations = new Set<string>();
     const mountedDestinations = new Set<string>();
-    const locallyCreatedAnonymousVolumes = new Set<string>();
+    const createVolume = async (name: string | undefined, driver: string, labels: Readonly<Record<string, string>>,
+      options: Parameters<VolumeManager['create']>[3], anonymous: boolean): Promise<VolumeRecord> => {
+      const volume = await this.create(name, driver, labels, options, anonymous);
+      if (anonymous) {createdAnonymousVolumes.add(volume.name);}
+      return volume;
+    };
     if (hostConfig.VolumeDriver !== undefined && hostConfig.VolumeDriver !== null && typeof hostConfig.VolumeDriver !== 'string') {
       throw new ImageEngineError(400, 'HostConfig.VolumeDriver must be a string');
     }
@@ -151,27 +184,18 @@ export class VolumeManager {
     const binds = hostConfig.Binds;
     if (Array.isArray(binds)) {
       for (const value of binds) {
-        if (typeof value !== 'string') {throw new ImageEngineError(400, 'Binds must contain strings');}
-        const parts = value.split(':');
-        if (parts.length < 2 || parts.length > 3 || !parts[1]?.startsWith('/')) {
-          throw new ImageEngineError(400, 'Bind mount must use /source:/destination[:options]');
-        }
-        const [sourceValue, destination, optionValue = 'rw'] = parts as [string, string, string?];
-        assertMountDestination(destination);
-        if (clientMountDestinations.has(destination)) {throw new ImageEngineError(400, 'Duplicate mount destination: ' + destination);}
-        clientMountDestinations.add(destination);
-        const options = parseBindMode(optionValue, !sourceValue.startsWith('/'));
+        const { source: sourceValue, destination, mode, options } = parseBind(value);
         const readWrite = !options.includes('ro');
         if (sourceValue.startsWith('/')) {
           await ensureHostPath(sourceValue);
           await ensureRootfsDestination(rootfs, destination, await isDirectory(sourceValue));
-          clientMounts.push({ type: 'bind', name: '', source: sourceValue, destination, driver: '', mode: optionValue, readWrite, propagation: options.find((option) => option.includes('private') || option.includes('shared') || option.includes('slave')) ?? 'rprivate', anonymous: false });
+          clientMounts.push({ type: 'bind', name: '', source: sourceValue, destination, driver: '', mode, readWrite, propagation: options.find((option) => /private|shared|slave/.test(option)) ?? 'rprivate', anonymous: false });
         } else {
-          const volume = await this.create(sourceValue || undefined, volumeDriver, {}, null, !sourceValue);
-          if (!sourceValue) {locallyCreatedAnonymousVolumes.add(volume.name);}
+          const volume = await createVolume(sourceValue || undefined, volumeDriver, {}, null, !sourceValue);
+          if (!sourceValue) {createdAnonymousVolumes.add(volume.name);}
           const noCopy = options.includes('nocopy') || options.includes('volume-nocopy');
-          const volumeSource = await this.mountVolume(id, rootfs, destination, volume, readWrite, optionValue, noCopy);
-          clientMounts.push({ type: 'volume', name: volume.name, source: volumeSource, destination, driver: volume.driver, mode: optionValue, readWrite, propagation: '', anonymous: !sourceValue,
+          const volumeSource = await this.mountVolume(id, rootfs, destination, volume, readWrite, mode, noCopy);
+          clientMounts.push({ type: 'volume', name: volume.name, source: volumeSource, destination, driver: volume.driver, mode, readWrite, propagation: '', anonymous: !sourceValue,
             ...(volume.driver !== 'local' ? { pluginSubpath: '' } : {}) });
         }
         mountedDestinations.add(destination);
@@ -180,18 +204,12 @@ export class VolumeManager {
 
     const explicitMounts = hostConfig.Mounts;
     if (Array.isArray(explicitMounts)) {
-      for (const raw of explicitMounts) {
-        if (!isJsonObject(raw)) {throw new ImageEngineError(400, 'Mount entries must be objects');}
-        const type = stringValue(raw, 'Type') ?? 'volume';
-        const destination = stringValue(raw, 'Target');
+      for (const raw of explicitMounts as JsonObject[]) {
+        const type = stringValue(raw, 'Type')!;
+        const destination = cleanPath(stringValue(raw, 'Target')!);
         const source = stringValue(raw, 'Source') ?? '';
-        if (!destination?.startsWith('/')) {throw new ImageEngineError(400, 'Mount Target must be an absolute container path');}
-        assertMountDestination(destination);
-        if (clientMountDestinations.has(destination)) {throw new ImageEngineError(400, 'Duplicate mount destination: ' + destination);}
-        clientMountDestinations.add(destination);
         const readWrite = raw.ReadOnly !== true;
         if (type === 'bind') {
-          if (!source.startsWith('/')) {throw new ImageEngineError(400, 'Bind mount Source must be an absolute host path');}
           await ensureHostPath(source, true);
           clientMounts.push({ type: 'bind', name: '', source, destination, driver: '', mode: readWrite ? 'rw' : 'ro', readWrite, propagation: stringValue(asObject(raw.BindOptions), 'Propagation') ?? 'rprivate', anonymous: false });
           await ensureRootfsDestination(rootfs, destination, await isDirectory(source));
@@ -214,13 +232,12 @@ export class VolumeManager {
           const driverOptions = driverConfig.Options === undefined
             ? null
             : stringRecordOrError(driverConfig.Options, 'VolumeOptions.DriverConfig.Options');
-          const volume = await this.create(source || undefined, driver, labels, driverOptions, !source);
-          if (!source) {locallyCreatedAnonymousVolumes.add(volume.name);}
+          const volume = await createVolume(source || undefined, driver, labels, driverOptions, !source);
+          if (!source) {createdAnonymousVolumes.add(volume.name);}
           const volumeSource = await this.mountVolume(id, rootfs, destination, volume, readWrite, readWrite ? 'rw' : 'ro', noCopy || subpath !== '', subpath);
           clientMounts.push({ type: 'volume', name: volume.name, source: volumeSource, destination, driver: volume.driver, mode: readWrite ? 'rw' : 'ro', readWrite, propagation: '', anonymous: !source,
             ...(volume.driver !== 'local' ? { pluginSubpath: subpath } : {}) });
         } else if (type === 'image') {
-          if (!source) {throw new ImageEngineError(400, 'Image mounts require a Source image reference');}
           if (raw.ImageOptions !== undefined && !isJsonObject(raw.ImageOptions)) {
             throw new ImageEngineError(400, 'ImageOptions must be an object');
           }
@@ -242,12 +259,10 @@ export class VolumeManager {
             propagation: '',
             anonymous: false,
           });
-        } else if (type === 'tmpfs') {
+        } else {
           const options = mountTmpfsOptions(raw.TmpfsOptions);
           clientMounts.push({ type: 'tmpfs', name: '', source: 'tmpfs', destination, driver: '', mode: readWrite ? 'rw' : 'ro', readWrite, propagation: '', anonymous: false,
             tmpfsOptions: await prepareTmpfsDestination(rootfs, destination, options) });
-        } else {
-          throw new ImageEngineError(400, 'Mount Type must be bind, volume, image, or tmpfs');
         }
         mountedDestinations.add(destination);
       }
@@ -255,9 +270,8 @@ export class VolumeManager {
 
     // Explicit tmpfs mounts replace the volumes that the image declares at the same path.
     if (isJsonObject(hostConfig.Tmpfs)) {
-      for (const [destination, rawOptions] of Object.entries(hostConfig.Tmpfs)) {
-        if (!destination.startsWith('/')) {throw new ImageEngineError(400, 'Tmpfs destinations must be absolute paths');}
-        if (mountedDestinations.has(destination)) {continue;}
+      for (const [path, rawOptions] of Object.entries(hostConfig.Tmpfs)) {
+        const destination = cleanPath(path);
         const options = typeof rawOptions === 'string' ? parseTmpfsOptions(rawOptions) : {};
         mounts.push({ type: 'tmpfs', name: '', source: 'tmpfs', destination, driver: '', mode: typeof rawOptions === 'string' ? rawOptions : 'rw', readWrite: options.ro !== true, propagation: '', anonymous: false,
           tmpfsOptions: await prepareTmpfsDestination(rootfs, destination, options) });
@@ -267,11 +281,10 @@ export class VolumeManager {
 
     const imageVolumes = imageConfig.config?.Volumes;
     if (isJsonObject(imageVolumes)) {
-      for (const destination of Object.keys(imageVolumes)) {
+      for (const path of Object.keys(imageVolumes)) {
+        const destination = cleanPath('/' + path);
         if (mountedDestinations.has(destination)) {continue;}
-        if (!destination.startsWith('/')) {throw new ImageEngineError(502, 'Image declares a volume with a non-absolute path');}
-        const volume = await this.create(undefined, volumeDriver, {}, null, true);
-        locallyCreatedAnonymousVolumes.add(volume.name);
+        const volume = await createVolume(undefined, volumeDriver, {}, null, true);
         const volumeSource = await this.mountVolume(id, rootfs, destination, volume, true, 'rw', false);
         mounts.push({ type: 'volume', name: volume.name, source: volumeSource, destination, driver: volume.driver, mode: 'rw', readWrite: true, propagation: '', anonymous: true,
           ...(volume.driver !== 'local' ? { pluginSubpath: '' } : {}) });
@@ -281,11 +294,10 @@ export class VolumeManager {
 
     const configVolumes = config.Volumes;
     if (isJsonObject(configVolumes)) {
-      for (const destination of Object.keys(configVolumes)) {
+      for (const path of Object.keys(configVolumes)) {
+        const destination = cleanPath('/' + path);
         if (mountedDestinations.has(destination)) {continue;}
-        if (!destination.startsWith('/')) {throw new ImageEngineError(400, 'Container volume destinations must be absolute paths');}
-        const volume = await this.create(undefined, volumeDriver, {}, null, true);
-        locallyCreatedAnonymousVolumes.add(volume.name);
+        const volume = await createVolume(undefined, volumeDriver, {}, null, true);
         const volumeSource = await this.mountVolume(id, rootfs, destination, volume, true, 'rw', false);
         mounts.push({ type: 'volume', name: volume.name, source: volumeSource, destination, driver: volume.driver, mode: 'rw', readWrite: true, propagation: '', anonymous: true,
           ...(volume.driver !== 'local' ? { pluginSubpath: '' } : {}) });
@@ -294,11 +306,13 @@ export class VolumeManager {
     }
 
     const volumesFrom = hostConfig.VolumesFrom;
-    if (volumesFrom !== undefined && volumesFrom !== null) {
-      if (!Array.isArray(volumesFrom)) {throw new ImageEngineError(400, 'VolumesFrom must be an array of strings');}
+    if (Array.isArray(volumesFrom)) {
       for (const rawReference of volumesFrom) {
         const { reference, readOnly } = parseVolumesFrom(rawReference);
-        const sourceContainer = await this.containers.get(reference);
+        const sourceContainer = await this.containers.get(reference).catch((error: unknown) => {
+          // Docker clients take a 404 for a missing image, and would try to pull it.
+          throw error instanceof ImageEngineError && error.statusCode === 404 ? new ImageEngineError(400, error.message, { cause: error }) : error;
+        });
         for (const sourceMount of sourceContainer.mounts) {
           const readWrite = sourceMount.readWrite && !readOnly;
           let inheritedMount: ContainerMount = {
@@ -340,9 +354,9 @@ export class VolumeManager {
           if (existingIndex >= 0) {
             const existing = mounts[existingIndex]!;
             if (existing.type === 'volume' && existing.anonymous
-              && locallyCreatedAnonymousVolumes.has(existing.name) && existing.name !== inheritedMount.name) {
+              && createdAnonymousVolumes.has(existing.name) && existing.name !== inheritedMount.name) {
               await this.remove(existing.name);
-              locallyCreatedAnonymousVolumes.delete(existing.name);
+              createdAnonymousVolumes.delete(existing.name);
             }
             mounts[existingIndex] = inheritedMount;
           } else {
@@ -358,9 +372,9 @@ export class VolumeManager {
       if (existingIndex >= 0) {
         const existing = mounts[existingIndex]!;
         if (existing.type === 'volume' && existing.anonymous
-          && locallyCreatedAnonymousVolumes.has(existing.name) && existing.name !== clientMount.name) {
+          && createdAnonymousVolumes.has(existing.name) && existing.name !== clientMount.name) {
           await this.remove(existing.name);
-          locallyCreatedAnonymousVolumes.delete(existing.name);
+          createdAnonymousVolumes.delete(existing.name);
         }
         mounts[existingIndex] = clientMount;
       } else {
@@ -420,8 +434,13 @@ export class VolumeManager {
   }
 
   async inUse(name: string): Promise<boolean> {
-    const containers = await this.containers.list();
-    return containers.some((container) => container.mounts.some((mount) => mount.type === 'volume' && mount.name === name));
+    return (await this.users(name)).length > 0;
+  }
+
+  /** Lists the containers that refer to a volume. */
+  async users(name: string): Promise<readonly string[]> {
+    return (await this.containers.list()).filter((container) =>
+      container.mounts.some((mount) => mount.type === 'volume' && mount.name === name)).map((container) => container.id);
   }
 
   async usesDriver(driver: string): Promise<boolean> {
@@ -450,14 +469,20 @@ export class VolumeManager {
       : { ...volume, mountpoint: await this.mountPluginVolume(volume, containerId) };
     const source = await resolveVolumeSubpath(sourceVolume, subpath);
     const sourceInfo = await lstat(source);
+    const inImage = await lstatOrUndefined(await resolveRootfsPath(rootfs, destination));
     const target = await ensureRootfsDestination(rootfs, destination, sourceInfo.isDirectory());
-    if (sourceInfo.isDirectory() && !noCopy) {
-      const [content, volumeContent] = await Promise.all([readdir(target), readdir(source)]);
-      if (content.length > 0 && volumeContent.length === 0) {
-        await cp(target, source, { recursive: true, force: false, errorOnExist: false, preserveTimestamps: true, verbatimSymlinks: true });
-      }
+    // An empty volume starts as a copy of the directory in the image, with its owner and mode.
+    if (sourceInfo.isDirectory() && !noCopy && inImage?.isDirectory() && (await readdir(source)).length === 0) {
+      await runSystemCommand('cp', ['--archive', '--no-target-directory', '--', target, source]);
     }
     return source;
+  }
+
+  /** Mounts the volumes of a container that have their own file system. The mounts end with the namespace of the daemon. */
+  async mountLocalVolumes(mounts: readonly ContainerMount[]): Promise<void> {
+    for (const mount of mounts) {
+      if (mount.type === 'volume' && mount.driver === 'local') {await this.ensureMounted(await this.get(mount.name));}
+    }
   }
 
   private async ensureMounted(volume: VolumeRecord): Promise<void> {
@@ -562,15 +587,6 @@ function stringRecordOrError(value: unknown, field: string): Readonly<Record<str
   }
   return value as Readonly<Record<string, string>>;
 }
-function parseVolumesFrom(value: unknown): Readonly<{ reference: string; readOnly: boolean }> {
-  if (typeof value !== 'string') {throw new ImageEngineError(400, 'VolumesFrom must contain strings');}
-  const parts = value.split(':');
-  const reference = parts[0]?.trim() ?? '';
-  if (!reference || parts.length > 2 || (parts.length === 2 && parts[1] !== 'ro' && parts[1] !== 'rw')) {
-    throw new ImageEngineError(400, 'VolumesFrom entries must use <container>[:<ro|rw>]');
-  }
-  return { reference, readOnly: parts[1] === 'ro' };
-}
 function withReadWriteMode(mode: string, readWrite: boolean): string {
   const options = mode.split(',').map((option) => option.trim()).filter((option) => option && option !== 'rw' && option !== 'ro');
   options.push(readWrite ? 'rw' : 'ro');
@@ -612,9 +628,12 @@ function errorMessage(error: unknown): string {return error instanceof Error ? e
 async function ensureHostPath(path: string, requireExisting = false): Promise<void> {
   try {await lstat(path);}
   catch (error) {
-    if (isMissingFile(error) && !requireExisting) {await mkdir(path, { recursive: true, mode: 0o755 });}
-    else if (isMissingFile(error)) {throw new ImageEngineError(400, 'Bind mount source does not exist: ' + path);}
-    else {throw error;}
+    if (!isMissingFile(error)) {throw error;}
+    if (requireExisting) {throw new ImageEngineError(400, 'invalid mount config for type "bind": bind source path does not exist: ' + path);}
+    await mkdir(path, { recursive: true, mode: 0o755 }).catch((failure: NodeJS.ErrnoException) => {
+      throw new ImageEngineError(500, "error while creating mount source path '" + path + "': mkdir " + (failure.path ?? path) + ': '
+        + (failure.code === 'EACCES' ? 'permission denied' : failure.message), { cause: failure });
+    });
   }
 }
 async function isDirectory(path: string): Promise<boolean> {
@@ -683,95 +702,6 @@ async function directorySize(path: string): Promise<number> {
   return size;
 }
 
-const tmpfsFlags = new Set(['rw', 'ro', 'suid', 'nosuid', 'dev', 'nodev', 'exec', 'noexec', 'sync', 'async', 'dirsync',
-  'atime', 'noatime', 'diratime', 'nodiratime', 'relatime', 'norelatime', 'strictatime', 'nostrictatime', 'tmpcopyup']);
-const tmpfsSettings = new Set(['size', 'mode', 'uid', 'gid', 'nr_inodes', 'nr_blocks', 'mpol']);
-
-function parseTmpfsOptions(value: string): Readonly<Record<string, unknown>> {
-  const result: Record<string, unknown> = {};
-  for (const option of value.split(',').filter(Boolean)) {
-    const separator = option.indexOf('=');
-    setTmpfsOption(result, separator < 0 ? option : option.slice(0, separator), separator < 0 ? undefined : option.slice(separator + 1));
-  }
-  return result;
-}
-
-function setTmpfsOption(result: Record<string, unknown>, key: string, setting: string | undefined): void {
-  if (setting === undefined ? !tmpfsFlags.has(key) : !tmpfsSettings.has(key)) {
-    throw new ImageEngineError(400, 'Invalid tmpfs option ' + JSON.stringify(setting === undefined ? key : key + '=' + setting));
-  }
-  if (setting === undefined) {
-    // The last flag of an opposing pair wins, as it does for mount.
-    delete result[key.startsWith('no') ? key.slice(2) : 'no' + key];
-    if (key === 'rw') {delete result.ro;}
-    if (key === 'ro') {delete result.rw;}
-    result[key] = true;
-  } else if (key === 'size') {result.size = parseSize(setting);}
-  else if (key === 'mode') {
-    if (!/^(?:0o)?[0-7]+$/.test(setting)) {throw new ImageEngineError(400, 'Invalid tmpfs mode: ' + setting);}
-    result.mode = Number.parseInt(setting.replace(/^0o/, ''), 8);
-  } else {result[key] = setting;}
-}
-
-function mountTmpfsOptions(value: unknown): Readonly<Record<string, unknown>> {
-  const options = asObject(value);
-  const result: Record<string, unknown> = {};
-  if (options.SizeBytes !== undefined && options.SizeBytes !== null) {
-    if (typeof options.SizeBytes !== 'number' || !Number.isSafeInteger(options.SizeBytes) || options.SizeBytes < 0) {
-      throw new ImageEngineError(400, 'TmpfsOptions.SizeBytes must be a non-negative integer');
-    }
-    if (options.SizeBytes > 0) {result.size = options.SizeBytes;}
-  }
-  if (options.Mode !== undefined && options.Mode !== null) {
-    if (typeof options.Mode !== 'number' || !Number.isSafeInteger(options.Mode) || options.Mode < 0 || options.Mode > 0o7777) {
-      throw new ImageEngineError(400, 'TmpfsOptions.Mode must be a valid file mode');
-    }
-    if (options.Mode > 0) {result.mode = options.Mode;}
-  }
-  if (options.Options !== undefined && options.Options !== null) {
-    if (!Array.isArray(options.Options)) {throw new ImageEngineError(400, 'TmpfsOptions.Options must be an array');}
-    for (const entry of options.Options as unknown[]) {
-      if (!Array.isArray(entry) || entry.length < 1 || entry.length > 2 || !entry.every((item): item is string => typeof item === 'string')) {
-        throw new ImageEngineError(400, 'TmpfsOptions.Options entries must contain a name and an optional value');
-      }
-      setTmpfsOption(result, entry[0]!, entry[1]);
-    }
-  }
-  return result;
-}
-
-const bindModeGroups: readonly (readonly string[])[] = [
-  ['rw', 'ro'],
-  ['z', 'Z'],
-  ['private', 'rprivate', 'shared', 'rshared', 'slave', 'rslave'],
-  ['consistent', 'cached', 'delegated'],
-  ['nocopy', 'volume-nocopy'],
-];
-
-/** Validates a bind mode. An ignored typo in `ro` would leave the source writable. */
-function parseBindMode(mode: string, volume: boolean): readonly string[] {
-  if (!mode) {return [];}
-  const options = mode.split(',');
-  const groups = options.map((option) => bindModeGroups.findIndex((group) => group.includes(option)));
-  if (groups.includes(-1) || new Set(groups).size !== groups.length || (!volume && groups.includes(4))) {
-    throw new ImageEngineError(400, 'invalid mode: ' + mode);
-  }
-  return options;
-}
-
-function assertMountDestination(destination: string): void {
-  if (posix.normalize(destination).replace(/\/+$/, '') === '') {
-    throw new ImageEngineError(400, "invalid mount specification: destination can't be '/'");
-  }
-}
-
-function parseSize(value: string): number | string {
-  const match = /^(\d+)([kmg]?)$/i.exec(value);
-  if (!match?.[1]) {return value;}
-  const suffix = match[2]?.toLowerCase();
-  const multiplier = suffix === 'g' ? 1024 ** 3 : suffix === 'm' ? 1024 ** 2 : suffix === 'k' ? 1024 : 1;
-  return Number(match[1]) * multiplier;
-}
 
 /** The runtime gives a tmpfs the mode of the directory below it. Docker uses 1777 when the image has none. */
 async function prepareTmpfsDestination(rootfs: string, destination: string, options: Readonly<Record<string, unknown>>):

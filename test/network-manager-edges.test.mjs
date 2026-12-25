@@ -89,13 +89,13 @@ test('Rootless network removal leaves host cleanup to its namespace manager', as
   t.mock.method(process, 'getuid', () => 1000);
   const { networks, store } = await fixture(t);
   await stubNetworkCommands(t, store.dataRoot);
-  networks.rootlessNamespaces.current = async () => ({ pid: 1234 });
+  networks.rootlessNamespaces.current = async () => ({ pid: 2 ** 22 + 1, directory: store.dataRoot });
   const created = await networks.createNetwork({ Name: 'rootless-remove' });
   await networks.removeNetwork(created.Id);
   await assert.rejects(networks.inspectNetwork(created.Id), { statusCode: 404 });
 
   store.get = async (id) => ({ id, network: { mode: 'bridge', rootless: true,
-    rootlessNamespace: { pid: 1234 }, endpointId: 'endpoint', interfaceName: 'eth0', networkId: created.Id,
+    rootlessNamespace: { pid: 2 ** 22 + 1, directory: store.dataRoot }, endpointId: 'endpoint', interfaceName: 'eth0', networkId: created.Id,
     bridgeName: 'dtsbr0', ipAddress: '172.30.1.2', ports: {} } });
   await networks.cleanupHostResources('rootless-container');
 
@@ -150,13 +150,16 @@ test('Container allocations include the selected mode network and reject unusabl
 test('Network inspection includes attached container endpoint details', async (t) => {
   const { networks, store } = await fixture(t);
   const created = await networks.createNetwork({ Name: 'attached-info' });
-  store.list = async () => [{ id: 'container-id', name: 'web', network: { mode: 'bridge', networkId: created.Id,
+  const attached = { id: 'container-id', name: 'web', state: { running: true }, network: { mode: 'bridge', networkId: created.Id,
     endpointId: 'endpoint-id', interfaceName: 'eth0', ipAddress: '172.30.91.7', prefixLength: 24,
-    macAddress: '02:42:ac:1e:5b:07', ports: {} } }];
+    macAddress: '02:42:ac:1e:5b:07', ports: {} } };
+  store.listForNetwork = async () => [attached];
   const network = await networks.inspectNetwork(created.Id);
   assert.deepEqual(network.Containers['container-id'], {
     Name: 'web', EndpointID: 'endpoint-id', MacAddress: '02:42:ac:1e:5b:07', IPv4Address: '172.30.91.7/24', IPv6Address: '',
   });
+  attached.state = { running: false };
+  assert.deepEqual((await networks.inspectNetwork(created.Id)).Containers, {});
 });
 
 test('Network lookup rejects ambiguous identifiers and malformed record files', async (t) => {
@@ -164,7 +167,10 @@ test('Network lookup rejects ambiguous identifiers and malformed record files', 
   networks.networkRecords = async () => [
     { id: 'abcdef01', name: 'first' }, { id: 'abcdef02', name: 'second' },
   ];
-  await assert.rejects(networks.inspectNetwork('abcdef'), { statusCode: 409 });
+  await assert.rejects(networks.inspectNetwork('abcdef'),
+    { statusCode: 400, message: 'network abcdef is ambiguous (2 matches found based on ID prefix)' });
+  networks.networkRecords = async () => [{ id: 'abcdef01', name: 'first' }, { id: '12345678', name: 'abc', options: {}, labels: {} }];
+  assert.equal((await networks.inspectNetwork('abc')).Id, '12345678', 'a name wins over the start of an ID');
 
   const records = join(store.dataRoot, 'networks', 'records');
   await writeFile(join(records, 'invalid.json'), '{');

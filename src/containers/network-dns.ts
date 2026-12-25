@@ -6,6 +6,7 @@ import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { parseEndpointLink } from './network.js';
+import { FALLBACK_NAMESERVER, reachableHostResolver, SLIRP_NAMESERVER } from './network-files.js';
 import { type ContainerNetwork, networkAttachments, type StoredContainer } from './types.js';
 import { ContainerStore, isJsonObject } from './store.js';
 import { networkNamespaceArgs } from './namespace-command.js';
@@ -133,13 +134,18 @@ export class NetworkDnsManager {
           }
         }
         Object.assign(records, linkedRecords);
-        const state: DnsState = { records, upstreams: await upstreamServers(target.hostConfig) };
+        const state: DnsState = { records, upstreams: await upstreamServers(target) };
         const statePath = networkDnsStatePath(this.containers, target.id);
         await writeJsonAtomically(statePath, state);
         const pidPath = networkDnsPidPath(this.containers, target.id);
         const enabled = dnsEndpoints.length > 0 && (!target.network.rootless || Boolean(target.network.bridgeName));
         if (target.state.running && enabled) {
-          await startContainerNetworkDns(target.state.pid, statePath, pidPath);
+          try {await startContainerNetworkDns(target.state.pid, statePath, pidPath);}
+          catch (error) {
+            // Another container can exit at any time. That must not fail the operation that updates the records.
+            const current = await this.containers.get(target.id).catch(() => undefined);
+            if (current?.state.running && current.state.pid === target.state.pid && await isRunningProcess(target.state.pid)) {throw error;}
+          }
         } else {
           await stopContainerNetworkDns(pidPath);
         }
@@ -169,10 +175,11 @@ export function networkDnsPidPath(containers: ContainerStore, containerId: strin
 
 export async function startContainerNetworkDns(pid: number, statePath: string, pidPath: string): Promise<void> {
   const readyPath = pidPath + '.ready';
-  await run('nsenter', ['--target', String(pid), '--net', 'ip', 'address', 'replace', '127.0.0.11/8', 'dev', 'lo']);
-  await run('nsenter', ['--target', String(pid), '--net', 'ip', 'link', 'set', 'lo', 'up']);
+  // Every change of a network refreshes all of its containers, and most of them already have the service.
   const existing = await readPid(pidPath);
   if (existing && await isNetworkDnsProcess(existing, statePath, pid)) {return;}
+  await run('nsenter', ['--target', String(pid), '--net', 'ip', 'address', 'replace', '127.0.0.11/8', 'dev', 'lo']);
+  await run('nsenter', ['--target', String(pid), '--net', 'ip', 'link', 'set', 'lo', 'up']);
   await rm(pidPath, { force: true });
   await rm(readyPath, { force: true });
   const serverPath = fileURLToPath(new URL('./network-dns.js', import.meta.url));
@@ -201,38 +208,6 @@ export async function startContainerNetworkDns(pid: number, statePath: string, p
   process.kill(child.pid, 'SIGTERM');
   await rm(pidPath, { force: true });
   throw new Error('The container DNS service did not become ready');
-}
-
-const dnsRequestPath = (pidPath: string): string => pidPath + '.request';
-
-/**
- * Called by the network hook of a rootless container before its process starts. The hook runs in the PID
- * namespace of the container, so the DNS service has to be started by the daemon. Waits until it answered.
- */
-export async function requestNetworkDns(pidPath: string, timeout = 5_000): Promise<void> {
-  const requestPath = dnsRequestPath(pidPath);
-  // /proc still belongs to the host here, so this is the process ID that the daemon sees.
-  const pid = await readlink('/proc/self');
-  await writeFile(requestPath + '.tmp', pid, { mode: 0o600 });
-  await rename(requestPath + '.tmp', requestPath);
-  const deadline = Date.now() + timeout;
-  while (Date.now() < deadline && await readFile(requestPath).then(() => true, () => false)) {await delay(10);}
-  await rm(requestPath, { force: true });
-}
-
-/** Starts the DNS service for a container whose network hook asks for it. */
-export async function answerNetworkDnsRequest(statePath: string, pidPath: string, signal: AbortSignal): Promise<void> {
-  const requestPath = dnsRequestPath(pidPath);
-  while (!signal.aborted) {
-    const pid = await readPid(requestPath);
-    if (pid) {
-      try {await startContainerNetworkDns(pid, statePath, pidPath);}
-      finally {await rm(requestPath, { force: true });}
-      return;
-    }
-    try {await delay(10, undefined, { ref: false, signal });}
-    catch (error) {if (!signal.aborted) {throw error;}}
-  }
 }
 
 export async function stopContainerNetworkDns(pidPath: string): Promise<void> {
@@ -266,6 +241,11 @@ async function run(command: string, args: readonly string[]): Promise<void> {
   });
 }
 
+async function isRunningProcess(pid: number): Promise<boolean> {
+  const status = await readFile('/proc/' + pid + '/stat', 'utf8').catch(() => '');
+  return status !== '' && !/^[ZX]/.test(status.slice(status.lastIndexOf(')') + 2));
+}
+
 async function readPid(path: string): Promise<number | undefined> {
   const value = Number((await readFile(path, 'utf8').catch(() => '')).trim());
   return Number.isSafeInteger(value) && value > 1 ? value : undefined;
@@ -291,16 +271,12 @@ function isMissingProcess(error: unknown): boolean {
     && (error as NodeJS.ErrnoException).code === 'ESRCH';
 }
 
-async function upstreamServers(hostConfig: Readonly<Record<string, unknown>>): Promise<readonly string[]> {
-  const configured = Array.isArray(hostConfig.Dns)
-    ? hostConfig.Dns.filter((value): value is string => typeof value === 'string' && isIP(value) !== 0 && value !== '127.0.0.11')
+async function upstreamServers(container: StoredContainer): Promise<readonly string[]> {
+  const configured = Array.isArray(container.hostConfig.Dns)
+    ? container.hostConfig.Dns.filter((value): value is string => typeof value === 'string' && isIP(value) !== 0 && value !== '127.0.0.11')
     : [];
   if (configured.length > 0) {return [...new Set(configured)];}
-  const resolverConfig = await readFile('/etc/resolv.conf', 'utf8').catch(() => '');
-  const servers = resolverConfig.split('\n')
-    .map((line) => /^\s*nameserver\s+([^\s#]+)/.exec(line)?.[1])
-    .filter((value): value is string => typeof value === 'string' && isIP(value) !== 0 && !value.startsWith('127.') && value !== '::1');
-  return servers.length > 0 ? [...new Set(servers)] : ['1.1.1.1'];
+  return container.network.rootless ? [SLIRP_NAMESERVER] : (await reachableHostResolver()).nameservers;
 }
 
 function containerDnsNames(container: StoredContainer, endpoint: ReturnType<typeof networkAttachments>[number]): readonly string[] {
@@ -604,7 +580,7 @@ async function readDnsState(path: string): Promise<DnsState> {
       return { records: value.records as Record<string, DnsAddressRecord>, upstreams: value.upstreams as string[] };
     }
   } catch { /* The next state refresh will replace unreadable data. */ }
-  return { records: {}, upstreams: ['1.1.1.1'] };
+  return { records: {}, upstreams: [FALLBACK_NAMESERVER] };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

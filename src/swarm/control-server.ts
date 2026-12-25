@@ -1,39 +1,30 @@
 import { createHash, randomUUID, X509Certificate } from 'node:crypto';
-import { fileURLToPath } from 'node:url';
 import {
+  Metadata,
   Server,
   ServerCredentials,
-  loadPackageDefinition,
   status as grpcStatus,
-  type ServiceDefinition,
   type ServerReadableStream,
   type ServerUnaryCall,
   type ServerWritableStream,
   type UntypedServiceImplementation,
 } from '@grpc/grpc-js';
-import { loadSync } from '@grpc/proto-loader';
 import { ImageEngineError } from '../images/errors.js';
 import { ContainerEngine } from '../containers/engine.js';
+import { MANAGER_JOIN_REFUSED } from './client.js';
 import { SwarmEngine } from './engine.js';
+import { SwarmLogBroker } from './log-broker.js';
+import { swarmKitApi } from './proto.js';
 
 type RpcObject = Record<string, unknown>;
 type UnaryCall = ServerUnaryCall<RpcObject, RpcObject>;
 type WritableCall = ServerWritableStream<RpcObject, RpcObject>;
 type ReadableCall = ServerReadableStream<RpcObject, RpcObject>;
 type RpcCallback = (error: Error | null, response?: RpcObject) => void;
-type ServicePackage = Readonly<{
-  CA: { service: ServiceDefinition };
-  NodeCA: { service: ServiceDefinition };
-  Dispatcher: { service: ServiceDefinition };
-}>;
 type Session = Readonly<{ nodeId: string; role: 'manager' | 'worker'; certificateFingerprint: string; lastHeartbeatAt: number }>;
 
-const loadedPackage = loadPackageDefinition(loadSync(fileURLToPath(new URL('./swarmkit.proto', import.meta.url)), {
-  defaults: true,
-  enums: Number,
-  longs: Number,
-  oneofs: true,
-})) as unknown as { docker: { swarmkit: { v1: ServicePackage } } };
+/** A node that sends no heartbeat for this long is down. A daemon that starts again is back sooner, and its tasks stay. */
+const HEARTBEAT_TIMEOUT = 15_000;
 
 class OptionalClientCertificateCredentials extends ServerCredentials {
   constructor(rootCACert: string, certificate: string, privateKey: string) {
@@ -55,6 +46,8 @@ export class SwarmControlServer {
   private renewalTimer: NodeJS.Timeout | undefined;
   private renewingCertificate = false;
   private readonly sessions = new Map<string, Session>();
+  /** The logs of the containers on worker nodes. */
+  readonly logs = new SwarmLogBroker();
 
   constructor(private readonly swarm: SwarmEngine, private readonly containers: ContainerEngine) {}
 
@@ -64,9 +57,10 @@ export class SwarmControlServer {
     if (!identity) {return;}
 
     const server = new Server();
-    server.addService(loadedPackage.docker.swarmkit.v1.CA.service, this.caImplementation() as UntypedServiceImplementation);
-    server.addService(loadedPackage.docker.swarmkit.v1.NodeCA.service, this.nodeCAImplementation() as UntypedServiceImplementation);
-    server.addService(loadedPackage.docker.swarmkit.v1.Dispatcher.service, this.dispatcherImplementation() as UntypedServiceImplementation);
+    server.addService(swarmKitApi.docker.swarmkit.v1.CA.service, this.caImplementation() as UntypedServiceImplementation);
+    server.addService(swarmKitApi.docker.swarmkit.v1.NodeCA.service, this.nodeCAImplementation() as UntypedServiceImplementation);
+    server.addService(swarmKitApi.docker.swarmkit.v1.Dispatcher.service, this.dispatcherImplementation() as UntypedServiceImplementation);
+    server.addService(swarmKitApi.docker.swarmkit.v1.LogBroker.service, this.logBrokerImplementation() as UntypedServiceImplementation);
     const credentials = new OptionalClientCertificateCredentials(
       identity.rootCACert,
       identity.managerCertificate,
@@ -77,6 +71,10 @@ export class SwarmControlServer {
       server.bindAsync(address, credentials, (error) => error ? reject(error) : resolve());
     });
     this.server = server;
+    // The nodes connect again. Until then they count as connected, as long as after their last heartbeat.
+    for (const nodeId of await this.swarm.connectedNodes()) {
+      this.sessions.set(randomUUID(), { nodeId, role: 'worker', certificateFingerprint: '', lastHeartbeatAt: Date.now() });
+    }
     this.expiryTimer = setInterval(() => {void this.expireSessions();}, 5_000);
     this.expiryTimer.unref();
     this.renewalTimer = setInterval(() => {void this.renewManagerCertificate();}, 60 * 60 * 1_000);
@@ -89,7 +87,6 @@ export class SwarmControlServer {
     this.server = undefined;
     if (this.expiryTimer) {clearInterval(this.expiryTimer); this.expiryTimer = undefined;}
     if (this.renewalTimer) {clearInterval(this.renewalTimer); this.renewalTimer = undefined;}
-    const connectedNodes = new Set([...this.sessions.values()].map((session) => session.nodeId));
     this.sessions.clear();
     await new Promise<void>((resolve) => {
       const timer = setTimeout(() => {
@@ -102,9 +99,6 @@ export class SwarmControlServer {
         resolve();
       });
     });
-    await Promise.all([...connectedNodes].map((nodeId) => this.swarm.markNodeDisconnected(nodeId).catch((error: unknown) => {
-      console.error('Swarm node shutdown update failed:', error instanceof Error ? error.message : String(error));
-    })));
   }
 
   private async renewManagerCertificate(): Promise<void> {
@@ -151,6 +145,10 @@ export class SwarmControlServer {
             availability,
             ...(renewal ? { renewal: { nodeId: renewal.nodeId, role: renewal.role } } : {}),
           });
+          if (issued.role === 'manager' && !renewal) {
+            await this.swarm.removeNode(issued.nodeId, true);
+            throw rpcError(grpcStatus.FAILED_PRECONDITION, MANAGER_JOIN_REFUSED);
+          }
           callback(null, { nodeId: issued.nodeId, nodeMembership: 1 });
         })().catch((error: unknown) => callback(toRpcError(error)));
       },
@@ -166,7 +164,7 @@ export class SwarmControlServer {
   private dispatcherImplementation(): RpcObject {
     return {
       session: (call: WritableCall): void => {
-        void this.handleSession(call).catch((error: unknown) => call.destroy(toRpcError(error)));
+        void this.handleSession(call).catch((error: unknown) => endCall(call, error));
       },
       heartbeat: (call: UnaryCall, callback: RpcCallback): void => {
         void this.requireSession(call, call.request.sessionId).then((session) => {
@@ -202,7 +200,6 @@ export class SwarmControlServer {
               await this.swarm.updateTaskRuntime(taskId, {
                 state,
                 message: typeof status.message === 'string' ? status.message : '',
-                ...(state === 'complete' ? { desiredState: 'complete' } : {}),
                 ...(typeof status.err === 'string' && status.err ? { error: status.err } : {}),
                 ...(typeof container.containerId === 'string' && container.containerId ? { containerId: container.containerId } : {}),
                 ...(typeof container.pid === 'number' ? { pid: container.pid } : {}),
@@ -217,18 +214,51 @@ export class SwarmControlServer {
         }, (error: unknown) => callback(toRpcError(error)));
       },
       assignments: (call: WritableCall): void => {
-        void this.handleAssignments(call).catch((error: unknown) => call.destroy(toRpcError(error)));
+        void this.handleAssignments(call).catch((error: unknown) => endCall(call, error));
       },
       tasks: (call: WritableCall): void => {
         void this.requireSession(call, call.request.sessionId).then((session) => {
-          if (!session) {call.destroy(rpcError(grpcStatus.UNAUTHENTICATED, 'Dispatcher session is not active')); return;}
+          if (!session) {endCall(call, rpcError(grpcStatus.UNAUTHENTICATED, 'Dispatcher session is not active')); return;}
           call.write({ tasks: [] });
-        }, (error: unknown) => call.destroy(toRpcError(error)));
+        }, (error: unknown) => endCall(call, error));
+      },
+    };
+  }
+
+  private logBrokerImplementation(): RpcObject {
+    return {
+      listenSubscriptions: (call: WritableCall): void => {
+        call.on('error', () => undefined);
+        void this.authenticateDispatcherCall(call).then((node) => {
+          if (!node) {throw rpcError(grpcStatus.UNAUTHENTICATED, 'A valid Swarm node certificate is required');}
+          const disconnect = this.logs.listen(node.nodeId, ({ subscription, close }) => {
+            const { id, taskId, ...request } = subscription;
+            call.write({ id, selector: { taskIds: [taskId] }, close, runtimePayload: Buffer.from(JSON.stringify(request)) });
+          });
+          for (const event of ['cancelled', 'close', 'error']) {call.once(event, disconnect);}
+          call.sendMetadata(new Metadata());
+        }).catch((error: unknown) => endCall(call, error));
+      },
+      publishLogs: (call: ReadableCall, callback: RpcCallback): void => {
+        void (async () => {
+          const node = await this.authenticateDispatcherCall(call);
+          if (!node) {throw rpcError(grpcStatus.UNAUTHENTICATED, 'A valid Swarm node certificate is required');}
+          for await (const value of call) {
+            const message = asObject(value);
+            const id = String(message.subscriptionId);
+            const content = asBuffer(message.runtimePayload);
+            if (content.length > 0 && !await this.logs.publish(node.nodeId, id, content)) {break;}
+            if (message.close === true) {this.logs.finish(node.nodeId, id);}
+          }
+          callback(null, {});
+        })().catch((error: unknown) => callback(toRpcError(error)));
       },
     };
   }
 
   private async handleSession(call: WritableCall): Promise<void> {
+    // The connection may break at any time. Only the time without a heartbeat ends the session.
+    call.on('error', () => undefined);
     const authenticated = await this.authenticateDispatcherCall(call);
     if (!authenticated) {throw rpcError(grpcStatus.UNAUTHENTICATED, 'A valid Swarm node certificate is required');}
     const description = call.request.description;
@@ -247,19 +277,10 @@ export class SwarmControlServer {
       networkBootstrapKeys: [],
       rootCa: Buffer.from(identity.rootCACert),
     });
-    const removeSession = (): void => {
-      if (!this.sessions.delete(sessionId)) {return;}
-      if ([...this.sessions.values()].some((session) => session.nodeId === authenticated.nodeId)) {return;}
-      void this.swarm.markNodeDisconnected(authenticated.nodeId).then(() => this.syncManagerNetworkPeers()).catch((error: unknown) => {
-        console.error('Swarm node disconnect update failed:', error instanceof Error ? error.message : String(error));
-      });
-    };
-    call.once('cancelled', removeSession);
-    call.once('close', removeSession);
-    call.once('error', removeSession);
   }
 
   private async handleAssignments(call: WritableCall): Promise<void> {
+    call.on('error', () => undefined);
     const session = await this.requireSession(call, call.request.sessionId);
     if (!session) {throw rpcError(grpcStatus.UNAUTHENTICATED, 'Dispatcher session is not active');}
     let previousFingerprint = '';
@@ -272,11 +293,19 @@ export class SwarmControlServer {
         const assignmentState = await this.swarm.dispatcherNetworkPeers();
         const networkState = await this.syncManagerNetworkPeers(assignmentState);
         const assignments = await this.swarm.dispatcherAssignments(session.nodeId);
-        const changes = await Promise.all(assignments.map(async (envelope) => ({
-          assignment: { task: dispatcherTask(await this.assignmentEnvelope(envelope, assignmentState, networkState)) },
-          action: 0,
-        })));
-        const runtimePayload = Buffer.from(JSON.stringify({ networks: networkState, dataPathPort: assignmentState.dataPathPort }), 'utf8');
+        const changes: Record<string, unknown>[] = [];
+        for (const envelope of assignments) {
+          const { ID, Status } = asObject(envelope.task);
+          try {
+            changes.push({ assignment: { task: dispatcherTask(await this.assignmentEnvelope(envelope, assignmentState, networkState)) }, action: 0 });
+          } catch (error) {
+            // A task that cannot start does not hold up the others of the node. One that runs goes on.
+            if (asObject(Status).State === 'assigned') {await this.swarm.rejectTask(String(ID), error); continue;}
+            changes.push({ assignment: { task: dispatcherTask({ ...envelope, dataPathPort: assignmentState.dataPathPort }) }, action: 0 });
+          }
+        }
+        const endedTasks = await this.swarm.endedTasks(session.nodeId);
+        const runtimePayload = Buffer.from(JSON.stringify({ networks: networkState, dataPathPort: assignmentState.dataPathPort, endedTasks }), 'utf8');
         const fingerprint = createHash('sha256').update(JSON.stringify({ changes, runtimePayload }, (_key, value: unknown) =>
           Buffer.isBuffer(value) ? value.toString('base64') : value)).digest('hex');
         if (fingerprint === previousFingerprint || closed) {return;}
@@ -285,7 +314,7 @@ export class SwarmControlServer {
       } finally {sending = false;}
     };
     const timer = setInterval(() => {
-      void sendAssignments().catch((error: unknown) => call.destroy(toRpcError(error)));
+      void sendAssignments().catch((error: unknown) => endCall(call, error));
     }, 1_000);
     timer.unref();
     const close = (): void => {
@@ -293,9 +322,7 @@ export class SwarmControlServer {
       closed = true;
       clearInterval(timer);
     };
-    call.once('cancelled', close);
-    call.once('close', close);
-    call.once('error', close);
+    for (const event of ['cancelled', 'close', 'error', 'finish']) {call.once(event, close);}
     await sendAssignments();
   }
 
@@ -386,8 +413,10 @@ export class SwarmControlServer {
         await this.containers.updateSwarmNetworkReservations(networkId, activeReservations[networkId] ?? []);
       }
     }
+    const registryAuth = typeof task.ServiceID === 'string' ? await this.swarm.serviceRegistryAuth(task.ServiceID) : undefined;
     return {
       ...envelope,
+      ...(registryAuth ? { registryAuth } : {}),
       task: { ...task, NetworkReservations: taskReservations },
       networks: assignedNetworks,
       dataPathPort: assignmentState.dataPathPort,
@@ -436,7 +465,7 @@ export class SwarmControlServer {
   }
 
   private async expireSessions(): Promise<void> {
-    const cutoff = Date.now() - 15_000;
+    const cutoff = Date.now() - HEARTBEAT_TIMEOUT;
     const disconnected = new Set<string>();
     for (const [sessionId, session] of this.sessions) {
       if (session.lastHeartbeatAt < cutoff) {
@@ -578,6 +607,11 @@ function peerAddress(peer: string): string {
   const value = peer.replace(/^ipv[46]:/, '');
   const match = /^(.*):\d+$/.exec(value);
   return (match?.[1] ?? value).replace(/^\[|\]$/g, '');
+}
+
+/** Ends a streaming call with an error. The other side would not notice a call that is only destroyed. */
+function endCall(call: WritableCall, error: unknown): void {
+  call.emit('error', toRpcError(error));
 }
 
 function rpcError(code: number, message: string): Error & { code: number } {

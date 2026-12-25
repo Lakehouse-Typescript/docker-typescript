@@ -7,139 +7,26 @@ import { isDeepStrictEqual } from 'node:util';
 import { type EngineConfig } from '../daemon/config.js';
 import { ImageEngineError } from '../images/errors.js';
 import { isJsonObject } from '../containers/store.js';
-import { generate as generateCertificate } from 'selfsigned';
-import { createNodeIdentity, signCertificateRequest, validateCertificateRequest, type SwarmNodeRole } from './certificates.js';
+import { createNodeIdentity, createRootCertificate, signCertificateRequest, validateCertificateRequest, type SwarmNodeRole } from './certificates.js';
+import { LOG_DRIVERS, NETWORK_DRIVERS } from '../engine/built-in-drivers.js';
+import { randomName } from '../engine/random-name.js';
 import { requestJoinCertificate } from './client.js';
+import { isCurrentTask, isGlobalService, isJobService, isTerminalTaskState, isWantedTask, orchestrate, type SchedulingNode } from './orchestrator.js';
+import { DEFAULT_SWARM_POOLS, SWARM_LOCKED } from './state.js';
+import type { EncryptedResourceData, EncryptedSwarmState, ServiceNetworkVirtualIP, StoredConfig, StoredDriver, StoredRemoteNode, StoredSecret, StoredService,
+  StoredTask, SwarmState, TaskNetworkReservation } from './state.js';
 
-type SwarmState = {
-  schema: 1;
-  id: string;
-  index: number;
-  version: number;
-  createdAt: string;
-  updatedAt: string;
-  spec: Record<string, unknown>;
-  defaultAddrPool: string[];
-  subnetSize: number;
-  dataPathPort: number;
-  listenAddr: string;
-  advertiseAddr: string;
-  dataPathAddr: string;
-  rootCACert: string;
-  rootCAKey: string;
-  managerCertificate?: string;
-  managerPrivateKey?: string;
-  nodeCertificate?: string;
-  nodePrivateKey?: string;
-  remoteAddrs?: string[];
-  workerJoinToken: string;
-  managerJoinToken: string;
-  unlockKey: string;
-  secretKey: string;
-  configs: StoredConfig[];
-  secrets: StoredSecret[];
-  services: StoredService[];
-  tasks: StoredTask[];
-  remoteNodes?: StoredRemoteNode[];
-  node: {
-    id: string;
-    version: number;
-    createdAt: string;
-    updatedAt: string;
-    spec: Record<string, unknown>;
-  };
-};
-type StoredRemoteNode = {
-  id: string;
-  role: SwarmNodeRole;
-  availability: 'active' | 'pause' | 'drain';
-  name: string;
-  labels: Record<string, string>;
-  version: number;
-  createdAt: string;
-  updatedAt: string;
-  csr: string;
-  certificate: string;
-  status: 'ready' | 'down';
-  address: string;
-  description?: Record<string, unknown>;
-};
-type StoredDriver = Readonly<{ Name: string; Options: Readonly<Record<string, string>> }>;
-type EncryptedResourceData = Readonly<{ iv: string; tag: string; ciphertext: string }>;
-type StoredConfig = {
-  id: string;
-  version: number;
-  createdAt: string;
-  updatedAt: string;
-  spec: { Name: string; Labels: Record<string, string>; Data: string; Templating?: StoredDriver };
-};
-type StoredSecret = {
-  id: string;
-  version: number;
-  createdAt: string;
-  updatedAt: string;
-  spec: { Name: string; Labels: Record<string, string>; Driver?: StoredDriver; Templating?: StoredDriver };
-  encryptedData: EncryptedResourceData;
-};
-type StoredService = {
-  id: string;
-  version: number;
-  createdAt: string;
-  updatedAt: string;
-  spec: Record<string, unknown>;
-  previousSpec?: Record<string, unknown>;
-  updateStatus?: Record<string, unknown>;
-  jobIteration?: number;
-  lastExecution?: string;
-  allocatedEndpointPorts?: Record<string, unknown>[];
-  networkVirtualIPs?: Record<string, ServiceNetworkVirtualIP>;
-};
-type StoredTask = {
-  id: string;
-  version: number;
-  createdAt: string;
-  updatedAt: string;
-  name: string;
-  labels: Record<string, string>;
-  spec: Record<string, unknown>;
-  serviceId: string;
-  slot: number;
-  nodeId: string;
-  status: Record<string, unknown>;
-  desiredState: string;
-  containerId?: string;
-  attempt?: number;
-  jobIteration?: number;
-  networksAttachments?: Record<string, unknown>[];
-  networkReservations?: Record<string, TaskNetworkReservation>;
-};
-type TaskNetworkReservation = Readonly<{
-  IPv4Address?: string;
-  IPv6Address?: string;
-  IPv4Addresses?: readonly string[];
-  IPv6Addresses?: readonly string[];
-}>;
-type ServiceNetworkVirtualIP = Readonly<{
-  IPv4Address?: string;
-  IPv6Address?: string;
-  IPv4PrefixLength?: number;
-  IPv6PrefixLength?: number;
-}>;
-type EncryptedSwarmState = Readonly<{
-  schema: 1;
-  format: 'aes-256-gcm';
-  kdf: 'pbkdf2-sha256';
-  iterations: number;
-  salt: string;
-  iv: string;
-  tag: string;
-  ciphertext: string;
-}>;
+const NOT_A_MANAGER = 'This node is not a swarm manager. Use "docker swarm init" or "docker swarm join" to connect this node to swarm and try again.';
+
+const IS_A_WORKER = "This node is not a swarm manager. Worker nodes can't be used to view or modify cluster state. "
+  + 'Please run this command on a manager node or promote the current node to a manager.';
+const ALREADY_IN_SWARM = 'This node is already part of a swarm. Use "docker swarm leave" to leave this swarm and join another one.';
 
 const defaultSwarmSpec: Record<string, unknown> = {
-  Name: hostname(),
+  Name: 'default',
+  Labels: {},
   Orchestration: { TaskHistoryRetentionLimit: 5 },
-  Raft: { SnapshotInterval: 10000, KeepOldSnapshots: 0, LogEntriesForSlowFollowers: 500, ElectionTick: 3, HeartbeatTick: 1 },
+  Raft: { SnapshotInterval: 10000, KeepOldSnapshots: 0, LogEntriesForSlowFollowers: 500, ElectionTick: 10, HeartbeatTick: 1 },
   Dispatcher: { HeartbeatPeriod: 5_000_000_000 },
   CAConfig: { NodeCertExpiry: 7_776_000_000_000_000, ExternalCAs: [] },
   EncryptionConfig: { AutoLockManagers: false },
@@ -154,10 +41,20 @@ export class SwarmEngine {
   private unlockedState: SwarmState | undefined;
   private locked = false;
 
+  private readonly changeListeners = new Set<() => void>();
+
   constructor(dataRoot: string, private readonly config: EngineConfig) {
     this.directory = join(dataRoot, 'swarm');
     this.statePath = join(this.directory, 'state.json');
   }
+
+  /** Calls the listener when there may be new work for the tasks. */
+  onChange(listener: () => void): () => void {
+    this.changeListeners.add(listener);
+    return () => {this.changeListeners.delete(listener);};
+  }
+
+  private changed(): void {for (const listener of this.changeListeners) {listener();}}
 
   async initialize(): Promise<void> {
     await mkdir(this.directory, { recursive: true, mode: 0o700 });
@@ -168,11 +65,6 @@ export class SwarmEngine {
         if (latest.node.spec.Role === 'manager') {
           await this.ensureSecurityMaterial(latest);
           latest = await this.requireState();
-          const bounded = trimTaskHistory(latest);
-          if (bounded !== latest) {
-            await this.writeState(bounded);
-            latest = await this.requireState();
-          }
           let changed = false;
           let services = [...latest.services];
           for (const [index, service] of services.entries()) {
@@ -193,8 +85,10 @@ export class SwarmEngine {
     if (body.ForceNewCluster !== undefined && typeof body.ForceNewCluster !== 'boolean') {
       throw new ImageEngineError(400, 'ForceNewCluster must be a boolean');
     }
+    const forceNewCluster = body.ForceNewCluster === true;
     const current = await this.readState();
-    if ((current || this.locked) && body.ForceNewCluster !== true) {throw new ImageEngineError(503, 'This node is already part of a swarm');}
+    if ((current || this.locked) && !forceNewCluster) {throw new ImageEngineError(503, ALREADY_IN_SWARM);}
+    if (this.locked || (current && current.node.spec.Role !== 'manager')) {throw new ImageEngineError(503, IS_A_WORKER);}
     const listenAddr = normalizeAddress(body.ListenAddr, 'ListenAddr', '0.0.0.0:2377', 2377);
     const listenPort = addressPort(listenAddr);
     const advertiseAddr = normalizeAddress(body.AdvertiseAddr, 'AdvertiseAddr', detectAdvertiseAddress(listenPort), listenPort);
@@ -206,13 +100,18 @@ export class SwarmEngine {
     }
     const requestedSubnetSize = numberField(body, 'SubnetSize', 24);
     if (!Number.isSafeInteger(requestedSubnetSize) || requestedSubnetSize < 0 || requestedSubnetSize > 29) {
-      throw new ImageEngineError(400, 'SubnetSize must be an integer from 0 to 29');
+      throw new ImageEngineError(400, 'subnet size is out of range: ' + requestedSubnetSize);
     }
     const subnetSize = requestedSubnetSize || 24;
-    const defaultAddrPool = stringArray(body.DefaultAddrPool, 'DefaultAddrPool');
-    for (const pool of defaultAddrPool) {validateCidr(pool, 'DefaultAddrPool');}
+    const defaultAddrPool = stringArray(body.DefaultAddrPool, 'DefaultAddrPool').map((pool) => pool.trim());
+    for (const pool of defaultAddrPool) {
+      if (cidrPrefix(pool, 'DefaultAddrPool') > subnetSize) {
+        throw new ImageEngineError(400, 'invalid CIDR: "' + pool + '". Subnet size is too small for pool: ' + subnetSize);
+      }
+    }
     const inputSpec = body.Spec === undefined ? {} : body.Spec;
     if (!isJsonObject(inputSpec)) {throw new ImageEngineError(400, 'Spec must be a JSON object');}
+    if (current) {return this.restartCluster(inputSpec, { listenAddr, advertiseAddr, dataPathAddr });}
     const spec = mergeSwarmSpec(inputSpec);
     const now = new Date().toISOString();
     const id = newObjectId();
@@ -253,11 +152,24 @@ export class SwarmEngine {
       },
     };
     await this.withWriteLock(async () => {
-      const latest = await this.readState();
-      if ((latest || this.locked) && body.ForceNewCluster !== true) {throw new ImageEngineError(503, 'This node is already part of a swarm');}
+      if (await this.readState() || this.locked) {throw new ImageEngineError(503, ALREADY_IN_SWARM);}
       await this.writeState(state);
     });
     return nodeId;
+  }
+
+  /** Makes this node the only manager. The services, secrets and workers of the swarm stay. */
+  private async restartCluster(spec: Readonly<Record<string, unknown>>,
+    addresses: Readonly<{ listenAddr: string; advertiseAddr: string; dataPathAddr: string }>): Promise<string> {
+    const id = await this.withWriteLock(async () => {
+      const state = await this.requireManager();
+      const index = state.index + 1;
+      await this.writeState({ ...state, ...addresses, index, version: index, updatedAt: new Date().toISOString(),
+        spec: mergeSwarmSpec({ ...state.spec, ...spec }), remoteNodes: (state.remoteNodes ?? []).filter((node) => node.role !== 'manager') });
+      return state.node.id;
+    });
+    this.changed();
+    return id;
   }
 
   async join(body: unknown): Promise<string> {
@@ -270,11 +182,15 @@ export class SwarmEngine {
       throw new ImageEngineError(400, 'RemoteAddrs must be a non-empty array of manager addresses');
     }
     const current = await this.readState();
-    if (current || this.locked) {throw new ImageEngineError(503, 'This node is already part of a swarm');}
+    if (current || this.locked) {throw new ImageEngineError(503, ALREADY_IN_SWARM);}
     const remoteAddrs = body.RemoteAddrs.map((address) => normalizeAddress(address, 'RemoteAddrs', address, 2377));
     const listenAddr = normalizeAddress(body.ListenAddr, 'ListenAddr', '0.0.0.0:2377', 2377);
     const advertiseAddr = normalizeAddress(body.AdvertiseAddr, 'AdvertiseAddr', detectAdvertiseAddress(addressPort(listenAddr)), addressPort(listenAddr));
-    const identity = await requestJoinCertificate(remoteAddrs, body.JoinToken);
+    const availability = typeof body.Availability === 'string' && body.Availability ? body.Availability.toLowerCase() : 'active';
+    if (availability !== 'active' && availability !== 'pause' && availability !== 'drain') {
+      throw new ImageEngineError(400, 'invalid Availability: ' + JSON.stringify(body.Availability));
+    }
+    const identity = await requestJoinCertificate(remoteAddrs, body.JoinToken, availability);
     const now = new Date().toISOString();
     const state: SwarmState = {
       schema: 1,
@@ -314,14 +230,14 @@ export class SwarmEngine {
     };
     await this.withWriteLock(async () => {
       const latest = await this.readState();
-      if (latest || this.locked) {throw new ImageEngineError(503, 'This node is already part of a swarm');}
+      if (latest || this.locked) {throw new ImageEngineError(503, ALREADY_IN_SWARM);}
       await this.writeState(state);
     });
     return identity.nodeId;
   }
 
   async inspect(): Promise<Record<string, unknown>> {
-    const state = await this.requireState();
+    const state = await this.requireManager();
     return { ...this.clusterInfo(state), JoinTokens: { Worker: state.workerJoinToken, Manager: state.managerJoinToken } };
   }
 
@@ -337,7 +253,7 @@ export class SwarmEngine {
         swarm: {
           LocalNodeState: this.locked ? 'locked' : 'inactive',
           ControlAvailable: false,
-          Error: this.locked ? 'Swarm manager is locked' : '',
+          Error: this.locked ? SWARM_LOCKED : '',
           RemoteManagers: null,
         },
         cluster: null,
@@ -351,6 +267,7 @@ export class SwarmEngine {
         LocalNodeState: 'active',
         ControlAvailable: isManager,
         Error: '',
+        ...(isManager ? { Nodes: 1 + (state.remoteNodes ?? []).length, Managers: 1 + (state.remoteNodes ?? []).filter((node) => node.role === 'manager').length } : {}),
         RemoteManagers: isManager
           ? [{ NodeID: state.node.id, Addr: state.advertiseAddr }]
           : (state.remoteAddrs ?? []).map((address) => ({ NodeID: '', Addr: address })),
@@ -402,7 +319,6 @@ export class SwarmEngine {
     if (!state.nodeCertificate || !state.nodePrivateKey || !state.rootCACert || (state.remoteAddrs ?? []).length === 0) {
       throw new ImageEngineError(503, 'Swarm worker identity is unavailable');
     }
-    const platformArch = arch() === 'x64' ? 'x86_64' : arch() === 'arm64' ? 'aarch64' : arch();
     return {
       nodeId: state.node.id,
       rootCACert: state.rootCACert,
@@ -411,7 +327,7 @@ export class SwarmEngine {
       remoteAddrs: state.remoteAddrs ?? [],
       description: {
         hostname: hostname(),
-        platform: { architecture: platformArch, os: 'linux' },
+        platform: { architecture: machineArchitecture(), os: 'linux' },
         resources: { nanoCpus: Math.max(1, availableParallelism()) * 1_000_000_000, memoryBytes: totalmem() },
         engine: { engineVersion: this.config.serverVersion, labels: {}, plugins: [] },
         tlsInfo: { trustRoot: Buffer.from(state.rootCACert) },
@@ -481,7 +397,7 @@ export class SwarmEngine {
         updatedAt: now,
         csr: request.csr.toString('base64'),
         certificate,
-        status: existing?.status ?? 'down',
+        status: existing?.status ?? 'unknown',
         address: existing?.address ?? '',
       };
       const nodes = state.remoteNodes ?? [];
@@ -495,7 +411,7 @@ export class SwarmEngine {
   }
 
   async nodeCertificateStatus(nodeId: string): Promise<Readonly<{ certificate: Record<string, unknown> }>> {
-    const state = await this.requireState();
+    const state = await this.requireManager();
     const node = (state.remoteNodes ?? []).find((candidate) => candidate.id === nodeId);
     if (!node) {throw new ImageEngineError(404, 'Node certificate request was not found');}
     return {
@@ -511,7 +427,7 @@ export class SwarmEngine {
 
   async registerNodeSession(nodeId: string, description: unknown, address: string): Promise<void> {
     await this.withWriteLock(async () => {
-      const state = await this.requireState();
+      const state = await this.requireManager();
       const nodes = state.remoteNodes ?? [];
       const current = nodes.find((candidate) => candidate.id === nodeId);
       if (!current) {throw new ImageEngineError(404, 'Node is not registered in this swarm');}
@@ -530,6 +446,7 @@ export class SwarmEngine {
       };
       await this.writeState({ ...state, index: state.index + 1, remoteNodes: nodes.map((node) => node.id === nodeId ? next : node) });
     });
+    this.changed();
   }
 
   async markNodeDisconnected(nodeId: string): Promise<void> {
@@ -542,22 +459,19 @@ export class SwarmEngine {
       const now = new Date().toISOString();
       const nextIndex = state.index + 1;
       const updated: StoredRemoteNode = { ...current, status: 'down', updatedAt: now, version: nextIndex };
-      const tasks = state.tasks.map((task) => task.nodeId === nodeId && task.desiredState === 'running'
-        && ['assigned', 'accepted', 'preparing', 'ready', 'starting', 'running'].includes(String(task.status.State))
-        ? {
-          ...task,
-          version: nextIndex,
-          updatedAt: now,
-          status: { Timestamp: now, State: 'failed', Message: 'worker disconnected', Err: 'worker heartbeat was lost' },
-        }
-        : task);
       await this.writeState({
         ...state,
         index: nextIndex,
         remoteNodes: nodes.map((node) => node.id === nodeId ? updated : node),
-        tasks,
       });
     });
+    // The orchestrator moves the tasks of the node.
+    this.changed();
+  }
+
+  /** The other nodes that were connected when this was last known. */
+  async connectedNodes(): Promise<readonly string[]> {
+    return ((await this.requireState()).remoteNodes ?? []).filter((node) => node.status === 'ready').map((node) => node.id);
   }
 
   async getRemoteNode(nodeId: string): Promise<Readonly<{ id: string; role: SwarmNodeRole; certificate: string }> | undefined> {
@@ -594,39 +508,20 @@ export class SwarmEngine {
   }
 
   async dispatcherAssignments(nodeId: string): Promise<readonly Record<string, unknown>[]> {
-    const state = await this.requireState();
-    if (state.node.spec.Role !== 'manager') {throw new ImageEngineError(503, 'Only swarm managers can dispatch task assignments');}
+    const state = await this.requireManager();
     const assignments: Record<string, unknown>[] = [];
+    const failed = new Map<string, string>();
     for (const task of state.tasks) {
       if (task.nodeId !== nodeId || task.desiredState !== 'running'
         || !['assigned', 'accepted', 'preparing', 'ready', 'starting', 'running'].includes(String(task.status.State))) {continue;}
       const service = state.services.find((candidate) => candidate.id === task.serviceId);
       if (!service) {continue;}
-      const containerSpec = asObject(task.spec.ContainerSpec);
-      const resources: Record<string, unknown>[] = [];
-      for (const [kind, references, idField, nameField] of [
-        ['secret', containerSpec.Secrets, 'SecretID', 'SecretName'],
-        ['config', containerSpec.Configs, 'ConfigID', 'ConfigName'],
-      ] as const) {
-        if (!Array.isArray(references)) {continue;}
-        for (const value of references) {
-          if (!isJsonObject(value)) {continue;}
-          const reference = typeof value[idField] === 'string' && value[idField]
-            ? value[idField] as string
-            : typeof value[nameField] === 'string' ? value[nameField] as string : '';
-          if (!reference) {continue;}
-          const data = kind === 'secret' ? await this.secretData(reference) : await this.configData(reference);
-          const resource = kind === 'secret' ? await this.inspectSecret(reference) : await this.inspectConfig(reference);
-          const resourceSpec = asObject(resource.Spec);
-          resources.push({
-            kind,
-            reference,
-            name: resourceSpec.Name,
-            ...(resourceSpec.Templating !== undefined ? { templating: resourceSpec.Templating } : {}),
-            ...(resourceSpec.Driver !== undefined ? { driver: resourceSpec.Driver } : {}),
-            data: data.toString('base64'),
-          });
-        }
+      let resources: readonly Record<string, unknown>[];
+      try {resources = await this.taskResources(task);}
+      catch (error) {
+        // A task that has started has its files, also when its service no longer uses them and they are gone here.
+        if (task.status.State === 'assigned') {failed.set(task.id, errorText(error)); continue;}
+        resources = [];
       }
       assignments.push({
         task: { ...taskApiObject(task), NetworkReservations: task.networkReservations ?? {} },
@@ -634,7 +529,40 @@ export class SwarmEngine {
         resources,
       });
     }
+    // One task that cannot start does not hold up the others of the node.
+    for (const [id, error] of failed) {await this.rejectTask(id, error);}
     return assignments;
+  }
+
+  /** Ends a task that cannot start. The restart policy decides whether there is another one. */
+  rejectTask(id: string, error: unknown): Promise<void> {
+    return this.updateTaskRuntime(id, { state: 'rejected', message: 'preparing', error: errorText(error) });
+  }
+
+  /** The tasks of a node that have ended or should end, and whose containers and logs stay until the history drops them. */
+  async endedTasks(nodeId: string): Promise<readonly string[]> {
+    return (await this.requireManager()).tasks.filter((task) => task.nodeId === nodeId && task.desiredState !== 'remove'
+      && (task.desiredState !== 'ready' && task.desiredState !== 'running' || isTerminalTaskState(String(task.status.State)))).map((task) => task.id);
+  }
+
+  /** The content of the secrets and configurations that a task uses. */
+  private async taskResources(task: StoredTask): Promise<readonly Record<string, unknown>[]> {
+    const containerSpec = asObject(task.spec.ContainerSpec);
+    const resources: Record<string, unknown>[] = [];
+    for (const [kind, references, idField, nameField] of [
+      ['secret', containerSpec.Secrets, 'SecretID', 'SecretName'],
+      ['config', containerSpec.Configs, 'ConfigID', 'ConfigName'],
+    ] as const) {
+      for (const value of Array.isArray(references) ? references.filter(isJsonObject) : []) {
+        const reference = String(value[idField] || value[nameField] || '');
+        if (!reference) {continue;}
+        const data = kind === 'secret' ? await this.secretData(reference) : await this.configData(reference);
+        const { Name, Templating, Driver } = asObject((kind === 'secret' ? await this.inspectSecret(reference) : await this.inspectConfig(reference)).Spec);
+        resources.push({ kind, reference, name: Name, ...(Templating !== undefined ? { templating: Templating } : {}),
+          ...(Driver !== undefined ? { driver: Driver } : {}), data: data.toString('base64') });
+      }
+    }
+    return resources;
   }
 
   async reserveTaskNetworkAddresses(
@@ -643,8 +571,7 @@ export class SwarmEngine {
     localOccupiedAddresses: Readonly<Record<string, readonly string[]>> = {},
   ): Promise<Readonly<Record<string, TaskNetworkReservation>>> {
     return this.withWriteLock(async () => {
-      const state = await this.requireState();
-      if (state.node.spec.Role !== 'manager') {throw new ImageEngineError(503, 'Only swarm managers can reserve task network addresses');}
+      const state = await this.requireManager();
       const current = resolveTask(state.tasks, reference);
       const reservations: Record<string, TaskNetworkReservation> = {};
       for (const network of networks) {
@@ -656,7 +583,8 @@ export class SwarmEngine {
         const occupied = new Set(localOccupiedAddresses[networkId] ?? []);
         const otherTaskAddresses = new Set<string>();
         for (const task of state.tasks) {
-          if (task.id === current.id || task.desiredState !== 'running' || isTerminalTaskState(String(task.status.State))) {continue;}
+          // A task that has to stop has its address until it is gone.
+          if (task.id === current.id || isTerminalTaskState(String(task.status.State))) {continue;}
           const reservation = task.networkReservations?.[networkId];
           if (reservation?.IPv4Address) {occupied.add(reservation.IPv4Address); otherTaskAddresses.add(reservation.IPv4Address);}
           if (reservation?.IPv6Address) {occupied.add(reservation.IPv6Address); otherTaskAddresses.add(reservation.IPv6Address);}
@@ -851,8 +779,7 @@ export class SwarmEngine {
     localOccupiedAddresses: Readonly<Record<string, readonly string[]>> = {},
   ): Promise<Readonly<Record<string, ServiceNetworkVirtualIP>>> {
     return this.withWriteLock(async () => {
-      const state = await this.requireState();
-      if (state.node.spec.Role !== 'manager') {throw new ImageEngineError(503, 'Only swarm managers can reserve service virtual IPs');}
+      const state = await this.requireManager();
       const current = resolveService(state.services, reference);
       const endpoint = asObject(current.spec.EndpointSpec);
       const virtualIPs: Record<string, ServiceNetworkVirtualIP> = {};
@@ -928,15 +855,15 @@ export class SwarmEngine {
   }
 
   async dispatcherNetworkPeers(): Promise<Readonly<{ dataPathPort: number; peers: readonly Record<string, string>[] }>> {
-    const state = await this.requireState();
-    if (state.node.spec.Role !== 'manager') {throw new ImageEngineError(503, 'Only swarm managers can provide overlay network peers');}
+    const state = await this.requireManager();
     const peers: Record<string, string>[] = [];
     const localAddress = dataPathPeerAddress(state.dataPathAddr);
-    if (state.node.spec.Availability === 'active' && localAddress) {
+    // A node that takes no new tasks still has containers, which the others have to reach.
+    if (localAddress) {
       peers.push({ nodeId: state.node.id, name: String(state.node.spec.Name), address: localAddress });
     }
     for (const node of state.remoteNodes ?? []) {
-      if (node.status !== 'ready' || node.availability !== 'active') {continue;}
+      if (node.status !== 'ready') {continue;}
       const descriptionAddress = asObject(node.description).dataPathAddr;
       const address = typeof descriptionAddress === 'string' && isIP(descriptionAddress) !== 0
         ? descriptionAddress
@@ -948,9 +875,14 @@ export class SwarmEngine {
 
   async leave(force: boolean): Promise<void> {
     await this.withWriteLock(async () => {
-      const state = await this.requireState();
-      if (!force && state.node.spec.Role === 'manager') {
-        throw new ImageEngineError(409, 'This node is the last manager. Use force to leave the swarm');
+      const state = await this.readState();
+      if (!this.locked && !state) {throw new ImageEngineError(503, 'This node is not part of a swarm');}
+      if (!force && this.locked) {
+        throw new ImageEngineError(503, 'Swarm is encrypted and locked. Please unlock it first or use `--force` to ignore this message.');
+      }
+      if (!force && state?.node.spec.Role === 'manager') {
+        throw new ImageEngineError(503, 'You are attempting to leave the swarm on a node that is participating as a manager. '
+          + 'Removing the last manager erases all current state of the swarm. Use `--force` to ignore this message.');
       }
       await rm(this.statePath, { force: true });
       this.unlockedState = undefined;
@@ -965,7 +897,7 @@ export class SwarmEngine {
   ): Promise<void> {
     if (!isJsonObject(specValue)) {throw new ImageEngineError(400, 'Swarm specification must be a JSON object');}
     await this.withWriteLock(async () => {
-      const state = await this.requireState();
+      const state = await this.requireManager();
       if (version !== state.version) {throw new ImageEngineError(409, 'Swarm was modified since it was inspected');}
       const now = new Date().toISOString();
       const nextIndex = state.index + 1;
@@ -984,7 +916,7 @@ export class SwarmEngine {
   }
 
   async unlockKey(): Promise<Readonly<{ UnlockKey: string }>> {
-    const state = await this.requireState();
+    const state = await this.requireManager();
     return { UnlockKey: state.unlockKey };
   }
 
@@ -998,7 +930,7 @@ export class SwarmEngine {
       if (isMissing(error)) {throw new ImageEngineError(503, 'This node is not part of a swarm');}
       throw new ImageEngineError(500, 'Could not read swarm metadata', { cause: error });
     }
-    if (!isEncryptedSwarmState(value)) {throw new ImageEngineError(503, 'This swarm manager is not locked');}
+    if (!isEncryptedSwarmState(value) || !this.locked) {throw new ImageEngineError(409, 'swarm is not locked');}
     try {
       const decipher = createDecipheriv('aes-256-gcm', deriveUnlockKey(body.UnlockKey, value.salt, value.iterations), Buffer.from(value.iv, 'base64url'));
       decipher.setAuthTag(Buffer.from(value.tag, 'base64url'));
@@ -1017,24 +949,26 @@ export class SwarmEngine {
       });
     } catch (error) {
       if (error instanceof ImageEngineError) {throw error;}
-      throw new ImageEngineError(403, 'The unlock key is invalid', { cause: error });
+      throw new ImageEngineError(401, 'swarm could not be unlocked: invalid key provided', { cause: error });
     }
+    this.changed();
   }
 
   async listSecrets(filters: Readonly<Record<string, readonly string[]>>): Promise<readonly Record<string, unknown>[]> {
     validateResourceFilters(filters, ['id', 'label', 'name', 'names']);
-    const state = await this.requireState();
+    const state = await this.requireManager();
     return state.secrets.filter((secret) => resourceMatchesFilters(
       secret.id, secret.spec.Name, secret.spec.Labels, filters, true,
     )).map(secretApiObject);
   }
 
   async createSecret(body: unknown): Promise<Readonly<{ Id: string }>> {
+    await this.requireManager();
     const input = normalizeSecretInput(body);
     return this.withWriteLock(async () => {
-      const state = await this.requireState();
+      const state = await this.requireManager();
       if (state.secrets.some((secret) => secret.spec.Name === input.spec.Name)) {
-        throw new ImageEngineError(409, 'secret ' + input.spec.Name + ' already exists');
+        throw new ImageEngineError(409, 'rpc error: code = AlreadyExists desc = secret ' + input.spec.Name + ' already exists');
       }
       const id = newObjectId();
       const now = new Date().toISOString();
@@ -1053,12 +987,12 @@ export class SwarmEngine {
   }
 
   async inspectSecret(reference: string): Promise<Record<string, unknown>> {
-    const state = await this.requireState();
+    const state = await this.requireManager();
     return secretApiObject(resolveResource(state.secrets, reference, 'secret'));
   }
 
   async secretData(reference: string): Promise<Buffer> {
-    const state = await this.requireState();
+    const state = await this.requireManager();
     const secret = resolveResource(state.secrets, reference, 'secret');
     if (secret.spec.Driver) {
       throw new ImageEngineError(501, 'Swarm external secret drivers are not available for local task file delivery');
@@ -1069,11 +1003,15 @@ export class SwarmEngine {
   async updateSecret(reference: string, version: number, body: unknown): Promise<void> {
     if (!isJsonObject(body)) {throw new ImageEngineError(400, 'Secret specification must be a JSON object');}
     await this.withWriteLock(async () => {
-      const state = await this.requireState();
+      const state = await this.requireManager();
       const current = resolveResource(state.secrets, reference, 'secret');
       if (version !== current.version) {throw new ImageEngineError(409, 'Secret was modified since it was inspected');}
       assertImmutableResourceFields(body, current.spec, ['Name', 'Driver', 'Templating']);
-      if (Object.hasOwn(body, 'Data')) {throw new ImageEngineError(400, 'Secret Data can only be set when the secret is created');}
+      // "docker stack deploy" sends the data again.
+      if (body.Data !== undefined && body.Data !== null
+        && !decodeBase64Data(body.Data, 500 * 1024, 'Secret Data').equals(decryptResourceData(current.encryptedData, current.id, state.secretKey))) {
+        throw new ImageEngineError(400, 'rpc error: code = InvalidArgument desc = only updates to Labels are allowed');
+      }
       const labels = body.Labels === undefined ? current.spec.Labels : normalizeLabels(body.Labels);
       const nextIndex = state.index + 1;
       const updated: StoredSecret = {
@@ -1092,21 +1030,9 @@ export class SwarmEngine {
 
   async removeSecret(reference: string): Promise<void> {
     await this.withWriteLock(async () => {
-      const state = await this.requireState();
+      const state = await this.requireManager();
       const current = resolveResource(state.secrets, reference, 'secret');
-      const referencesSecret = (value: unknown): boolean => Array.isArray(value) && value.some((item: unknown) => {
-        if (!isJsonObject(item)) {return false;}
-        return item.SecretID === current.id || item.SecretName === current.spec.Name;
-      });
-      const serviceUsesSecret = state.services.some((service) => {
-        const template = asObject(service.spec.TaskTemplate);
-        return referencesSecret(asObject(template.ContainerSpec).Secrets);
-      });
-      const taskUsesSecret = state.tasks.some((task) => !isTerminalTaskState(String(task.status.State))
-        && referencesSecret(asObject(task.spec.ContainerSpec).Secrets));
-      if (serviceUsesSecret || taskUsesSecret) {
-        throw new ImageEngineError(409, 'Secret is in use by a service or task');
-      }
+      assertUnused(state, 'secret', current, 'Secrets', 'SecretID', 'SecretName');
       await this.writeState({
         ...state,
         index: state.index + 1,
@@ -1117,18 +1043,19 @@ export class SwarmEngine {
 
   async listConfigs(filters: Readonly<Record<string, readonly string[]>>): Promise<readonly Record<string, unknown>[]> {
     validateResourceFilters(filters, ['id', 'label', 'name']);
-    const state = await this.requireState();
+    const state = await this.requireManager();
     return state.configs.filter((config) => resourceMatchesFilters(
       config.id, config.spec.Name, config.spec.Labels, filters, false,
     )).map(configApiObject);
   }
 
   async createConfig(body: unknown): Promise<Readonly<{ Id: string }>> {
+    await this.requireManager();
     const spec = normalizeConfigInput(body);
     return this.withWriteLock(async () => {
-      const state = await this.requireState();
+      const state = await this.requireManager();
       if (state.configs.some((config) => config.spec.Name === spec.Name)) {
-        throw new ImageEngineError(409, 'config ' + spec.Name + ' already exists');
+        throw new ImageEngineError(409, 'rpc error: code = AlreadyExists desc = config ' + spec.Name + ' already exists');
       }
       const id = newObjectId();
       const now = new Date().toISOString();
@@ -1140,12 +1067,12 @@ export class SwarmEngine {
   }
 
   async inspectConfig(reference: string): Promise<Record<string, unknown>> {
-    const state = await this.requireState();
+    const state = await this.requireManager();
     return configApiObject(resolveResource(state.configs, reference, 'config'));
   }
 
   async configData(reference: string): Promise<Buffer> {
-    const state = await this.requireState();
+    const state = await this.requireManager();
     const config = resolveResource(state.configs, reference, 'config');
     return Buffer.from(config.spec.Data, 'base64');
   }
@@ -1153,7 +1080,7 @@ export class SwarmEngine {
   async updateConfig(reference: string, version: number, body: unknown): Promise<void> {
     if (!isJsonObject(body)) {throw new ImageEngineError(400, 'Config specification must be a JSON object');}
     await this.withWriteLock(async () => {
-      const state = await this.requireState();
+      const state = await this.requireManager();
       const current = resolveResource(state.configs, reference, 'config');
       if (version !== current.version) {throw new ImageEngineError(409, 'Config was modified since it was inspected');}
       assertImmutableResourceFields(body, current.spec, ['Name', 'Data', 'Templating']);
@@ -1175,15 +1102,9 @@ export class SwarmEngine {
 
   async removeConfig(reference: string): Promise<void> {
     await this.withWriteLock(async () => {
-      const state = await this.requireState();
+      const state = await this.requireManager();
       const current = resolveResource(state.configs, reference, 'config');
-      const inUse = state.services.some((service) => {
-        const template = asObject(service.spec.TaskTemplate);
-        const configs = asObject(template.ContainerSpec).Configs;
-        return Array.isArray(configs) && configs.some((config: unknown) => isJsonObject(config)
-          && (config.ConfigID === current.id || config.ConfigName === current.spec.Name));
-      });
-      if (inUse) {throw new ImageEngineError(400, 'Config is in use by a service');}
+      assertUnused(state, 'config', current, 'Configs', 'ConfigID', 'ConfigName');
       await this.writeState({
         ...state,
         index: state.index + 1,
@@ -1196,297 +1117,172 @@ export class SwarmEngine {
     filters: Readonly<Record<string, readonly string[]>>,
     includeStatus: boolean,
   ): Promise<readonly Record<string, unknown>[]> {
-    validateResourceFilters(filters, ['id', 'label', 'mode', 'name']);
-    const state = await this.requireState();
-    return state.services.filter((service) => serviceMatchesFilters(service, filters))
-      .map((service) => serviceApiObject(service, includeStatus
-        ? state.tasks.filter((task) => task.serviceId === service.id)
-        : undefined));
+    validateResourceFilters(filters, ['id', 'label', 'mode', 'name', 'runtime']);
+    const state = await this.requireManager();
+    // What a node that is down last reported does not count.
+    const down = new Set((state.remoteNodes ?? []).filter((node) => node.status !== 'ready').map((node) => node.id));
+    return state.services.filter((service) => serviceMatchesFilters(service, filters)).map((service) => serviceApiObject(service,
+      includeStatus ? state.tasks.filter((task) => task.serviceId === service.id && !(down.has(task.nodeId) && task.status.State === 'running')) : undefined));
   }
 
-  async createService(value: unknown): Promise<Readonly<{ ID: string; Warnings: readonly string[] }>> {
-    const spec = normalizeServiceSpec(value);
-    return this.withWriteLock(async () => {
-      const state = await this.requireState();
+  async createService(
+    value: unknown,
+    options: Readonly<{ registryAuth?: string }> = {},
+    validateSpec?: (spec: Readonly<Record<string, unknown>>) => Promise<void>,
+  ): Promise<Readonly<{ ID: string; Warnings: readonly string[] }>> {
+    await this.requireManager();
+    const spec = normalizeServiceSpec(isJsonObject(value) && !value.Name ? { ...value, Name: randomName() } : value);
+    const created = await this.withWriteLock(async () => {
+      const state = await this.requireManager();
       validateServiceResources(spec, state);
       if (state.services.some((service) => service.spec.Name === spec.Name)) {
-        throw new ImageEngineError(409, 'service ' + spec.Name + ' already exists');
+        throw new ImageEngineError(409, 'rpc error: code = AlreadyExists desc = name conflicts with an existing object: service ' + spec.Name + ' already exists');
       }
+      await validateSpec?.(spec);
       const now = new Date().toISOString();
+      const id = newObjectId();
       const service: StoredService = {
-        id: newObjectId(),
+        id,
         version: state.index + 1,
         createdAt: now,
         updatedAt: now,
         spec,
         allocatedEndpointPorts: allocateServiceEndpointPorts(spec, state.services),
-        ...(isJobServiceSpec(spec) ? { jobIteration: state.index + 1, lastExecution: now } : {}),
+        ...(options.registryAuth !== undefined ? { registryAuth: encryptResourceData(Buffer.from(options.registryAuth), id, state.secretKey) } : {}),
+        ...(isJobService(spec) ? { jobIteration: state.index + 1, lastExecution: now } : {}),
       };
       await this.writeState({ ...state, index: service.version, services: [...state.services, service] });
       return { ID: service.id, Warnings: [] };
     });
+    this.changed();
+    return created;
   }
 
   async inspectService(reference: string, insertDefaults = false): Promise<Record<string, unknown>> {
-    const state = await this.requireState();
+    const state = await this.requireManager();
     const service = resolveService(state.services, reference);
     return serviceApiObject(service, undefined, insertDefaults);
   }
 
+  /** Stores the new specification. The orchestrator then replaces the tasks as the update settings say. */
   async updateService(
     reference: string,
     version: number,
     value: unknown,
-    rollback: boolean,
+    options: Readonly<{ rollback?: boolean; registryAuth?: string; registryAuthFrom?: string }> = {},
     validateSpec?: (spec: Readonly<Record<string, unknown>>) => Promise<void>,
-  ): Promise<readonly string[]> {
-    const proposed = rollback ? undefined : normalizeServiceSpec(value);
-    return this.withWriteLock(async () => {
-      const state = await this.requireState();
+  ): Promise<void> {
+    await this.requireManager();
+    const proposed = options.rollback ? undefined : normalizeServiceSpec(value);
+    await this.withWriteLock(async () => {
+      const state = await this.requireManager();
       const current = resolveService(state.services, reference);
-      if (version !== current.version) {throw new ImageEngineError(409, 'Service was modified since it was inspected');}
-      const spec = rollback
-        ? current.previousSpec
-        : proposed;
-      if (!spec) {throw new ImageEngineError(400, 'The service has no previous specification to roll back to');}
-      validateServiceResources(spec, state);
-      if (state.services.some((service) => service.id !== current.id && service.spec.Name === spec.Name)) {
-        throw new ImageEngineError(409, 'service ' + spec.Name + ' already exists');
+      if (version !== current.version) {throw new ImageEngineError(409, 'rpc error: code = Unknown desc = update out of sequence');}
+      const spec = proposed ?? current.previousSpec;
+      if (!spec) {throw new ImageEngineError(400, 'rpc error: code = FailedPrecondition desc = service ' + current.id + ' does not have a previous spec');}
+      if (spec.Name !== current.spec.Name) {throw new ImageEngineError(501, 'rpc error: code = Unimplemented desc = renaming services is not supported');}
+      if (Object.keys(asObject(spec.Mode))[0] !== Object.keys(asObject(current.spec.Mode))[0]) {
+        throw new ImageEngineError(501, 'rpc error: code = Unimplemented desc = service mode change is not allowed');
       }
+      validateServiceResources(spec, state);
       await validateSpec?.(spec);
       const now = new Date().toISOString();
       const nextIndex = state.index + 1;
+      const { update: _update, updateStatus: _updateStatus, registryAuth, previousRegistryAuth, ...rest } = current;
+      const usePrevious = options.rollback || options.registryAuthFrom === 'previous-spec';
+      const nextAuth = !options.rollback && options.registryAuth !== undefined
+        ? encryptResourceData(Buffer.from(options.registryAuth), current.id, state.secretKey) : usePrevious ? previousRegistryAuth : registryAuth;
       const updated: StoredService = {
-        ...current,
+        ...rest,
         version: nextIndex,
         updatedAt: now,
         previousSpec: current.spec,
         spec: cloneJsonObject(spec),
         allocatedEndpointPorts: allocateServiceEndpointPorts(spec, state.services, current.id, current.allocatedEndpointPorts),
-        updateStatus: { State: 'completed', StartedAt: now, CompletedAt: now, Message: '' },
-        ...(isJobServiceSpec(spec) ? { jobIteration: (current.jobIteration ?? current.version) + 1, lastExecution: now } : {}),
+        ...(options.rollback ? { updateStatus: { State: 'rollback_started', StartedAt: now, Message: 'manually requested rollback' } } : {}),
+        ...(nextAuth ? { registryAuth: nextAuth } : {}),
+        ...(registryAuth ? { previousRegistryAuth: registryAuth } : {}),
+        ...(isJobService(spec) ? { jobIteration: (current.jobIteration ?? current.version) + 1, lastExecution: now } : {}),
       };
-      const previousContainerIds = state.tasks.filter((task) => task.serviceId === current.id && task.desiredState === 'running' && task.containerId)
-        .map((task) => task.containerId!);
-      const tasks = state.tasks.map((task) => task.serviceId === current.id
-        && task.desiredState === 'running'
-        ? { ...task, version: nextIndex, updatedAt: now, desiredState: 'shutdown', status: { ...task.status, State: 'shutdown', Timestamp: now, Message: 'service updated' } }
-        : task);
       await this.writeState({
         ...state,
         index: nextIndex,
         services: state.services.map((service) => service.id === current.id ? updated : service),
-        tasks,
       });
-      return previousContainerIds;
     });
+    this.changed();
   }
 
-  async removeService(reference: string): Promise<readonly string[]> {
-    return this.withWriteLock(async () => {
-      const state = await this.requireState();
+  /** The registry credentials that the client sent with a service, as it sent them. */
+  async serviceRegistryAuth(reference: string): Promise<string | undefined> {
+    const state = await this.requireManager();
+    const service = resolveService(state.services, reference);
+    return service.registryAuth ? decryptResourceData(service.registryAuth, service.id, state.secretKey).toString() : undefined;
+  }
+
+  async removeService(reference: string): Promise<void> {
+    await this.withWriteLock(async () => {
+      const state = await this.requireManager();
       const service = resolveService(state.services, reference);
-      const now = new Date().toISOString();
-      const nextIndex = state.index + 1;
-      const tasks = state.tasks.map((task) => task.serviceId === service.id
-        && task.desiredState === 'running'
-        ? { ...task, version: nextIndex, updatedAt: now, desiredState: 'shutdown', status: { ...task.status, State: 'shutdown', Timestamp: now, Message: 'service removed' } }
-        : task);
-      await this.writeState({
-        ...state,
-        index: nextIndex,
-        services: state.services.filter((item) => item.id !== service.id),
-        tasks,
-      });
-      return tasks.filter((task) => task.serviceId === service.id && task.containerId).map((task) => task.containerId!);
+      await this.writeState({ ...state, index: state.index + 1, services: state.services.filter((item) => item.id !== service.id) });
     });
+    // The orchestrator ends the tasks without a service.
+    await this.reconcileTasks();
+    this.changed();
   }
 
+  /** Creates the missing tasks of a service and returns them. */
   async scheduleService(reference: string): Promise<readonly Record<string, unknown>[]> {
-    return this.withWriteLock(async () => {
-      const state = await this.requireState();
-      const service = resolveService(state.services, reference);
-      const taskTemplate = asObject(service.spec.TaskTemplate);
-      const candidates = schedulingNodeIds(state, taskTemplate);
-      const slots = serviceInitialTaskSlots(service.spec, candidates.length);
-      if (slots > 1000) {throw new ImageEngineError(400, 'A local service can schedule at most 1000 tasks at a time');}
-      const now = new Date().toISOString();
-      let nextIndex = state.index;
-      const oldTasks = state.tasks.map((task) => task.serviceId === service.id && task.desiredState === 'running'
-        ? { ...task, version: ++nextIndex, updatedAt: now, desiredState: 'shutdown', status: { ...task.status, State: 'shutdown', Timestamp: now, Message: 'task replaced' } }
-        : task);
-      const containerSpec = asObject(taskTemplate.ContainerSpec);
-      const labels = stringMap(containerSpec.Labels);
-      const globalService = isGlobalServiceSpec(service.spec);
-      const loads = taskLoadsByNode(oldTasks);
-      const tasks: StoredTask[] = [];
-      for (let slot = 1; slot <= slots; slot += 1) {
-        nextIndex += 1;
-        const nodeId = globalService ? candidates[slot - 1] ?? '' : selectSchedulingNode(state, taskTemplate, loads);
-        if (nodeId) {loads[nodeId] = (loads[nodeId] ?? 0) + 1;}
-        const taskState = nodeId ? 'assigned' : 'pending';
-        const id = newObjectId();
-        const task: StoredTask = {
-          id,
-          version: nextIndex,
-          createdAt: now,
-          updatedAt: now,
-          name: String(service.spec.Name) + '.' + slot + '.' + id.slice(0, 6),
-          labels,
-          spec: cloneJsonObject(taskTemplate),
-          serviceId: service.id,
-          slot,
-          nodeId,
-          attempt: 0,
-          ...(isJobServiceSpec(service.spec) ? { jobIteration: service.jobIteration ?? service.version } : {}),
-          status: {
-            Timestamp: now,
-            State: taskState,
-            Message: nodeId ? 'task assigned to node ' + nodeId : 'no eligible node is available',
-          },
-          desiredState: 'running',
-        };
-        tasks.push(task);
-      }
-      await this.writeState({ ...state, index: nextIndex, tasks: [...oldTasks, ...tasks] });
-      return tasks.map(taskApiObject);
-    });
+    const { id } = resolveService((await this.requireManager()).services, reference);
+    return (await this.reconcileTasks()).filter((task) => task.ServiceID === id);
   }
 
+  /** Moves the services one step towards what they ask for and returns the tasks that this created. */
   async reconcileTasks(now = Date.now()): Promise<readonly Record<string, unknown>[]> {
     return this.withWriteLock(async () => {
       const state = await this.requireState();
-      let nextIndex = state.index;
-      let existingTasks = [...state.tasks];
-      let changed = false;
-      const created: StoredTask[] = [];
-      const loads = taskLoadsByNode(existingTasks);
-      for (const service of state.services) {
-        if (isGlobalServiceSpec(service.spec)) {continue;}
-        const template = asObject(service.spec.TaskTemplate);
-        const pending = existingTasks.filter((task) => task.serviceId === service.id
-          && task.desiredState === 'running' && task.status.State === 'pending');
-        for (const task of pending) {
-          const nodeId = selectSchedulingNode(state, template, loads);
-          if (!nodeId) {continue;}
-          nextIndex += 1;
-          const timestamp = new Date(now).toISOString();
-          const updated: StoredTask = {
-            ...task,
-            version: nextIndex,
-            updatedAt: timestamp,
-            nodeId,
-            status: { Timestamp: timestamp, State: 'assigned', Message: 'task assigned to node ' + nodeId },
-          };
-          existingTasks = existingTasks.map((candidate) => candidate.id === task.id ? updated : candidate);
-          loads[nodeId] = (loads[nodeId] ?? 0) + 1;
-          changed = true;
-        }
-      }
-      for (const service of state.services) {
-        const template = asObject(service.spec.TaskTemplate);
-        const eligibleNodes = schedulingNodeIds(state, template);
-        const eligibleNodeCount = eligibleNodes.length;
-        const slots = serviceTaskSlots(service.spec, eligibleNodeCount);
-        const concurrency = serviceMaxConcurrent(service.spec, eligibleNodeCount);
-        if (concurrency > 1000) {continue;}
-        const policy = asObject(template.RestartPolicy);
-        const isJob = isJobServiceSpec(service.spec);
-        const currentIteration = (task: StoredTask): boolean => !isJob
-          || (task.jobIteration ?? (service.jobIteration === undefined ? service.version : undefined)) === (service.jobIteration ?? service.version);
-        if (isGlobalServiceSpec(service.spec)) {
-          const retainedNodes = new Set(schedulingNodeIds(state, template, true));
-          const timestamp = new Date(now).toISOString();
-          existingTasks = existingTasks.map((task) => {
-            if (task.serviceId !== service.id || task.desiredState !== 'running' || retainedNodes.has(task.nodeId)) {return task;}
-            nextIndex += 1;
-            changed = true;
-            if (task.nodeId && !isTerminalTaskState(String(task.status.State))) {
-              loads[task.nodeId] = Math.max(0, (loads[task.nodeId] ?? 0) - 1);
-            }
-            return { ...task, version: nextIndex, updatedAt: timestamp, desiredState: 'shutdown',
-              status: isTerminalTaskState(String(task.status.State)) ? task.status
-                : { ...task.status, State: 'shutdown', Timestamp: timestamp, Message: 'node is no longer eligible' } };
-          });
-          const serviceTasks = existingTasks.filter((task) => task.serviceId === service.id);
-          let lastSlot = serviceTasks.reduce((highest, task) => Math.max(highest, task.slot), 0);
-          for (const nodeId of eligibleNodes) {
-            const nodeTasks = serviceTasks.filter((task) => task.nodeId === nodeId && task.desiredState !== 'shutdown' && currentIteration(task))
-              .sort((left, right) => (right.attempt ?? 0) - (left.attempt ?? 0) || right.version - left.version);
-            const latest = nodeTasks[0];
-            if (latest && !['failed', 'rejected'].includes(String(latest.status.State))) {continue;}
-            if (latest && !canRetrySwarmTask(nodeTasks, latest, policy, now)) {continue;}
-            const previous = serviceTasks.find((task) => task.nodeId === nodeId);
-            const slot = latest?.slot ?? previous?.slot ?? ++lastSlot;
-            nextIndex += 1;
-            created.push(newScheduledTask(state, service, slot, latest ? (latest.attempt ?? 0) + 1 : 0, nextIndex, now, !!latest, nodeId));
-            loads[nodeId] = (loads[nodeId] ?? 0) + 1;
-          }
-          continue;
-        }
-        const history = existingTasks.filter((task) => task.serviceId === service.id && task.desiredState !== 'shutdown' && currentIteration(task));
-        let activeSlots = 0;
-        let completedSlots = 0;
-        let terminalJobFailure = false;
-        for (let slot = 1; slot <= slots; slot += 1) {
-          const slotHistory = history.filter((task) => task.slot === slot);
-          const latest = [...slotHistory].sort((left, right) => (right.attempt ?? 0) - (left.attempt ?? 0) || right.version - left.version)[0];
-          const latestState = String(latest?.status.State ?? '');
-          if (latestState === 'complete') {completedSlots += 1; continue;}
-          if (latest && !['failed', 'rejected'].includes(latestState)) {activeSlots += 1; continue;}
-          if (latest) {
-            const canRetry = canRetrySwarmTask(slotHistory, latest, policy, now);
-            if (canRetry && now - Date.parse(String(latest.status.Timestamp ?? latest.updatedAt))
-              >= (typeof policy.Delay === 'number' ? policy.Delay / 1_000_000 : 0)
-              && activeSlots < concurrency) {
-              nextIndex += 1;
-              const nodeId = selectSchedulingNode(state, template, loads);
-              created.push(newScheduledTask(state, service, slot, (latest.attempt ?? 0) + 1, nextIndex, now, true, nodeId));
-              if (nodeId) {loads[nodeId] = (loads[nodeId] ?? 0) + 1;}
-              activeSlots += 1;
-            } else if (!canRetry && isJob) {
-              terminalJobFailure = true;
-            }
-            continue;
-          }
-          if (!latest && !terminalJobFailure && activeSlots < concurrency && completedSlots + activeSlots < slots) {
-            nextIndex += 1;
-            const nodeId = selectSchedulingNode(state, template, loads);
-            created.push(newScheduledTask(state, service, slot, 0, nextIndex, now, false, nodeId));
-            if (nodeId) {loads[nodeId] = (loads[nodeId] ?? 0) + 1;}
-            activeSlots += 1;
-          }
-        }
-      }
-      if (created.length === 0 && !changed) {return [];}
-      await this.writeState({ ...state, index: nextIndex, tasks: [...existingTasks, ...created] });
-      return created.map(taskApiObject);
+      if (state.node.spec.Role !== 'manager') {return [];}
+      const historyLimit = asObject(state.spec.Orchestration).TaskHistoryRetentionLimit;
+      const result = orchestrate({
+        services: state.services,
+        tasks: state.tasks,
+        nodes: schedulingNodes(state),
+        localNodeId: state.node.id,
+        index: state.index,
+        now,
+        historyLimit: typeof historyLimit === 'number' && Number.isFinite(historyLimit) ? Math.floor(historyLimit) : 5,
+        allocatePorts: (spec, service) => allocateServiceEndpointPorts(spec, state.services, service.id, service.allocatedEndpointPorts),
+      });
+      if (!result.changed) {return [];}
+      await this.writeState({ ...state, index: result.index, services: [...result.services], tasks: [...result.tasks] });
+      return result.created.map(taskApiObject);
     });
   }
 
   async listTasks(filters: Readonly<Record<string, readonly string[]>>): Promise<readonly Record<string, unknown>[]> {
-    validateResourceFilters(filters, ['id', 'desired-state', 'label', 'name', 'node', 'service', 'task-state']);
-    const state = await this.requireState();
-    return state.tasks.filter((task) => taskMatchesFilters(task, state.services, state.node, filters)).map(taskApiObject);
+    validateResourceFilters(filters, ['_up-to-date', 'id', 'desired-state', 'label', 'name', 'node', 'runtime', 'service', 'task-state']);
+    const state = await this.requireManager();
+    const nodes = new Map([[state.node.id, String(state.node.spec.Name)], ...(state.remoteNodes ?? []).map((node): [string, string] => [node.id, node.name])]);
+    return state.tasks.filter((task) => taskMatchesFilters(task, state.services, nodes, filters)).map(taskApiObject);
   }
 
   async inspectTask(reference: string): Promise<Record<string, unknown>> {
-    const state = await this.requireState();
+    const state = await this.requireManager();
     return taskApiObject(resolveTask(state.tasks, reference));
   }
 
   async claimTask(reference: string): Promise<boolean> {
     return this.withWriteLock(async () => {
-      const state = await this.requireState();
+      const state = await this.requireManager();
       const current = resolveTask(state.tasks, reference);
-      if (current.desiredState !== 'running' || current.status.State !== 'assigned') {return false;}
+      if (current.desiredState !== 'running' || !['assigned', 'ready'].includes(String(current.status.State))) {return false;}
       const now = new Date().toISOString();
       const nextIndex = state.index + 1;
       const updated: StoredTask = {
         ...current,
         version: nextIndex,
         updatedAt: now,
-        status: { Timestamp: now, State: 'preparing', Message: 'task is preparing' },
+        status: { Timestamp: now, State: 'preparing', Message: 'preparing' },
       };
       await this.writeState({
         ...state,
@@ -1498,7 +1294,7 @@ export class SwarmEngine {
   }
 
   async taskContainerId(reference: string): Promise<string | undefined> {
-    const state = await this.requireState();
+    const state = await this.requireManager();
     return resolveTask(state.tasks, reference).containerId;
   }
 
@@ -1511,20 +1307,24 @@ export class SwarmEngine {
       pid?: number;
       exitCode?: number;
       error?: string;
-      desiredState?: string;
       portStatus?: Record<string, unknown>;
       networksAttachments?: Record<string, unknown>[];
     }>,
     expectedNodeId?: string,
   ): Promise<void> {
     await this.withWriteLock(async () => {
-      const state = await this.requireState();
+      const state = await this.requireManager();
       const current = resolveTask(state.tasks, reference);
       if (expectedNodeId !== undefined && current.nodeId !== expectedNodeId) {
         throw new ImageEngineError(403, 'The task is assigned to a different node');
       }
-      if (expectedNodeId !== undefined && current.desiredState !== 'running') {
+      // A node may still report that it stopped a task.
+      if (expectedNodeId !== undefined && current.desiredState !== 'running' && !isTerminalTaskState(value.state)) {
         throw new ImageEngineError(409, 'The task is no longer desired to run');
+      }
+      if (isTerminalTaskState(String(current.status.State))) {
+        if (expectedNodeId === undefined) {return;}
+        throw new ImageEngineError(409, 'The task has already ended');
       }
       if (expectedNodeId !== undefined
         && taskStateProgress(value.state) < taskStateProgress(String(current.status.State))) {
@@ -1541,7 +1341,6 @@ export class SwarmEngine {
         ...current,
         version: nextIndex,
         updatedAt: now,
-        ...(value.desiredState ? { desiredState: value.desiredState } : {}),
         ...(value.containerId ? { containerId: value.containerId } : {}),
         ...(value.networksAttachments !== undefined ? { networksAttachments: value.networksAttachments } : {}),
         status: {
@@ -1560,12 +1359,12 @@ export class SwarmEngine {
         tasks: state.tasks.map((task) => task.id === current.id ? updated : task),
       });
     });
+    this.changed();
   }
 
   async listNodes(filters: Readonly<Record<string, readonly string[]>>): Promise<readonly Record<string, unknown>[]> {
     validateResourceFilters(filters, ['id', 'label', 'membership', 'name', 'node.label', 'role']);
-    const state = await this.requireState();
-    if (state.node.spec.Role !== 'manager') {throw new ImageEngineError(503, 'Only swarm managers can list nodes');}
+    const state = await this.requireManager();
     const roles = normalizeNodeEnumFilters(filters.role, ['manager', 'worker'], 'role');
     const memberships = normalizeNodeEnumFilters(filters.membership, ['accepted', 'pending'], 'membership');
     const local = this.nodeInfo(state);
@@ -1591,22 +1390,20 @@ export class SwarmEngine {
   }
 
   async inspectNode(reference: string): Promise<Record<string, unknown>> {
-    const state = await this.requireState();
-    if (state.node.spec.Role !== 'manager') {throw new ImageEngineError(503, 'Only swarm managers can inspect nodes');}
-    if (state.node.id.startsWith(reference) || state.node.spec.Name === reference) {return this.nodeInfo(state);}
-    const remote = (state.remoteNodes ?? []).find((candidate) => candidate.id.startsWith(reference) || candidate.name === reference);
-    if (!remote) {throw new ImageEngineError(404, 'node ' + reference + ' not found');}
-    return remoteNodeInfo(state, remote, this.config.serverVersion);
+    const state = await this.requireManager();
+    const { id } = resolveNode(state, reference);
+    const remote = (state.remoteNodes ?? []).find((node) => node.id === id);
+    return remote ? remoteNodeInfo(state, remote, this.config.serverVersion) : this.nodeInfo(state);
   }
 
   async updateNode(reference: string, version: number, specValue: unknown): Promise<void> {
     if (!isJsonObject(specValue)) {throw new ImageEngineError(400, 'Node specification must be a JSON object');}
     await this.withWriteLock(async () => {
-      const state = await this.requireState();
-      if (state.node.spec.Role !== 'manager') {throw new ImageEngineError(503, 'Only swarm managers can update nodes');}
-      const remote = (state.remoteNodes ?? []).find((candidate) => candidate.id.startsWith(reference) || candidate.name === reference);
+      const state = await this.requireManager();
+      const { id } = resolveNode(state, reference);
+      const remote = (state.remoteNodes ?? []).find((node) => node.id === id);
       if (remote) {
-        if (version !== remote.version) {throw new ImageEngineError(409, 'Node was modified since it was inspected');}
+        if (version !== remote.version) {throw new ImageEngineError(409, 'rpc error: code = Unknown desc = update out of sequence');}
         const nodeSpec = { Name: remote.name, Labels: remote.labels, Role: remote.role, Availability: remote.availability, ...specValue };
         if (nodeSpec.Role !== 'manager' && nodeSpec.Role !== 'worker') {throw new ImageEngineError(400, 'Role must be manager or worker');}
         if (nodeSpec.Role !== remote.role) {throw new ImageEngineError(400, 'A joined node cannot change its role through this manager');}
@@ -1628,13 +1425,10 @@ export class SwarmEngine {
         await this.writeState({ ...state, index: nextIndex, remoteNodes: (state.remoteNodes ?? []).map((node) => node.id === remote.id ? updated : node) });
         return;
       }
-      if (!state.node.id.startsWith(reference) && state.node.spec.Name !== reference) {
-        throw new ImageEngineError(404, 'node ' + reference + ' not found');
-      }
-      if (version !== state.node.version) {throw new ImageEngineError(409, 'Node was modified since it was inspected');}
+      if (version !== state.node.version) {throw new ImageEngineError(409, 'rpc error: code = Unknown desc = update out of sequence');}
       const nodeSpec = { ...state.node.spec, ...specValue };
       if (nodeSpec.Role !== 'manager' && nodeSpec.Role !== 'worker') {throw new ImageEngineError(400, 'Role must be manager or worker');}
-      if (nodeSpec.Role !== 'manager') {throw new ImageEngineError(400, 'The only node in this swarm must remain a manager');}
+      if (nodeSpec.Role !== 'manager') {throw new ImageEngineError(400, 'rpc error: code = FailedPrecondition desc = attempting to demote the last manager of the swarm');}
       if (!['active', 'pause', 'drain'].includes(String(nodeSpec.Availability))) {
         throw new ImageEngineError(400, 'Availability must be active, pause, or drain');
       }
@@ -1648,42 +1442,33 @@ export class SwarmEngine {
         node: { ...state.node, version: nextIndex, updatedAt: now, spec: { ...nodeSpec, Name: nodeSpec.Name.trim() } },
       });
     });
+    this.changed();
   }
 
   async removeNode(reference: string, force: boolean): Promise<void> {
-    const state = await this.requireState();
-    if (state.node.spec.Role !== 'manager' && reference !== state.node.id && state.node.spec.Name !== reference) {
-      throw new ImageEngineError(503, 'Only swarm managers can remove nodes');
-    }
-    const remote = (state.remoteNodes ?? []).find((candidate) => candidate.id.startsWith(reference) || candidate.name === reference);
-    if (remote) {
-      if (!force && remote.status === 'ready') {throw new ImageEngineError(409, 'Node is active. Use force to remove it');}
-      await this.withWriteLock(async () => {
-        const latest = await this.requireState();
-        const nextIndex = latest.index + 1;
-        const now = new Date().toISOString();
-        const tasks = latest.tasks.map((task) => task.nodeId === remote.id && task.desiredState === 'running'
-          && ['assigned', 'accepted', 'preparing', 'ready', 'starting', 'running'].includes(String(task.status.State))
-          ? {
-            ...task,
-            version: nextIndex,
-            updatedAt: now,
-            status: { Timestamp: now, State: 'failed', Message: 'worker removed from swarm', Err: 'node was removed' },
-          }
-          : task);
-        await this.writeState({
-          ...latest,
-          index: nextIndex,
-          remoteNodes: (latest.remoteNodes ?? []).filter((node) => node.id !== remote.id),
-          tasks,
-        });
+    await this.withWriteLock(async () => {
+      const state = await this.requireManager();
+      const { id } = resolveNode(state, reference);
+      const remote = (state.remoteNodes ?? []).find((node) => node.id === id);
+      if (!remote) {
+        throw new ImageEngineError(400, 'rpc error: code = FailedPrecondition desc = node ' + id
+          + ' is a cluster manager and is a member of the raft cluster. It must be demoted to worker before removal');
+      }
+      if (!force && remote.status === 'ready') {
+        throw new ImageEngineError(400, 'rpc error: code = FailedPrecondition desc = node ' + id + " is not down and can't be removed");
+      }
+      const index = state.index + 1;
+      const now = new Date().toISOString();
+      await this.writeState({
+        ...state,
+        index,
+        remoteNodes: (state.remoteNodes ?? []).filter((node) => node.id !== id),
+        tasks: state.tasks.map((task) => task.nodeId !== id || isTerminalTaskState(String(task.status.State)) ? task
+          : { ...task, version: index, updatedAt: now,
+            status: { ...task.status, Timestamp: now, State: 'orphaned', Message: 'Task belonged to a node that has been deleted' } }),
       });
-      return;
-    }
-    if (!state.node.id.startsWith(reference) && state.node.spec.Name !== reference) {
-      throw new ImageEngineError(404, 'node ' + reference + ' not found');
-    }
-    await this.leave(force);
+    });
+    this.changed();
   }
 
   private clusterInfo(state: SwarmState): Record<string, unknown> {
@@ -1696,7 +1481,7 @@ export class SwarmEngine {
       TLSInfo: tlsInfo(state.rootCACert),
       RootRotationInProgress: false,
       DataPathPort: state.dataPathPort,
-      DefaultAddrPool: state.defaultAddrPool,
+      DefaultAddrPool: state.defaultAddrPool.length > 0 ? state.defaultAddrPool : DEFAULT_SWARM_POOLS.pools,
       SubnetSize: state.subnetSize,
     };
   }
@@ -1705,27 +1490,23 @@ export class SwarmEngine {
     const host = addressHost(state.advertiseAddr);
     const managerAddress = state.advertiseAddr;
     const isManager = state.node.spec.Role === 'manager';
-    const platformArch = arch() === 'x64' ? 'x86_64' : arch() === 'arm64' ? 'aarch64' : arch();
     return {
       ID: state.node.id,
       Version: { Index: state.node.version },
       CreatedAt: state.node.createdAt,
       UpdatedAt: state.node.updatedAt,
-      Spec: state.node.spec,
+      Spec: nodeSpec(state.node.spec, hostname()),
       Description: {
         Hostname: hostname(),
-        Platform: { Architecture: platformArch, OS: 'linux' },
-        Resources: { NanoCPUs: Math.max(1, availableParallelism()) * 1_000_000_000, MemoryBytes: totalmem() },
+        Platform: { Architecture: machineArchitecture(), OS: 'linux' },
+        Resources: { NanoCPUs: nodeCpus(), MemoryBytes: totalmem() },
         TLSInfo: tlsInfo(state.rootCACert),
         Engine: {
           EngineVersion: this.config.serverVersion,
-          Labels: {},
           Plugins: [
-            { Type: 'Network', Name: 'bridge' },
-            { Type: 'Network', Name: 'host' },
-            { Type: 'Network', Name: 'null' },
+            ...LOG_DRIVERS.map((Name) => ({ Type: 'Log', Name })),
+            ...NETWORK_DRIVERS.map((Name) => ({ Type: 'Network', Name })),
             { Type: 'Volume', Name: 'local' },
-            { Type: 'Log', Name: 'json-file' },
           ],
         },
       },
@@ -1737,9 +1518,15 @@ export class SwarmEngine {
   private async requireState(): Promise<SwarmState> {
     const state = await this.readState();
     if (!state) {
-      if (this.locked) {throw new ImageEngineError(503, 'Swarm manager is locked; use POST /swarm/unlock');}
-      throw new ImageEngineError(503, 'This node is not part of a swarm');
+      throw new ImageEngineError(503, this.locked ? SWARM_LOCKED : NOT_A_MANAGER);
     }
+    return state;
+  }
+
+  /** Only a manager knows the services, secrets and nodes of the swarm. */
+  private async requireManager(): Promise<SwarmState> {
+    const state = await this.requireState();
+    if (state.node.spec.Role !== 'manager') {throw new ImageEngineError(503, IS_A_WORKER);}
     return state;
   }
 
@@ -1797,16 +1584,15 @@ export class SwarmEngine {
   }
 
   private async writeState(state: SwarmState): Promise<void> {
-    const boundedState = trimTaskHistory(state);
     await mkdir(dirname(this.statePath), { recursive: true, mode: 0o700 });
     const temporary = this.statePath + '.tmp-' + process.pid + '-' + randomUUID();
     try {
-      const contents = autoLockEnabled(boundedState)
-        ? JSON.stringify(encryptSwarmState(boundedState))
-        : JSON.stringify(boundedState);
+      const contents = autoLockEnabled(state)
+        ? JSON.stringify(encryptSwarmState(state))
+        : JSON.stringify(state);
       await writeFile(temporary, contents, { flag: 'wx', mode: 0o600 });
       await rename(temporary, this.statePath);
-      this.unlockedState = boundedState;
+      this.unlockedState = state;
       this.locked = false;
     } finally {
       await rm(temporary, { force: true });
@@ -1822,6 +1608,8 @@ export class SwarmEngine {
     finally {release();}
   }
 }
+
+const errorText = (error: unknown): string => error instanceof Error ? error.message : String(error);
 
 function isSwarmState(value: unknown): value is SwarmState {
   if (!isJsonObject(value) || value.schema !== 1 || typeof value.id !== 'string'
@@ -1890,7 +1678,7 @@ function isStoredRemoteNode(value: unknown): value is StoredRemoteNode {
     && typeof value.version === 'number' && Number.isSafeInteger(value.version)
     && typeof value.createdAt === 'string' && typeof value.updatedAt === 'string'
     && typeof value.csr === 'string' && typeof value.certificate === 'string'
-    && (value.status === 'ready' || value.status === 'down')
+    && (value.status === 'ready' || value.status === 'down' || value.status === 'unknown')
     && typeof value.address === 'string'
     && (value.description === undefined || isJsonObject(value.description));
 }
@@ -2043,14 +1831,14 @@ function normalizeServiceSpec(value: unknown): Record<string, unknown> {
   }
   const mode = normalizeServiceMode(value.Mode);
   const endpoint = normalizeEndpointSpec(value.EndpointSpec);
-  const taskTemplate = cloneJsonObject(value.TaskTemplate);
+  const taskTemplate: Record<string, unknown> = { ...cloneJsonObject(value.TaskTemplate), Runtime: runtime };
   if (Object.hasOwn(taskTemplate, 'Networks')) {
     taskTemplate.Networks = normalizeServiceNetworkAttachments(taskTemplate.Networks, 'TaskTemplate.Networks');
   }
   if (runtime === 'container') {
     const normalizedContainerSpec = asObject(taskTemplate.ContainerSpec);
     if (normalizedContainerSpec.Labels !== undefined) {normalizedContainerSpec.Labels = normalizeLabels(normalizedContainerSpec.Labels);}
-    taskTemplate.ContainerSpec = normalizedContainerSpec;
+    taskTemplate.ContainerSpec = { ...normalizedContainerSpec, Isolation: normalizedContainerSpec.Isolation || 'default' };
   }
   taskTemplate.RestartPolicy = normalizeServiceRestartPolicy(taskTemplate.RestartPolicy);
   const networks = Object.hasOwn(value, 'Networks')
@@ -2065,7 +1853,10 @@ function normalizeServiceSpec(value: unknown): Record<string, unknown> {
     EndpointSpec: endpoint,
     ...(networks !== undefined ? { Networks: networks } : {}),
   };
-  if (serviceInitialTaskSlots(spec) > 1000) {throw new ImageEngineError(400, 'A local service can schedule at most 1000 tasks at a time');}
+  const limits = { ...asObject(mode.Replicated), ...asObject(mode.ReplicatedJob) };
+  if (Number(limits.Replicas ?? 0) > 1000 || Math.min(Number(limits.MaxConcurrent ?? 0), Number(limits.TotalCompletions ?? 0)) > 1000) {
+    throw new ImageEngineError(400, 'A local service can schedule at most 1000 tasks at a time');
+  }
   return spec;
 }
 
@@ -2084,7 +1875,7 @@ function validateServiceResources(spec: Record<string, unknown>, state: SwarmSta
       }
       const resource = resources.find((item) => item.id === reference[idField]);
       if (!resource || resource.spec.Name !== reference[nameField]) {
-        throw new ImageEngineError(400, 'No such ' + kind + ': ' + reference[nameField]);
+        throw new ImageEngineError(400, kind + ' ' + reference[nameField] + ' not found');
       }
     }
   }
@@ -2156,7 +1947,7 @@ function normalizeServiceRestartPolicy(value: unknown): Record<string, unknown> 
 }
 
 function normalizeEndpointSpec(value: unknown): Record<string, unknown> {
-  if (value === undefined) {return { Mode: 'vip', Ports: [] };}
+  if (value === undefined || value === null) {return { Mode: 'vip' };}
   if (!isJsonObject(value)) {throw new ImageEngineError(400, 'EndpointSpec must be a JSON object');}
   const mode = value.Mode === undefined ? 'vip' : value.Mode;
   if (mode !== 'vip' && mode !== 'dnsrr') {throw new ImageEngineError(400, 'EndpointSpec.Mode must be vip or dnsrr');}
@@ -2178,15 +1969,16 @@ function normalizeEndpointSpec(value: unknown): Record<string, unknown> {
       throw new ImageEngineError(400, 'EndpointSpec.Ports[' + index + '].PublishMode must be host or ingress');
     }
   }
+  const { Ports: _ports, ...rest } = cloneJsonObject(value);
   return {
-    ...cloneJsonObject(value),
+    ...rest,
     Mode: mode,
-    Ports: ports.map((port) => ({
+    ...(ports.length > 0 ? { Ports: ports.map((port) => ({
       ...port,
       Protocol: port.Protocol ?? 'tcp',
       PublishedPort: port.PublishedPort ?? 0,
       PublishMode: port.PublishMode ?? 'ingress',
-    })),
+    })) } : {}),
   };
 }
 
@@ -2252,36 +2044,6 @@ function allocateServiceEndpointPorts(
     port.PublishedPort = publishedPort;
   }
   return allocated;
-}
-
-function serviceTaskSlots(spec: Readonly<Record<string, unknown>>, eligibleNodeCount = 1): number {
-  const mode = asObject(spec.Mode);
-  if (Object.hasOwn(mode, 'Global') || Object.hasOwn(mode, 'GlobalJob')) {return eligibleNodeCount;}
-  if (isJsonObject(mode.Replicated)) {return mode.Replicated.Replicas as number;}
-  if (isJsonObject(mode.ReplicatedJob)) {return mode.ReplicatedJob.TotalCompletions as number;}
-  return 1;
-}
-
-function serviceInitialTaskSlots(spec: Readonly<Record<string, unknown>>, eligibleNodeCount = 1): number {
-  if (Object.hasOwn(asObject(spec.Mode), 'Global')) {return eligibleNodeCount;}
-  const replicatedJob = asObject(asObject(spec.Mode).ReplicatedJob);
-  if (Object.keys(replicatedJob).length > 0) {
-    return Math.min(serviceTaskSlots(spec, eligibleNodeCount), Number(replicatedJob.MaxConcurrent ?? 1));
-  }
-  return serviceTaskSlots(spec, eligibleNodeCount);
-}
-
-function serviceMaxConcurrent(spec: Readonly<Record<string, unknown>>, eligibleNodeCount = 1): number {
-  if (Object.hasOwn(asObject(spec.Mode), 'Global')) {return eligibleNodeCount;}
-  const replicatedJob = asObject(asObject(spec.Mode).ReplicatedJob);
-  return Object.keys(replicatedJob).length > 0
-    ? Math.min(serviceTaskSlots(spec, eligibleNodeCount), Number(replicatedJob.MaxConcurrent ?? 1))
-    : serviceTaskSlots(spec, eligibleNodeCount);
-}
-
-function isJobServiceSpec(spec: Readonly<Record<string, unknown>>): boolean {
-  const mode = asObject(spec.Mode);
-  return Object.hasOwn(mode, 'ReplicatedJob') || Object.hasOwn(mode, 'GlobalJob');
 }
 
 type TaskNetworkAddressPool = Readonly<{
@@ -2474,124 +2236,6 @@ function ipv6TaskAddressToString(value: bigint): string {
   return left + '::' + right;
 }
 
-function isTerminalTaskState(state: string): boolean {
-  return ['complete', 'failed', 'rejected', 'shutdown', 'remove'].includes(state);
-}
-
-function isGlobalServiceSpec(spec: Readonly<Record<string, unknown>>): boolean {
-  const mode = asObject(spec.Mode);
-  return Object.hasOwn(mode, 'Global') || Object.hasOwn(mode, 'GlobalJob');
-}
-
-function newScheduledTask(
-  state: SwarmState,
-  service: StoredService,
-  slot: number,
-  attempt: number,
-  version: number,
-  now: number,
-  replacement: boolean,
-  nodeId: string,
-): StoredTask {
-  const template = asObject(service.spec.TaskTemplate);
-  const containerSpec = asObject(template.ContainerSpec);
-  const id = newObjectId();
-  const timestamp = new Date(now).toISOString();
-  return {
-    id,
-    version,
-    createdAt: timestamp,
-    updatedAt: timestamp,
-    name: String(service.spec.Name) + '.' + slot + '.' + id.slice(0, 6),
-    labels: stringMap(containerSpec.Labels),
-    spec: cloneJsonObject(template),
-    serviceId: service.id,
-    slot,
-    nodeId,
-    attempt,
-    ...(isJobServiceSpec(service.spec) ? { jobIteration: service.jobIteration ?? service.version } : {}),
-    status: {
-      Timestamp: timestamp,
-      State: nodeId ? 'assigned' : 'pending',
-      Message: nodeId
-        ? (replacement ? 'replacement task assigned to node ' : 'task assigned to node ') + nodeId
-        : 'no eligible node is available',
-    },
-    desiredState: 'running',
-  };
-}
-
-function canRetrySwarmTask(
-  history: readonly StoredTask[],
-  task: StoredTask,
-  policy: Readonly<Record<string, unknown>>,
-  now: number,
-): boolean {
-  const condition = typeof policy.Condition === 'string' ? policy.Condition : 'any';
-  if (condition === 'none') {return false;}
-  const exitCode = asObject(task.status.ContainerStatus).ExitCode;
-  if (condition === 'on-failure' && typeof exitCode === 'number' && exitCode === 0) {return false;}
-  const maxAttempts = typeof policy.MaxAttempts === 'number' ? policy.MaxAttempts : 0;
-  const windowMs = typeof policy.Window === 'number' ? policy.Window / 1_000_000 : 0;
-  const failures = history.filter((item) => ['failed', 'rejected'].includes(String(item.status.State))
-    && (windowMs === 0 || now - Date.parse(String(item.status.Timestamp ?? item.updatedAt)) <= windowMs)).length;
-  if (maxAttempts > 0 && failures > maxAttempts) {return false;}
-  const delayMs = typeof policy.Delay === 'number' ? policy.Delay / 1_000_000 : 0;
-  return now - Date.parse(String(task.status.Timestamp ?? task.updatedAt)) >= delayMs;
-}
-
-function trimTaskHistory(state: SwarmState): SwarmState {
-  const orchestration = asObject(state.spec.Orchestration);
-  const configuredLimit = orchestration.TaskHistoryRetentionLimit;
-  const retentionLimit = typeof configuredLimit === 'number' && Number.isFinite(configuredLimit)
-    ? Math.max(0, Math.floor(configuredLimit))
-    : 5;
-  const keep = new Set<string>();
-  const serviceById = new Map<string, StoredService>(state.services.map((service): [string, StoredService] => [service.id, service]));
-  const tasksByService = new Map<string, StoredTask[]>();
-  for (const task of state.tasks) {
-    const tasks = tasksByService.get(task.serviceId) ?? [];
-    tasks.push(task);
-    tasksByService.set(task.serviceId, tasks);
-  }
-
-  for (const [serviceId, serviceTasks] of tasksByService) {
-    const terminal = serviceTasks.filter((task) => isTerminalTaskState(String(task.status.State)))
-      .sort((left, right) => right.version - left.version);
-    for (const task of serviceTasks) {
-      if (!isTerminalTaskState(String(task.status.State))) {keep.add(task.id);}
-    }
-    for (const task of terminal.slice(0, retentionLimit)) {keep.add(task.id);}
-
-    const bySlot = new Map<number, StoredTask[]>();
-    for (const task of serviceTasks) {
-      const slotTasks = bySlot.get(task.slot) ?? [];
-      slotTasks.push(task);
-      bySlot.set(task.slot, slotTasks);
-    }
-    for (const slotTasks of bySlot.values()) {
-      const ordered = slotTasks.sort((left, right) => right.version - left.version);
-      const latest = ordered[0];
-      if (latest && isTerminalTaskState(String(latest.status.State))) {keep.add(latest.id);}
-
-      const failures = ordered.filter((task) => ['failed', 'rejected'].includes(String(task.status.State)));
-      const policy = asObject(asObject(serviceById.get(serviceId)?.spec.TaskTemplate).RestartPolicy);
-      const maxAttempts = typeof policy.MaxAttempts === 'number' ? Math.max(0, Math.floor(policy.MaxAttempts)) : 0;
-      const windowMs = typeof policy.Window === 'number' ? policy.Window / 1_000_000 : 0;
-      for (const task of failures.slice(0, maxAttempts > 0 ? maxAttempts + 1 : 0)) {keep.add(task.id);}
-      if (windowMs > 0) {
-        const now = Date.now();
-        for (const task of failures) {
-          if (now - Date.parse(String(task.status.Timestamp ?? task.updatedAt)) <= windowMs) {keep.add(task.id);}
-        }
-      }
-    }
-  }
-
-  if (keep.size === state.tasks.length) {return state;}
-  return { ...state, tasks: state.tasks.filter((task) => keep.has(task.id)) };
-}
-
 function serviceMatchesFilters(service: StoredService, filters: Readonly<Record<string, readonly string[]>>): boolean {
   const mode = Object.keys(asObject(service.spec.Mode))[0] ?? '';
   const modeLabel = mode.replace(/([a-z])([A-Z])/g, '$1-$2').toLowerCase();
@@ -2602,7 +2246,8 @@ function serviceMatchesFilters(service: StoredService, filters: Readonly<Record<
       : key === 'name' ? String(service.spec.Name).startsWith(value)
         : key === 'mode' ? value === modeLabel || value === mode.toLowerCase()
           : key === 'label' ? labelMatches(labels, value)
-            : false);
+            : key === 'runtime' ? String(asObject(service.spec.TaskTemplate).Runtime ?? 'container') === value
+              : false);
     if (!match) {return false;}
   }
   return true;
@@ -2611,7 +2256,7 @@ function serviceMatchesFilters(service: StoredService, filters: Readonly<Record<
 function taskMatchesFilters(
   task: StoredTask,
   services: readonly StoredService[],
-  node: SwarmState['node'],
+  nodes: ReadonlyMap<string, string>,
   filters: Readonly<Record<string, readonly string[]>>,
 ): boolean {
   const service = services.find((item) => item.id === task.serviceId);
@@ -2622,28 +2267,36 @@ function taskMatchesFilters(
         : key === 'task-state' ? task.status.State === value
           : key === 'label' ? labelMatches(task.labels, value)
             : key === 'name' ? task.name.startsWith(value)
-              : key === 'node' ? Boolean(task.nodeId) && (task.nodeId.startsWith(value) || node.spec.Name === value)
+              : key === 'node' ? Boolean(task.nodeId) && (task.nodeId.startsWith(value) || nodes.get(task.nodeId) === value)
                   : key === 'service' ? task.serviceId.startsWith(value)
                     || (service !== undefined && String(service.spec.Name).startsWith(value))
-                  : false);
+                    // The docker command counts only the tasks that run the newest specification.
+                    : key === '_up-to-date' ? !['true', '1'].includes(value.toLowerCase()) || (service !== undefined && isCurrentTask(task, service))
+                      : key === 'runtime' ? String(task.spec.Runtime ?? 'container') === value
+                        : false);
     if (!match) {return false;}
   }
   return true;
 }
 
-function resolveService(services: readonly StoredService[], reference: string): StoredService {
-  const matches = services.filter((service) => service.id.startsWith(reference) || service.spec.Name === reference);
-  if (matches.length === 0) {throw new ImageEngineError(404, 'No such service: ' + reference);}
-  if (matches.length > 1) {throw new ImageEngineError(409, 'service identifier is ambiguous: ' + reference);}
-  return matches[0]!;
+/** Finds an object by its ID, else by its name, else by the beginning of its ID. */
+function resolveObject<T extends Readonly<{ id: string }>>(objects: readonly T[], reference: string, kind: string, nameOf: (object: T) => unknown): T {
+  const exact = objects.find((object) => object.id === reference);
+  if (exact) {return exact;}
+  const named = objects.filter((object) => nameOf(object) === reference);
+  const matches = named.length > 0 ? named : objects.filter((object) => object.id.startsWith(reference));
+  if (matches.length > 1) {throw new ImageEngineError(400, kind + ' ' + reference + ' is ambiguous (' + matches.length + ' matches found)');}
+  if (!matches[0]) {throw new ImageEngineError(404, kind + ' ' + reference + ' not found');}
+  return matches[0];
 }
 
-function resolveTask(tasks: readonly StoredTask[], reference: string): StoredTask {
-  const matches = tasks.filter((task) => task.id.startsWith(reference));
-  if (matches.length === 0) {throw new ImageEngineError(404, 'No such task: ' + reference);}
-  if (matches.length > 1) {throw new ImageEngineError(409, 'task identifier is ambiguous: ' + reference);}
-  return matches[0]!;
-}
+const resolveService = (services: readonly StoredService[], reference: string): StoredService =>
+  resolveObject(services, reference, 'service', (service) => service.spec.Name);
+
+const resolveNode = (state: SwarmState, reference: string): Readonly<{ id: string }> => resolveObject(
+  [{ id: state.node.id, name: String(state.node.spec.Name) }, ...state.remoteNodes ?? []], reference, 'node', (node) => node.name);
+
+const resolveTask = (tasks: readonly StoredTask[], reference: string): StoredTask => resolveObject(tasks, reference, 'task', (task) => task.name);
 
 function serviceApiObject(
   service: StoredService,
@@ -2658,28 +2311,34 @@ function serviceApiObject(
     ...(reservation.IPv6Address && reservation.IPv6PrefixLength
       ? [{ NetworkID: networkId, Addr: reservation.IPv6Address + '/' + reservation.IPv6PrefixLength }] : []),
   ]);
+  const ports = service.allocatedEndpointPorts ?? [];
   const result: Record<string, unknown> = {
     ID: service.id,
     Version: { Index: service.version },
     CreatedAt: service.createdAt,
     UpdatedAt: service.updatedAt,
     Spec: spec,
-    Endpoint: { Spec: endpoint, Ports: service.allocatedEndpointPorts ?? endpoint.Ports ?? [], VirtualIPs: virtualIPs },
+    // A service that needs neither a port nor an address has no endpoint.
+    Endpoint: ports.length === 0 && virtualIPs.length === 0 ? { Spec: {} }
+      : { Spec: endpoint, ...(ports.length > 0 ? { Ports: ports } : {}), ...(virtualIPs.length > 0 ? { VirtualIPs: virtualIPs } : {}) },
   };
+  if (service.previousSpec) {result.PreviousSpec = service.previousSpec;}
   if (service.updateStatus) {result.UpdateStatus = service.updateStatus;}
-  if (isJobServiceSpec(service.spec)) {
+  if (isJobService(service.spec)) {
     result.JobStatus = {
       JobIteration: { Index: service.jobIteration ?? service.version },
       LastExecution: service.lastExecution ?? service.createdAt,
     };
   }
   if (tasks) {
+    const mode = asObject(service.spec.Mode);
+    const iteration = service.jobIteration ?? service.version;
     result.ServiceStatus = {
       RunningTasks: tasks.filter((task) => task.status.State === 'running').length,
-      DesiredTasks: isJobServiceSpec(service.spec)
-        ? serviceTaskSlots(service.spec)
-        : tasks.filter((task) => task.desiredState === 'running').length,
-      CompletedTasks: tasks.filter((task) => task.status.State === 'complete').length,
+      DesiredTasks: isGlobalService(service.spec) ? tasks.filter((task) => isWantedTask(task) && !isTerminalTaskState(String(task.status.State))).length
+        : Number(asObject(mode.ReplicatedJob).MaxConcurrent ?? asObject(mode.Replicated).Replicas ?? 1),
+      CompletedTasks: isJobService(service.spec)
+        ? tasks.filter((task) => task.status.State === 'complete' && (task.jobIteration ?? service.version) === iteration).length : 0,
     };
   }
   return result;
@@ -2693,8 +2352,8 @@ function serviceSpecWithDefaults(value: Readonly<Record<string, unknown>>): Reco
   taskTemplate.Placement ??= { Constraints: [], Preferences: [], MaxReplicas: 0, Platforms: [] };
   taskTemplate.ForceUpdate ??= 0;
   spec.TaskTemplate = taskTemplate;
-  spec.UpdateConfig ??= { Parallelism: 1, Delay: 0, FailureAction: 'pause', Monitor: 15000000000, MaxFailureRatio: 0, Order: 'stop-first' };
-  spec.RollbackConfig ??= { Parallelism: 1, Delay: 0, FailureAction: 'pause', Monitor: 15000000000, MaxFailureRatio: 0, Order: 'stop-first' };
+  spec.UpdateConfig ??= { Parallelism: 1, Delay: 0, FailureAction: 'pause', Monitor: 5000000000, MaxFailureRatio: 0, Order: 'stop-first' };
+  spec.RollbackConfig ??= { Parallelism: 1, Delay: 0, FailureAction: 'pause', Monitor: 5000000000, MaxFailureRatio: 0, Order: 'stop-first' };
   return spec;
 }
 
@@ -2708,7 +2367,7 @@ function taskApiObject(task: StoredTask): Record<string, unknown> {
     Labels: task.labels,
     Spec: task.spec,
     ServiceID: task.serviceId,
-    Slot: task.slot,
+    ...(task.slot ? { Slot: task.slot } : {}),
     ...(task.nodeId ? { NodeID: task.nodeId } : {}),
     ...(task.jobIteration !== undefined ? { JobIteration: { Index: task.jobIteration } } : {}),
     Status: task.status,
@@ -2717,95 +2376,50 @@ function taskApiObject(task: StoredTask): Record<string, unknown> {
   };
 }
 
-function localNodeMatchesConstraints(
-  state: SwarmState,
-  template: Readonly<Record<string, unknown>>,
-): boolean {
-  const placement = asObject(template.Placement);
-  const platformArch = arch() === 'x64' ? 'x86_64' : arch() === 'arm64' ? 'aarch64' : arch();
-  const nodeLabels = stringMap(state.node.spec.Labels);
-  return placementConstraintsMatch(placement.Constraints, (key) => {
-    const engineLabels: Record<string, string> = {};
-    return key === 'node.id' ? state.node.id
-      : key === 'node.hostname' ? String(state.node.spec.Name)
-        : key === 'node.role' ? String(state.node.spec.Role)
-          : key === 'node.platform.os' ? 'linux'
-            : key === 'node.platform.arch' ? platformArch
-              : key.startsWith('node.labels.') ? nodeLabels[key.slice('node.labels.'.length)]
-                : key.startsWith('engine.labels.') ? engineLabels[key.slice('engine.labels.'.length)]
-                  : undefined;
-  });
+/** A node has a name in its specification only when somebody gave it one. */
+function nodeSpec(spec: Readonly<Record<string, unknown>>, nodeHostname: string): Record<string, unknown> {
+  const { Name, ...rest } = spec;
+  return Name === nodeHostname ? rest : { Name, ...rest };
 }
 
-function remoteNodeMatchesConstraints(
-  node: StoredRemoteNode,
-  template: Readonly<Record<string, unknown>>,
-): boolean {
-  const placement = asObject(template.Placement);
-  const description = asObject(node.description);
-  const platform = asObject(description.platform);
-  const engine = asObject(description.engine);
-  const engineLabels = stringMap(engine.labels);
-  return placementConstraintsMatch(placement.Constraints, (key) => {
-    return key === 'node.id' ? node.id
-      : key === 'node.hostname' ? node.name
-        : key === 'node.role' ? node.role
-          : key === 'node.platform.os' ? (typeof platform.os === 'string' ? platform.os : undefined)
-            : key === 'node.platform.arch' ? (typeof platform.architecture === 'string' ? platform.architecture : undefined)
-              : key.startsWith('node.labels.') ? node.labels[key.slice('node.labels.'.length)]
-                : key.startsWith('engine.labels.') ? engineLabels[key.slice('engine.labels.'.length)]
-                  : undefined;
-  });
+function schedulingNodes(state: SwarmState): SchedulingNode[] {
+  const local: SchedulingNode = {
+    id: state.node.id,
+    hostname: hostname(),
+    role: String(state.node.spec.Role),
+    availability: String(state.node.spec.Availability),
+    ready: true,
+    labels: stringMap(state.node.spec.Labels),
+    engineLabels: {},
+    os: 'linux',
+    architecture: machineArchitecture(),
+    nanoCpus: nodeCpus(),
+    memoryBytes: totalmem(),
+  };
+  return [local, ...(state.remoteNodes ?? []).filter((node) => node.role === 'worker').map((node): SchedulingNode => {
+    const description = asObject(node.description);
+    const platform = asObject(description.platform);
+    const resources = asObject(description.resources);
+    const nanoCpus = Number(resources.nanoCpus ?? resources.nano_cpus ?? 0);
+    const memoryBytes = Number(resources.memoryBytes ?? resources.memory_bytes ?? 0);
+    return {
+      id: node.id,
+      hostname: node.name,
+      role: node.role,
+      availability: node.availability,
+      ready: node.status === 'ready',
+      labels: node.labels,
+      engineLabels: stringMap(asObject(description.engine).labels),
+      os: typeof platform.os === 'string' ? platform.os : undefined,
+      architecture: typeof platform.architecture === 'string' ? platform.architecture : undefined,
+      ...(nanoCpus > 0 ? { nanoCpus } : {}),
+      ...(memoryBytes > 0 ? { memoryBytes } : {}),
+    };
+  })];
 }
 
-function placementConstraintsMatch(
-  value: unknown,
-  resolve: (key: string) => string | undefined,
-): boolean {
-  if (value === undefined) {return true;}
-  if (!Array.isArray(value) || !value.every((item) => typeof item === 'string')) {return false;}
-  return value.every((expression) => {
-    const match = /^(.+?)(==|!=)(.+)$/.exec(expression.trim());
-    if (!match?.[1] || !match[2] || match[3] === undefined) {return false;}
-    const key = match[1].trim();
-    const expected = match[3].trim();
-    const actual = resolve(key);
-    if (actual === undefined) {return false;}
-    return match[2] === '==' ? actual === expected : actual !== expected;
-  });
-}
-
-function schedulingNodeIds(state: SwarmState, template: Readonly<Record<string, unknown>>, retainExisting = false): string[] {
-  const result: string[] = [];
-  if ((state.node.spec.Availability === 'active' || (retainExisting && state.node.spec.Availability === 'pause'))
-    && localNodeMatchesConstraints(state, template)) {
-    result.push(state.node.id);
-  }
-  for (const node of state.remoteNodes ?? []) {
-    if (node.role !== 'worker' || (!retainExisting && node.status !== 'ready')
-      || (node.availability !== 'active' && !(retainExisting && node.availability === 'pause'))) {continue;}
-    if (remoteNodeMatchesConstraints(node, template)) {result.push(node.id);}
-  }
-  return result;
-}
-
-function selectSchedulingNode(
-  state: SwarmState,
-  template: Readonly<Record<string, unknown>>,
-  loads: Readonly<Record<string, number>>,
-): string {
-  return schedulingNodeIds(state, template).sort((left, right) => (loads[left] ?? 0) - (loads[right] ?? 0))[0] ?? '';
-}
-
-function taskLoadsByNode(tasks: readonly StoredTask[]): Record<string, number> {
-  const loads: Record<string, number> = {};
-  for (const task of tasks) {
-    if (!task.nodeId || task.desiredState !== 'running'
-      || ['complete', 'failed', 'rejected', 'shutdown'].includes(String(task.status.State))) {continue;}
-    loads[task.nodeId] = (loads[task.nodeId] ?? 0) + 1;
-  }
-  return loads;
-}
+const machineArchitecture = (): string => arch() === 'x64' ? 'x86_64' : arch() === 'arm64' ? 'aarch64' : arch();
+const nodeCpus = (): number => Math.max(1, availableParallelism()) * 1_000_000_000;
 
 function taskStateProgress(state: string): number {
   return ({
@@ -2868,7 +2482,8 @@ function normalizeConfigInput(value: unknown): StoredConfig['spec'] {
 function normalizeResourceName(value: unknown, kind: string): string {
   if (kind === 'Service') {
     if (typeof value !== 'string' || value.length > 63 || !/^[A-Za-z0-9](?:[-_]*[A-Za-z0-9]+)*$/.test(value)) {
-      throw new ImageEngineError(400, 'Service Name must be a DNS label of at most 63 characters');
+      throw new ImageEngineError(400, 'rpc error: code = InvalidArgument desc = name must be '
+        + (typeof value === 'string' && value.length > 63 ? '63 characters or fewer' : 'valid as a DNS name component'));
     }
     return value;
   }
@@ -2910,7 +2525,7 @@ function validateResourceFilters(
 ): void {
   const known = new Set(supported);
   const unknown = Object.keys(filters).find((name) => !known.has(name));
-  if (unknown) {throw new ImageEngineError(400, 'Unsupported resource filter: ' + unknown);}
+  if (unknown) {throw new ImageEngineError(400, "invalid filter '" + unknown + "'");}
 }
 
 function normalizeNodeEnumFilters(
@@ -2944,15 +2559,20 @@ function resourceMatchesFilters(
   return true;
 }
 
-function resolveResource<T extends Readonly<{ id: string; spec: Readonly<{ Name: string }> }>>(
-  resources: readonly T[],
-  reference: string,
-  kind: string,
-): T {
-  const matches = resources.filter((resource) => resource.id.startsWith(reference) || resource.spec.Name === reference);
-  if (matches.length === 0) {throw new ImageEngineError(404, 'No such ' + kind + ': ' + reference);}
-  if (matches.length > 1) {throw new ImageEngineError(409, kind + ' identifier is ambiguous: ' + reference);}
-  return matches[0]!;
+const resolveResource = <T extends Readonly<{ id: string; spec: Readonly<{ Name: string }> }>>(resources: readonly T[], reference: string, kind: string): T =>
+  resolveObject(resources, reference, kind, (resource) => resource.spec.Name);
+
+function assertUnused(state: SwarmState, kind: string, resource: Readonly<{ id: string; spec: Readonly<{ Name: string }> }>,
+  field: string, idField: string, nameField: string): void {
+  const uses = (template: unknown): boolean => {
+    const references = asObject(asObject(template).ContainerSpec)[field];
+    return Array.isArray(references) && references.some((item: unknown) => isJsonObject(item)
+      && (item[idField] === resource.id || (!item[idField] && item[nameField] === resource.spec.Name)));
+  };
+  const names = state.services.filter((service) => uses(service.spec.TaskTemplate)).map((service) => String(service.spec.Name));
+  if (names.length === 0) {return;}
+  throw new ImageEngineError(400, 'rpc error: code = InvalidArgument desc = ' + kind + " '" + resource.spec.Name + "' is in use by the following "
+    + (names.length === 1 ? 'service: ' : 'services: ') + names.join(', '));
 }
 
 function assertImmutableResourceFields(
@@ -2961,15 +2581,15 @@ function assertImmutableResourceFields(
   immutableFields: readonly string[],
 ): void {
   for (const field of immutableFields) {
-    if (!Object.hasOwn(request, field)) {continue;}
-    let value = request[field];
+    if (request[field] === undefined || request[field] === null) {continue;}
+    let value: unknown = request[field];
     if (field === 'Data') {
       value = decodeBase64Data(value, 1000 * 1024, 'Config Data').toString('base64');
     } else if (field === 'Driver' || field === 'Templating') {
       value = normalizeDriver(value, field);
     }
     if (!isDeepStrictEqual(value, current[field])) {
-      throw new ImageEngineError(400, 'Only Labels can be updated; ' + field + ' must remain unchanged');
+      throw new ImageEngineError(400, 'rpc error: code = InvalidArgument desc = only updates to Labels are allowed');
     }
   }
 }
@@ -3036,6 +2656,11 @@ function mergeSwarmSpec(value: Record<string, unknown>): Record<string, unknown>
     const provided = value[key];
     if (isJsonObject(provided)) {result[key] = { ...defaults, ...provided };}
   }
+  // The docker command sends 0 for the settings that it does not know.
+  const raft = asObject(result.Raft);
+  result.Raft = { ...raft, ...Object.fromEntries(['ElectionTick', 'HeartbeatTick'].filter((key) => !raft[key]).map((key) => [key, asObject(defaultSwarmSpec.Raft)[key]])) };
+  result.Name ||= defaultSwarmSpec.Name;
+  result.Labels ??= {};
   if (typeof result.Name !== 'string' || result.Name.trim() === '') {throw new ImageEngineError(400, 'Swarm Name must be a non-empty string');}
   if (!isStringMap(result.Labels ?? {})) {throw new ImageEngineError(400, 'Swarm Labels must be a map of strings');}
   const encryption = asObject(result.EncryptionConfig);
@@ -3121,7 +2746,7 @@ function normalizeDataPathAddress(value: unknown, fallback: string): string {
   return address;
 }
 
-function validateCidr(value: string, name: string): void {
+function cidrPrefix(value: string, name: string): number {
   const separator = value.lastIndexOf('/');
   const address = separator < 0 ? '' : value.slice(0, separator);
   const prefix = separator < 0 ? Number.NaN : Number(value.slice(separator + 1));
@@ -3130,6 +2755,7 @@ function validateCidr(value: string, name: string): void {
   if (maximum < 0 || !Number.isInteger(prefix) || prefix < 0 || prefix > maximum) {
     throw new ImageEngineError(400, name + ' entries must be valid CIDR ranges');
   }
+  return prefix;
 }
 
 function detectAdvertiseAddress(port: number): string {
@@ -3198,9 +2824,9 @@ function remoteNodeInfo(state: SwarmState, node: StoredRemoteNode, serverVersion
     Version: { Index: node.version },
     CreatedAt: node.createdAt,
     UpdatedAt: node.updatedAt,
-    Spec: { Name: node.name, Labels: node.labels, Role: node.role, Availability: node.availability },
+    Spec: { ...(node.status === 'unknown' ? {} : { Name: node.name }), Labels: node.labels, Role: node.role, Availability: node.availability },
     Description: {
-      Hostname: node.name,
+      Hostname: node.status === 'unknown' ? '' : node.name,
       Platform: {
         Architecture: typeof platform.architecture === 'string' ? platform.architecture : 'unknown',
         OS: typeof platform.os === 'string' ? platform.os : 'linux',
@@ -3252,21 +2878,8 @@ function newObjectId(): string {
 type RootSecurityMaterial = Readonly<{ rootCACert: string; rootCAKey: string }>;
 
 async function createRootCA(): Promise<RootSecurityMaterial> {
-  const notBeforeDate = new Date(Date.now() - 60_000);
-  const notAfterDate = new Date(notBeforeDate);
-  notAfterDate.setUTCFullYear(notAfterDate.getUTCFullYear() + 20);
-  const generated = await generateCertificate([{ name: 'commonName', value: 'swarm-ca' }], {
-    keyType: 'ec',
-    curve: 'P-256',
-    algorithm: 'sha256',
-    notBeforeDate,
-    notAfterDate,
-    extensions: [
-      { name: 'basicConstraints', cA: true, critical: true },
-      { name: 'keyUsage', keyCertSign: true, cRLSign: true, critical: true },
-    ],
-  });
-  return { rootCACert: generated.cert, rootCAKey: generated.private };
+  const { certificate, privateKey } = await createRootCertificate();
+  return { rootCACert: certificate, rootCAKey: privateKey };
 }
 
 function joinToken(rootCACert: string): string {
@@ -3282,8 +2895,8 @@ function tlsInfo(rootCACert: string): Record<string, string> {
   const subject = certificateSubject(certificate.raw);
   return {
     TrustRoot: rootCACert,
-    CertIssuerSubject: base64Url(subject),
-    CertIssuerPublicKey: base64Url(Buffer.from(subjectPublicKeyInfo)),
+    CertIssuerSubject: subject.toString('base64'),
+    CertIssuerPublicKey: Buffer.from(subjectPublicKeyInfo).toString('base64'),
   };
 }
 
@@ -3332,10 +2945,6 @@ function readDerElement(data: Buffer, offset: number): DerElement {
   const end = contentStart + length;
   if (end > data.length) {throw new Error('DER element extends beyond input');}
   return { tag, start: offset, contentStart, end };
-}
-
-function base64Url(value: Buffer): string {
-  return value.toString('base64').replaceAll('+', '-').replaceAll('/', '_');
 }
 
 function unlockKey(): string {

@@ -46,3 +46,19 @@ test('Startup output of a process that never ran is dropped without blocking the
   assert.deepEqual(received, []);
   assert.deepEqual(attached, []);
 });
+
+test('A source that was paused for its large output continues with its destination', async () => {
+  const output = new StartupOutput();
+  const source = new PassThrough({ highWaterMark: 4 * 1024 * 1024 });
+  let received = 0;
+  output.add(source, (chunk) => {received += chunk.length;}, () => {
+    source.on('data', (chunk) => {received += chunk.length;});
+    source.resume();
+  });
+  source.write(Buffer.alloc(1024 * 1024 + 1)); await flushed();
+  source.end(Buffer.alloc(1000)); await flushed();
+  assert.equal(source.isPaused(), true);
+  output.release();
+  await flushed(); await flushed();
+  assert.equal(received, 1024 * 1024 + 1001);
+});

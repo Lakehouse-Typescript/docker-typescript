@@ -14,9 +14,11 @@ import test from 'node:test';
 import { promisify } from 'node:util';
 import { parseLogConfig } from '../dist/containers/log-config.js';
 import { driverLogPath } from '../dist/containers/log-format.js';
-import { listLogSegments, readLogBatch } from '../dist/containers/log-storage.js';
-import { ContainerLogWriter, subscribeLiveLogs } from '../dist/containers/log-writer.js';
+import { listLogSegments } from '../dist/containers/log-storage.js';
+import { ContainerLogWriter } from '../dist/containers/log-writer.js';
+import { subscribeLiveOutput } from '../dist/containers/live-output.js';
 import { SyslogTransport } from '../dist/containers/syslog.js';
+import { readLogBatch } from './fixtures/log-batch.mjs';
 
 const execute = promisify(execFile);
 async function fixture(t) {
@@ -97,7 +99,7 @@ test('TCP syslog without cache supports live attachment', { timeout: 10000 }, as
   const port = await listen(server);
   t.after(() => server.close());
   const live = [];
-  const unsubscribe = subscribeLiveLogs(paths.stdoutPath, async (stream, data) => live.push([stream, data.toString()]));
+  const unsubscribe = subscribeLiveOutput(paths.stdoutPath, async (stream, data) => live.push([stream, data.toString()]));
   t.after(unsubscribe);
   const writer = await ContainerLogWriter.open(paths.stdoutPath, paths.stderrPath,
     config('tcp://127.0.0.1:' + port, { 'cache-disabled': 'true', 'syslog-format': 'rfc5424micro' }), {}, 'container');

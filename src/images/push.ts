@@ -19,6 +19,10 @@ export type PushImageOptions = Readonly<{
 }>;
 
 export async function pushImage(store: ImageStore, name: string, options: PushImageOptions = {}): Promise<void> {
+  return store.withBlobTransaction(() => pushImageTransaction(store, name, options));
+}
+
+async function pushImageTransaction(store: ImageStore, name: string, options: PushImageOptions): Promise<void> {
   const reference = parseImageReference(name);
   const origin = getRegistryOrigin(reference, options.insecureRegistries ?? []);
   const platform = parsePlatform(options.platform);
@@ -120,6 +124,10 @@ export async function pushImageByDigest(
   image: StoredImage,
   options: PushImageOptions = {},
 ): Promise<void> {
+  return store.withBlobTransaction(() => pushImageByDigestTransaction(store, name, image, options));
+}
+
+async function pushImageByDigestTransaction(store: ImageStore, name: string, image: StoredImage, options: PushImageOptions): Promise<void> {
   const reference = parseImageReference(name);
   const origin = getRegistryOrigin(reference, options.insecureRegistries ?? []);
   const client = new RegistryClient(origin, options.auth);

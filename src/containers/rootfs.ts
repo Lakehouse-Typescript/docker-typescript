@@ -1,22 +1,26 @@
-import { createReadStream, type Stats } from 'node:fs';
+import { type Stats } from 'node:fs';
 import { chmod, chown, copyFile, lchown, link, lstat, lutimes, mkdir, mkdtemp, readFile, readlink, readdir, realpath, rename, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, posix, relative, resolve, sep } from 'node:path';
 import { spawn } from 'node:child_process';
-import { createGunzip } from 'node:zlib';
-import { pipeline } from 'node:stream/promises';
 import { type Readable } from 'node:stream';
 import { ImageEngineError } from '../images/errors.js';
+import { gunzipLayer, readLayer } from '../images/layer-stream.js';
 import { normalizeDigest } from '../images/reference.js';
 import { type ImageStore } from '../images/store.js';
 import { type OciDescriptor, type StoredImage } from '../images/types.js';
 import { lstatOrUndefined, resolveRootfsPath, rootfsRelative } from './rootfs-path.js';
+import { moveEntry } from './managed-paths.js';
+import { parentsOf } from '../images/filesystem-index.js';
 import { copyExtendedAttributes } from './xattrs.js';
-import { applyLayerOwnership, copyOwnership, hasOwnership, readOwnership, removeOwnership, removeOwnershipFile,
+import { applyLayerOwnership, copyOwnership, hasOwnership, readOwnership, removeOwnership, moveOwnership, removeOwnershipFile,
   rootlessOwnership, setOwnership, writeOwnership, type Ownership } from '../images/root-ownership.js';
+import { canChangeOwners } from '../engine/privileges.js';
+import { feedProcess } from '../engine/process-input.js';
+import { linuxDeviceNumbers } from './device-numbers.js';
 
 type RootfsOptions = Readonly<{ tarBinary?: string; zstdBinary?: string; containerId?: string }>;
 // Changes whenever layers are unpacked differently, so that existing caches are not reused.
-const ROOTFS_CACHE_DIRECTORY = 'image-rootfs-v3';
+export const ROOTFS_CACHE_DIRECTORY = 'image-rootfs-v3';
 const LEGACY_ROOTFS_CACHE_DIRECTORIES = ['image-rootfs', 'image-rootfs-v2'];
 const rootfsLocks = new Map<string, Promise<void>>();
 
@@ -47,6 +51,21 @@ export async function prepareContainerRootfs(
     for (const volumePath of Object.keys(volumes)) {
       await ensureRootfsDestination(destination, '/' + volumePath.replace(/^\/+/, ''), true);
     }
+  }
+}
+
+/** Moves a root filesystem and its stored owners to a place where nothing exists yet. */
+export async function moveRootfs(source: string, destination: string): Promise<void> {
+  await mkdir(dirname(destination), { recursive: true, mode: 0o700 });
+  try {
+    await moveEntry(source, destination);
+    await moveOwnership(source, destination);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EXDEV') {throw error;}
+    await copyTree(source, destination);
+    await copyOwnership(source, destination);
+    await rm(source, { recursive: true, force: true });
+    await removeOwnershipFile(source);
   }
 }
 
@@ -201,9 +220,9 @@ async function applyLayer(
 ): Promise<void> {
   const layerDirectory = await mkdtemp(join(tempDirectory, 'layer-'));
   try {
-    const implied = await extractLayer(images.blobPath(descriptor.digest), layerDirectory, descriptor.mediaType, options);
-    await applyWhiteouts(layerDirectory, rootfs, implied);
-    await mergeDirectory(layerDirectory, rootfs, implied);
+    const { implied, markers } = await extractLayer(images.blobPath(descriptor.digest), layerDirectory, descriptor.mediaType, options);
+    await applyWhiteouts(markers, rootfs, implied);
+    await mergeDirectory(layerDirectory, rootfs, implied, { move: true, markers });
   } finally {
     await rm(layerDirectory, { recursive: true, force: true });
   }
@@ -214,7 +233,7 @@ export async function unpackImageLayer(images: ImageStore, descriptor: OciDescri
     throw new ImageEngineError(500, 'Image layer is missing from local storage: ' + descriptor.digest);
   }
   await mkdir(destination, { recursive: true });
-  const implied = await extractLayer(images.blobPath(descriptor.digest), destination, descriptor.mediaType, {});
+  const { implied } = await extractLayer(images.blobPath(descriptor.digest), destination, descriptor.mediaType, {});
   if (implied.size > 0) {await writeFile(impliedDirectoriesPath(destination), JSON.stringify([...implied]), { mode: 0o600 });}
   if (rootlessOwnership()) {
     const owners: Ownership = new Map();
@@ -223,7 +242,11 @@ export async function unpackImageLayer(images: ImageStore, descriptor: OciDescri
   }
 }
 
-export async function applyImageLayerContents(layerDirectory: string, rootfs: string): Promise<void> {
+/**
+ * Applies an unpacked layer to a root filesystem. With `move`, the layer directory cannot be used again. That is
+ * much faster, because the files are not copied.
+ */
+export async function applyImageLayerContents(layerDirectory: string, rootfs: string, options: Readonly<{ move?: boolean }> = {}): Promise<void> {
   const implied = await readImpliedDirectories(layerDirectory);
   const owners = rootlessOwnership() && await hasOwnership(layerDirectory) ? await readOwnership(rootfs) : undefined;
   const layerOwners = owners ? await readOwnership(layerDirectory) : undefined;
@@ -240,9 +263,32 @@ export async function applyImageLayerContents(layerDirectory: string, rootfs: st
       setOwnership(owners, await target(path), layerOwners.get(path) ?? { uid: 0, gid: 0 }, item.isDirectory());
     });
   }
-  await applyWhiteouts(layerDirectory, rootfs, implied);
-  await mergeDirectory(layerDirectory, rootfs, implied);
+  const markers = await findMarkers(layerDirectory);
+  await applyWhiteouts(markers, rootfs, implied);
+  await mergeDirectory(layerDirectory, rootfs, implied, { ...options, markers });
   if (owners) {await writeOwnership(rootfs, owners);}
+}
+
+/** Unpacks an archive below a directory of a root filesystem. Links on the way are followed as the container sees them. */
+export async function unpackArchive(archive: string, rootfs: string, directory: string, owner?: Readonly<{ uid: number; gid: number }>): Promise<void> {
+  const temporary = await mkdtemp(rootfs + '.archive-');
+  try {
+    const root = join(temporary, 'root');
+    const target = join(root, directory);
+    await mkdir(target, { recursive: true, mode: 0o755 });
+    const tar = spawn('tar', [...extractArguments(), '--file=' + archive, '--directory=' + target],
+      { stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, LC_ALL: 'C' } });
+    const members = archiveMembers(tar.stdout);
+    const errors = capture(tar.stderr);
+    const { code } = await waitForChild(tar, 'tar');
+    if (code !== 0) {throw new ImageEngineError(400, errors().trim() || 'Could not unpack archive ' + basename(archive));}
+    if (owner && canChangeOwners()) {
+      await walk(target, async (path) => {await lchown(path, owner.uid, owner.gid);});
+    }
+    const implied = new Set([...impliedDirectories(members())].map((path) => posix.join(directory, path)));
+    if (directory) {for (const path of [directory, ...parentsOf(directory)]) {implied.add(path);}}
+    await mergeDirectory(root, rootfs, implied, { move: true });
+  } finally {await rm(temporary, { recursive: true, force: true });}
 }
 
 const impliedDirectoriesPath = (layerDirectory: string): string => layerDirectory + '.implied-directories.json';
@@ -280,13 +326,30 @@ function layerPathMapper(rootfs: string, implied: ReadonlySet<string>): (path: s
   };
 }
 
-/** Unpacks a layer and returns the directories that it contains without an entry of their own. */
-async function extractLayer(blobPath: string, destination: string, mediaType: string, options: RootfsOptions): Promise<ReadonlySet<string>> {
-  const tar = spawn(options.tarBinary ?? 'tar', [
-    '--extract', '--file=-', '--directory', destination, '--numeric-owner',
-    '--same-permissions', '--delay-directory-restore', '--ignore-zeros', '--warning=no-unknown-keyword',
-    '--xattrs', '--xattrs-include=*', '--acls', '--selinux', '--verbose', '--quoting-style=escape',
-  ], { stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, LC_ALL: 'C' } });
+const EXTRACT_ARGUMENTS = ['--extract', '--numeric-owner', '--same-permissions', '--delay-directory-restore', '--warning=no-unknown-keyword',
+  '--xattrs', '--xattrs-include=*', '--acls', '--selinux', '--verbose', '--quoting-style=escape'];
+// Without this option tar run by UID 0 fails for every owner that the user namespace does not have.
+const extractArguments = (): readonly string[] => canChangeOwners() ? EXTRACT_ARGUMENTS : [...EXTRACT_ARGUMENTS, '--no-same-owner'];
+
+type ExtractedLayer = Readonly<{
+  /** Directories that the layer contains without an entry of their own. */
+  implied: ReadonlySet<string>;
+  /** Files that say what the layer deletes. */
+  markers: readonly string[];
+}>;
+
+async function extractLayer(blobPath: string, destination: string, mediaType: string, options: RootfsOptions): Promise<ExtractedLayer> {
+  const names = await extractLayerFiles(blobPath, destination, mediaType, options);
+  const markers: string[] = [];
+  for (const name of names) {
+    if (posix.basename(name).startsWith('.wh.') && (await lstatOrUndefined(join(destination, name)))?.isFile()) {markers.push(name);}
+  }
+  return { implied: impliedDirectories(names), markers };
+}
+
+/** Unpacks a layer and returns the names of its entries. */
+async function extractLayerFiles(blobPath: string, destination: string, mediaType: string, options: RootfsOptions): Promise<ReadonlySet<string>> {
+  const tar = spawn(options.tarBinary ?? 'tar', [...extractArguments(), '--file=-', '--directory', destination, '--ignore-zeros'], { stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, LC_ALL: 'C' } });
   const members = archiveMembers(tar.stdout);
   const tarStderr = capture(tar.stderr);
   const tarClosed = waitForChild(tar, 'tar');
@@ -296,20 +359,21 @@ async function extractLayer(blobPath: string, destination: string, mediaType: st
       const decoder = spawn(options.zstdBinary ?? 'zstd', ['-d', '-c', '--quiet', blobPath], { stdio: ['ignore', 'pipe', 'pipe'] });
       const zstdStderr = capture(decoder.stderr);
       const decoderClosed = waitForChild(decoder, 'zstd');
-      await pipeline(decoder.stdout, tar.stdin);
+      await feedProcess(tar.stdin, decoder.stdout);
       const [decodeResult, tarResult] = await Promise.all([decoderClosed, tarClosed]);
-      assertChildSuccess('zstd', decodeResult, zstdStderr());
+      // When tar stops first, only tar knows why.
+      if (decodeResult.signal !== 'SIGPIPE') {assertChildSuccess('zstd', decodeResult, zstdStderr());}
       assertChildSuccess('tar', tarResult, tarStderr());
-      return impliedDirectories(members());
+      return members();
     }
 
     if (compression.includes('gzip')) {
-      await pipeline(createReadStream(blobPath), createGunzip(), tar.stdin);
+      await feedProcess(tar.stdin, readLayer(blobPath), { through: gunzipLayer() });
     } else {
-      await pipeline(createReadStream(blobPath), tar.stdin);
+      await feedProcess(tar.stdin, readLayer(blobPath));
     }
     assertChildSuccess('tar', await tarClosed, tarStderr());
-    return impliedDirectories(members());
+    return members();
   } catch (error) {
     tar.kill('SIGTERM');
     throw new ImageEngineError(500, 'Could not unpack image layer ' + basename(blobPath) + ': ' + errorMessage(error), { cause: error });
@@ -320,8 +384,9 @@ function archiveMembers(stream: Readable): () => ReadonlySet<string> {
   const members = new Set<string>();
   let pending = '';
   const add = (line: string): void => {
-    const name = posix.normalize(unescapeTarName(line)).replace(/\/$/, '');
-    if (name !== '.') {members.add(name);}
+    // tar takes a leading slash away.
+    const name = posix.normalize(unescapeTarName(line)).replace(/^\/+|\/$/g, '');
+    if (name && name !== '.') {members.add(name);}
   };
   stream.setEncoding('latin1');
   stream.on('data', (chunk: string) => {
@@ -335,7 +400,8 @@ function archiveMembers(stream: Readable): () => ReadonlySet<string> {
   };
 }
 
-function unescapeTarName(value: string): string {
+/** Reads a name that tar printed with `--quoting-style=escape`, as latin1 text. */
+export function unescapeTarName(value: string): string {
   if (!value.includes('\\')) {return value;}
   const controls: Readonly<Record<string, string>> = { a: '\x07', b: '\b', f: '\f', n: '\n', r: '\r', t: '\t', v: '\v' };
   const bytes = value.replace(/\\([0-7]{3}|.)/g, (_match, escape: string) => escape.length === 3
@@ -355,18 +421,23 @@ function impliedDirectories(members: ReadonlySet<string>): ReadonlySet<string> {
   return implied;
 }
 
-async function applyWhiteouts(layerRoot: string, rootfs: string, implied: ReadonlySet<string>): Promise<void> {
+async function findMarkers(layerDirectory: string): Promise<readonly string[]> {
+  const markers: string[] = [];
+  await walk(layerDirectory, async (_source, path, item) => {
+    if (item.isFile() && basename(path).startsWith('.wh.')) {markers.push(path);}
+  });
+  return markers;
+}
+
+/** Removes what a layer deletes. */
+async function applyWhiteouts(markers: readonly string[], rootfs: string, implied: ReadonlySet<string>): Promise<void> {
   const whiteouts: string[] = [];
   const opaqueDirectories: string[] = [];
-  await walk(layerRoot, async (source, relativePath, item) => {
-    if (!item.isFile()) {return;}
-    const name = basename(relativePath);
-    if (name === '.wh..wh..opq') {
-      opaqueDirectories.push(dirname(relativePath));
-    } else if (name.startsWith('.wh.')) {
-      whiteouts.push(join(dirname(relativePath), name.slice('.wh.'.length)));
-    }
-  });
+  for (const marker of markers) {
+    const name = basename(marker);
+    if (name === '.wh..wh..opq') {opaqueDirectories.push(dirname(marker));}
+    else {whiteouts.push(join(dirname(marker), name.slice('.wh.'.length)));}
+  }
 
   const mapped = layerPathMapper(rootfs, implied);
   for (const path of opaqueDirectories) {
@@ -383,32 +454,53 @@ async function applyWhiteouts(layerRoot: string, rootfs: string, implied: Readon
   }
 }
 
-async function mergeDirectory(sourceRoot: string, destinationRoot: string, implied: ReadonlySet<string>): Promise<void> {
+async function mergeDirectory(
+  sourceRoot: string,
+  destinationRoot: string,
+  implied: ReadonlySet<string>,
+  options: Readonly<{ move?: boolean; markers?: readonly string[] }> = {},
+): Promise<void> {
+  // Directories with a part that needs its own treatment do not move as a whole.
+  const divided = new Set([...implied, ...options.markers ?? []].flatMap((path) => [path, ...parentsOf(path)]));
   const mapped = layerPathMapper(destinationRoot, implied);
   const directories: Array<Readonly<{ source: string; relativePath: string; mode?: number }>> = [];
+  // Parents that were checked already. A layer can hold thousands of files in one directory.
+  const checked = new Set<string>();
   const hardlinks = new Map<string, string>();
   await walk(sourceRoot, async (source, layerPath, item) => {
     const name = basename(layerPath);
-    if (name.startsWith('.wh.')) {return;}
+    if (name.startsWith('.wh.')) {return false;}
     const relativePath = await mapped(layerPath);
     const destination = safeRootPath(destinationRoot, relativePath);
-    await ensureSafeParents(destinationRoot, dirname(relativePath));
+    const parent = dirname(relativePath);
+    if (!checked.has(parent)) {await ensureSafeParents(destinationRoot, parent); checked.add(parent);}
     if (item.isDirectory()) {
       const existing = await lstatOrUndefined(destination);
-      if (implied.has(layerPath) && existing?.isDirectory()) {return;}
+      if (implied.has(layerPath) && existing?.isDirectory()) {return true;}
       if (existing && !existing.isDirectory()) {await rm(destination, { recursive: true, force: true });}
+      if (options.move && !existing?.isDirectory() && !divided.has(layerPath)) {
+        await moveEntry(source, destination);
+        return false;
+      }
       await mkdir(destination, { recursive: true, mode: 0o700 });
       directories.push({ source, relativePath, ...(implied.has(layerPath) ? { mode: 0o755 } : {}) });
-      return;
+      return true;
     }
 
     const existing = await lstatOrUndefined(destination);
-    if (existing) {await rm(destination, { recursive: true, force: true });}
+    if (existing) {
+      if (existing.isDirectory()) {checked.clear();}
+      await rm(destination, { recursive: true, force: true });
+    }
+    if (options.move) {
+      await rename(source, destination);
+      return false;
+    }
     if (item.isSymbolicLink()) {
       await symlink(await readlink(source), destination);
-      if (process.getuid?.() === 0) {await lchown(destination, item.uid, item.gid);}
+      if (canChangeOwners()) {await lchown(destination, item.uid, item.gid);}
       await lutimes(destination, item.atime, item.mtime);
-      return;
+      return false;
     }
     if (item.isFile()) {
       const key = item.nlink > 1 ? item.dev + ':' + item.ino : undefined;
@@ -418,28 +510,29 @@ async function mergeDirectory(sourceRoot: string, destinationRoot: string, impli
         await copyFile(source, destination);
         if (key) {hardlinks.set(key, destination);}
       }
-      if (process.getuid?.() === 0) {await chown(destination, item.uid, item.gid);}
+      if (canChangeOwners()) {await chown(destination, item.uid, item.gid);}
       await chmod(destination, item.mode & 0o7777);
       await utimes(destination, item.atime, item.mtime);
-      return;
+      return false;
     }
     if (item.isFIFO()) {
       await runSimpleCommand('mkfifo', ['-m', (item.mode & 0o7777).toString(8), '--', destination]);
-      return;
+      return false;
     }
     if (item.isCharacterDevice() || item.isBlockDevice()) {
-      const [major, minor] = deviceNumbers(item.rdev);
+      const { major, minor } = linuxDeviceNumbers(item.rdev);
       await runSimpleCommand('mknod', [
         '--mode=' + (item.mode & 0o7777).toString(8), '--', destination,
         item.isCharacterDevice() ? 'c' : 'b', String(major), String(minor),
       ]);
     }
+    return false;
   });
 
   for (const directory of directories.reverse()) {
     const target = safeRootPath(destinationRoot, directory.relativePath);
     const metadata = await stat(directory.source);
-    if (process.getuid?.() === 0) {await chown(target, metadata.uid, metadata.gid);}
+    if (canChangeOwners()) {await chown(target, metadata.uid, metadata.gid);}
     await chmod(target, directory.mode ?? metadata.mode & 0o7777);
     await utimes(target, metadata.atime, metadata.mtime);
   }
@@ -448,12 +541,13 @@ async function mergeDirectory(sourceRoot: string, destinationRoot: string, impli
     const target = await mapped(path);
     if (target !== path) {moved[path] = target;}
   }
-  await copyExtendedAttributes(sourceRoot, destinationRoot, moved);
+  if (!options.move || directories.length || implied.size) {await copyExtendedAttributes(sourceRoot, destinationRoot, moved);}
 }
 
 async function walk(
   root: string,
-  visit: (path: string, relativePath: string, item: Stats) => Promise<void>,
+  /** Returns false for a directory whose entries are not wanted. */
+  visit: (path: string, relativePath: string, item: Stats) => Promise<boolean | void>,
   directory = '',
 ): Promise<void> {
   const current = directory ? join(root, directory) : root;
@@ -462,8 +556,8 @@ async function walk(
     const relativePath = directory ? join(directory, entry.name) : entry.name;
     const path = join(root, relativePath);
     const item = await lstat(path);
-    await visit(path, relativePath, item);
-    if (item.isDirectory() && !item.isSymbolicLink()) {
+    const enter = await visit(path, relativePath, item);
+    if (enter !== false && item.isDirectory()) {
       await walk(root, visit, relativePath);
     }
   }
@@ -481,7 +575,8 @@ async function ensureSafeParents(root: string, relativeDirectory: string): Promi
   for (const part of parts) {
     current = join(current, part);
     const item = await lstatOrUndefined(current);
-    if (item && !item.isDirectory()) {await rm(current, { recursive: true, force: true });}
+    if (item?.isDirectory()) {continue;}
+    if (item) {await rm(current, { recursive: true, force: true });}
     await mkdir(current, { recursive: true, mode: 0o755 });
   }
 }
@@ -505,13 +600,6 @@ async function removeDirectoryContents(path: string): Promise<void> {
 
 async function exists(path: string): Promise<boolean> {
   return (await lstatOrUndefined(path))?.isDirectory() ?? false;
-}
-
-function deviceNumbers(value: number): readonly [number, number] {
-  const device = BigInt(value);
-  const major = Number(((device & 0x00000000000fff00n) >> 8n) | ((device & 0xfffff00000000000n) >> 32n));
-  const minor = Number((device & 0xffn) | ((device & 0x00000ffffff00000n) >> 12n));
-  return [major, minor];
 }
 
 function capture(stream: Readable): () => string {

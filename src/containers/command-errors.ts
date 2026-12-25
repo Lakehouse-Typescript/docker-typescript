@@ -1,3 +1,17 @@
+import { ImageEngineError } from '../images/errors.js';
+
+/** The OCI runtime could not start a container. The message is the one of Docker, `runtimeMessage` the one of runc. */
+export class RuntimeStartError extends ImageEngineError {
+  readonly runtimeMessage: string;
+
+  constructor(statusCode: number, runtimeMessage: string, options?: ErrorOptions) {
+    super(statusCode, 'failed to create task for container: failed to create shim task: OCI runtime create failed: '
+      + runtimeMessage.replace(/^runc run failed: /, 'runc create failed: '), options);
+    this.name = 'RuntimeStartError';
+    this.runtimeMessage = runtimeMessage;
+  }
+}
+
 export type CommandStartFailure = Readonly<{ exitCode: 126 | 127; message: string }>;
 
 /** Returns the last error that the OCI runtime wrote to its output, without the log prefix. */

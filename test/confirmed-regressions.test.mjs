@@ -10,7 +10,7 @@ import test from 'node:test';
 import { validateContainerConfiguration } from '../dist/containers/config-validation.js';
 import { resolveInitBinary } from '../dist/containers/init-binary.js';
 import { driverLogPath, encodeDriverLog, encodeJsonLogBatch, encodeLocalLogBatch } from '../dist/containers/log-format.js';
-import { listLogSegments, logCursors, readLogBatch } from '../dist/containers/log-storage.js';
+import { listLogSegments, LogFiles } from '../dist/containers/log-storage.js';
 import { ContainerLogWriter } from '../dist/containers/log-writer.js';
 import { NetworkDnsManager, networkDnsStatePath } from '../dist/containers/network-dns.js';
 import { PublishedPorts } from '../dist/containers/published-ports.js';
@@ -18,6 +18,7 @@ import { cleanupOrphanedContainerFiles } from '../dist/containers/recovery.js';
 import { RuncRuntime } from '../dist/containers/runtime.js';
 import { ContainerStore } from '../dist/containers/store.js';
 import { lockDataRoot } from '../dist/daemon/data-root-lock.js';
+import { readLogBatch } from './fixtures/log-batch.mjs';
 
 const id = (n) => n.toString(16).padStart(64, '0');
 
@@ -49,9 +50,9 @@ test('Exact names take precedence over ID prefixes while ambiguous prefixes stil
   assert.equal((await store.get('c8')).id, id(3));
   assert.equal((await store.get('/c8')).id, id(3));
   assert.equal((await store.get(prefix)).id, prefix);
-  await assert.rejects(store.get('c'), { statusCode: 409 });
+  await assert.rejects(store.get('c'), { statusCode: 400, message: 'multiple IDs found with provided prefix: c' });
   await store.remove('c8');
-  await assert.rejects(store.get('c8'), { statusCode: 409 });
+  await assert.rejects(store.get('c8'), { statusCode: 400, message: 'multiple IDs found with provided prefix: c8' });
 });
 
 test('Damaged records are quarantined and orphan cleanup preserves their resources', async (t) => {
@@ -146,14 +147,16 @@ for (const driver of ['json-file', 'local']) {
     const lines = Buffer.from('hello\n'.repeat(5000));
     await write(writer.stdout, lines);
     assert.equal(writes, 1);
-    const cursors = await logCursors(paths);
+    const files = await LogFiles.open(paths);
+    t.after(() => files.close());
+    await readLogBatch(paths, [], files);
     const binary = Buffer.from([0xff, 0xfe, 0x0a]);
     await write(writer.stderr, binary);
     await write(writer.stdout, 'part');
     await write(writer.stdout, 'ial\n');
     await writer.close();
-    assert.deepEqual((await readLogBatch(paths, [1, 2], cursors)).map(({ stream, content }) => [stream, content]),
-      [[2, binary], [1, Buffer.from('part')], [1, Buffer.from('ial\n')]]);
+    assert.deepEqual((await readLogBatch(paths, [1, 2], files)).map(({ stream, content }) => [stream, content]),
+      [[2, binary], [1, Buffer.from('partial\n')]]);
     const [segment] = await listLogSegments(paths);
     assert.equal((await readFile(segment.stdoutPath)).length, 0);
     assert.equal((await readFile(segment.stderrPath)).length, 0);
@@ -161,7 +164,7 @@ for (const driver of ['json-file', 'local']) {
     const reopened = await ContainerLogWriter.open(paths.stdoutPath, paths.stderrPath, { Type: driver });
     await write(reopened.stdout, 'after\n');
     await reopened.close();
-    assert.deepEqual((await readLogBatch(paths, [1, 2], cursors)).map(({ content }) => content), [Buffer.from('after\n')]);
+    assert.deepEqual((await readLogBatch(paths, [1, 2], files)).map(({ content }) => content), [Buffer.from('after\n')]);
   });
 }
 

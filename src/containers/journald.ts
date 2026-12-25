@@ -7,6 +7,11 @@ import { type ContainerLogStream } from './log-writer.js';
 import { type PluginReadOptions, type PluginLogChunk } from './log-plugin.js';
 import { type UnixDatagram, openUnixgram } from './unix-datagram.js';
 
+/** An entry of one run of a container. */
+export type JournalPosition = Readonly<{ epoch: string; ordinal: number }>;
+/** How long the journal may take to store what it has been sent. */
+const JOURNAL_DELAY = 2_000;
+
 type JournalIdentity = Readonly<{ id: string; name: string; imageReference: string }>;
 
 export class JournalTransport {
@@ -51,6 +56,8 @@ export class JournalTransport {
     await this.socket.send(encodeJournalFields(fields));
   }
 
+  get position(): JournalPosition {return { epoch: this.epoch, ordinal: this.ordinal };}
+
   close(): void {this.socket.close();}
 }
 
@@ -71,10 +78,11 @@ export function encodeJournalFields(fields: Readonly<Record<string, string | Buf
 export async function* readJournalLogs(
   container: Readonly<{ id: string }>, options: PluginReadOptions, command = 'journalctl',
 ): AsyncGenerator<PluginLogChunk> {
+  const last = options.last?.journal?.ordinal ? options.last.journal : undefined;
   const args = ['--no-pager', '--quiet', '--all', '--output=json',
-    '--output-fields=MESSAGE,PRIORITY,CONTAINER_PARTIAL_MESSAGE',
+    '--output-fields=MESSAGE,PRIORITY,CONTAINER_PARTIAL_MESSAGE' + (last ? ',CONTAINER_LOG_EPOCH,CONTAINER_LOG_ORDINAL' : ''),
     '--lines=' + (Number.isFinite(options.tail) ? options.tail : 'all'),
-    ...(options.follow ? ['--follow'] : []),
+    ...(options.follow || last ? ['--follow'] : []),
     ...(options.since === undefined ? [] : ['--since=@' + options.since / 1000]),
     ...(options.until === undefined ? [] : ['--until=@' + options.until / 1000]),
     'CONTAINER_ID_FULL=' + container.id];
@@ -92,31 +100,54 @@ export async function* readJournalLogs(
   const abort = (): void => {child.kill('SIGKILL');};
   options.signal?.addEventListener('abort', abort, { once: true });
   const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
-  let sequence = 0;
+  let reading = true;
+  let missing = false;
+  // The journal drops entries when it gets too many.
+  const timer = last && setInterval(() => {
+    if (reading) {
+      missing = true;
+      child.kill('SIGKILL');
+    }
+  }, JOURNAL_DELAY);
   try {
     for await (const line of lines) {
       if (options.signal?.aborted) {return;}
       if (!line) {continue;}
+      timer?.refresh();
       const entry = decodeJournalEntry(line);
-      if (!entry) {continue;}
-      if (options.since !== undefined && entry.time < options.since) {continue;}
-      if (options.until !== undefined && entry.time > options.until) {return;}
-      yield { ...entry, sequence: sequence++ };
+      const position = last ? journalPosition(line) : undefined;
+      const ordinal = position?.epoch === last?.epoch ? position?.ordinal : undefined;
+      if (last && ordinal !== undefined && ordinal > last.ordinal) {return;}
+      if (entry && !(options.since !== undefined && entry.time < options.since)) {
+        if (options.until !== undefined && entry.time > options.until) {return;}
+        reading = false;
+        yield entry;
+        reading = true;
+        timer?.refresh();
+      }
+      if (last && ordinal === last.ordinal) {return;}
     }
     const result = await exited;
-    if (options.signal?.aborted) {return;}
+    if (options.signal?.aborted || missing) {return;}
     if (result.error) {throw new ImageEngineError(501, 'Journal reader is unavailable', { cause: result.error });}
     if (result.code !== 0) {
       throw new ImageEngineError(500, Buffer.concat(errors).toString().trim() || 'Journal reader failed');
     }
   } finally {
+    clearInterval(timer);
     options.signal?.removeEventListener('abort', abort);
     lines.close();
     if (child.exitCode === null) {child.kill('SIGKILL');}
   }
 }
 
-export function decodeJournalEntry(line: string): Omit<PluginLogChunk, 'sequence'> | undefined {
+function journalPosition(line: string): JournalPosition | undefined {
+  const entry = JSON.parse(line) as Record<string, unknown>;
+  const ordinal = Number(entry.CONTAINER_LOG_ORDINAL);
+  return typeof entry.CONTAINER_LOG_EPOCH === 'string' && Number.isSafeInteger(ordinal) ? { epoch: entry.CONTAINER_LOG_EPOCH, ordinal } : undefined;
+}
+
+export function decodeJournalEntry(line: string): PluginLogChunk | undefined {
   let entry: Record<string, unknown>;
   try {
     const parsed: unknown = JSON.parse(line);
@@ -134,5 +165,5 @@ export function decodeJournalEntry(line: string): Omit<PluginLogChunk, 'sequence
   const microseconds = Number(entry.__REALTIME_TIMESTAMP);
   if (!Number.isSafeInteger(microseconds) || microseconds < 0) {throw new ImageEngineError(502, 'Invalid journal timestamp');}
   if (entry.CONTAINER_PARTIAL_MESSAGE !== 'true') {content = Buffer.concat([content, Buffer.from('\n')]);}
-  return { stream: priority === '6' ? 1 : 2, time: Math.floor(microseconds / 1000), content };
+  return { stream: priority === '6' ? 1 : 2, time: microseconds / 1000, content };
 }

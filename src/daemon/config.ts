@@ -1,6 +1,7 @@
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { type ContainerdConfig } from '../containers/containerd-snapshotter.js';
+import { isRootless } from '../engine/privileges.js';
 import { DOCKER_TYPESCRIPT_VERSION } from '../version.js';
 
 export type ListenTarget =
@@ -33,7 +34,7 @@ export function defaultEngineConfig(): EngineConfig {
   const runtimeDirectory = process.env.XDG_RUNTIME_DIR || join(homedir(), '.local', 'run');
   const dataHome = process.env.XDG_DATA_HOME || join(homedir(), '.local', 'share');
   const cdiSpecDirs = ['/etc/cdi', '/var/run/cdi'];
-  if ((process.getuid?.() ?? 0) !== 0) {
+  if (isRootless()) {
     cdiSpecDirs.push(join(process.env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'cdi'));
     if (process.env.XDG_RUNTIME_DIR) {cdiSpecDirs.push(join(process.env.XDG_RUNTIME_DIR, 'cdi'));}
   }

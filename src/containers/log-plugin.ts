@@ -8,10 +8,12 @@ import { type IncomingMessage } from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { ImageEngineError } from '../images/errors.js';
+import { type LogPosition } from './live-output.js';
 import { encodePluginLog, type PartialLog } from './log-format.js';
 import { type ContainerLogStream } from './log-writer.js';
 import { type StoredContainer } from './types.js';
 import { type LogConfig } from './log-config.js';
+import { logTimeFromNanoseconds } from './log-time.js';
 
 export interface LogPluginClient {
   canonicalName(reference: string): string;
@@ -84,8 +86,12 @@ export async function pluginCanRead(client: LogPluginClient, name: string): Prom
   return typeof cap === 'object' && cap !== null && (cap as Record<string, unknown>).ReadLogs === true;
 }
 
-export type PluginReadOptions = Readonly<{ since?: number; until?: number; tail: number; follow: boolean; signal?: AbortSignal }>;
-export type PluginLogChunk = Readonly<{ stream: ContainerLogStream; time: number; sequence: number; content: Buffer }>;
+export type PluginReadOptions = Readonly<{
+  since?: number; until?: number; tail: number; follow: boolean; signal?: AbortSignal;
+  /** Reads up to this entry instead of a time. */
+  last?: LogPosition | undefined;
+}>;
+export type PluginLogChunk = Readonly<{ stream: ContainerLogStream; time: number; content: Buffer }>;
 
 export async function* readPluginLogs(
   client: LogPluginClient, container: StoredContainer, config: LogConfig, options: PluginReadOptions,
@@ -93,12 +99,13 @@ export async function* readPluginLogs(
   if (!await pluginCanRead(client, config.driverName)) {
     throw new ImageEngineError(501, 'configured logging driver does not support reading');
   }
+  const until = options.until ?? options.last?.time;
   const socketPath = client.socketPathForCapability(config.driverName, 'logdriver');
   const body = JSON.stringify({
     Info: logPluginInfo(container, config),
     ReadConfig: {
       Since: options.since === undefined ? '0001-01-01T00:00:00Z' : new Date(options.since).toISOString(),
-      Until: options.until === undefined ? '0001-01-01T00:00:00Z' : new Date(options.until).toISOString(),
+      Until: until === undefined ? '0001-01-01T00:00:00Z' : new Date(until).toISOString(),
       Tail: Number.isFinite(options.tail) ? options.tail : -1, Follow: options.follow,
     },
   });
@@ -114,7 +121,6 @@ export async function* readPluginLogs(
     req.end(body);
   });
   let pending = Buffer.alloc(0);
-  let sequence = 0;
   try {
     for await (const chunk of response) {
       pending = Buffer.concat([pending, chunk as Buffer]);
@@ -125,15 +131,15 @@ export async function* readPluginLogs(
         const entry = decodePluginLog(pending.subarray(4, size + 4));
         pending = pending.subarray(size + 4);
         if (options.since !== undefined && entry.time < options.since) {continue;}
-        if (options.until !== undefined && entry.time > options.until) {return;}
-        yield { ...entry, sequence: sequence++ };
+        if (until !== undefined && entry.time > until) {return;}
+        yield entry;
       }
     }
     if (pending.length) {throw new ImageEngineError(502, 'Logging plugin returned a truncated record');}
   } finally {response.destroy();}
 }
 
-function decodePluginLog(bytes: Buffer): Omit<PluginLogChunk, 'sequence'> {
+function decodePluginLog(bytes: Buffer): PluginLogChunk {
   let cursor = 0;
   let source = '';
   let time = 0;
@@ -155,7 +161,7 @@ function decodePluginLog(bytes: Buffer): Omit<PluginLogChunk, 'sequence'> {
     const wire = tag & 7;
     if (wire === 0) {
       const value = readVarint();
-      if (field === 2) {time = Number(value / 1_000_000n);}
+      if (field === 2) {time = logTimeFromNanoseconds(value);}
       if (field === 4) {partial = value !== 0n;}
     } else if (wire === 2) {
       const size = Number(readVarint());

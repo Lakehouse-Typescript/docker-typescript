@@ -151,5 +151,8 @@ test('Filesystem diff reports tar stderr and closes the failed archive process',
 
 test('Filesystem attribute comparison includes subprocess diagnostics', async (t) => {
   const { root } = await fixture(t);
-  await assert.rejects(changedExtendedAttributes(root, root, ['missing']), /Filesystem attributes failed:[\s\S]*FileNotFoundError/);
+  await writeFile(join(root, 'file'), '');
+  await assert.rejects(changedExtendedAttributes(join(root, 'file'), root, ['child']), /Filesystem attributes failed:[\s\S]*NotADirectoryError/);
+  // A running container can remove a file after the paths were listed.
+  assert.deepEqual(await changedExtendedAttributes(root, root, ['missing']), []);
 });

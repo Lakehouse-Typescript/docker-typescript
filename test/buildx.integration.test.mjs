@@ -267,7 +267,8 @@ test('Docker Buildx loads, inspects and pushes a multi-stage image', {
     const ociArchive = join(root, 'multi.oci.tar');
     await docker('buildx', 'build', '--output', 'type=oci,dest=' + ociArchive, '--platform', 'linux/amd64,linux/arm64', '-t', 'example:multi', multi);
     const ociIndex = JSON.parse((await run('tar', ['-xOf', ociArchive, 'index.json'])).stdout);
-    assert.equal(ociIndex.manifests[0].annotations['org.opencontainers.image.ref.name'], 'example:multi');
+    assert.equal(ociIndex.manifests[0].annotations['org.opencontainers.image.ref.name'], 'multi');
+    assert.equal(ociIndex.manifests[0].annotations['io.containerd.image.name'], 'docker.io/library/example:multi');
     const indexDigest = ociIndex.manifests[0].digest.slice('sha256:'.length);
     const platformIndex = JSON.parse((await run('tar', ['-xOf', ociArchive, 'blobs/sha256/' + indexDigest])).stdout);
     const imageManifests = platformIndex.manifests.filter((entry) => entry.platform.architecture !== 'unknown');
@@ -292,7 +293,7 @@ test('Docker Buildx loads, inspects and pushes a multi-stage image', {
       assert.ok(JSON.parse(Buffer.from(inlineConfig['moby.buildkit.cache.v0'], 'base64')).some((record) => record.layers?.length));
       const inlineBuild = await secondDocker('buildx', 'build', '--progress=plain', '--provenance=false', '--cache-from',
         'type=registry,ref=' + inlineRef, '--load', '-t', 'inline-destination', inlineContext);
-      assert.match(inlineBuild.stdout + inlineBuild.stderr, /Using cache/);
+      assert.match(inlineBuild.stdout + inlineBuild.stderr, / CACHED\n/);
       const inlineRoot = join(root, 'inline-cache-root');
       await prepareContainerRootfs(new ImageStore(secondRoot), await new ImageStore(secondRoot).find('inline-destination'), inlineRoot);
       assert.equal(await readFile(join(inlineRoot, 'value'), 'utf8'), 'inline value');
@@ -353,7 +354,7 @@ test('Docker Buildx loads, inspects and pushes a multi-stage image', {
       assert.ok(seekableManifest.layers.some((layer) => layer.annotations?.['containerd.io/snapshot/stargz/toc.digest']));
       const seekableBuild = await secondDocker('buildx', 'build', '--progress=plain', '--provenance=false',
         '--cache-from', 'type=local,src=' + seekableCache, '--load', '-t', 'seekable-cache-destination', localContext);
-      assert.match(seekableBuild.stdout + seekableBuild.stderr, /Using cache/);
+      assert.match(seekableBuild.stdout + seekableBuild.stderr, / CACHED\n/);
       const seekableRoot = join(root, 'seekable-cache-root');
       await prepareContainerRootfs(new ImageStore(secondRoot), await new ImageStore(secondRoot).find('seekable-cache-destination'), seekableRoot);
       assert.equal(await readFile(join(seekableRoot, 'value'), 'utf8'), 'local cache');
@@ -367,7 +368,7 @@ test('Docker Buildx loads, inspects and pushes a multi-stage image', {
       await writeFile(join(maxContext, 'Dockerfile'), 'FROM scratch\nCOPY value /value\nLABEL revision=two\n');
       const maxBuild = await secondDocker('buildx', 'build', '--progress=plain', '--provenance=false',
         '--cache-from', 'type=registry,ref=' + maxRef, '--load', '-t', 'cache-max-destination', maxContext);
-      assert.match(maxBuild.stdout + maxBuild.stderr, /Using cache/);
+      assert.match(maxBuild.stdout + maxBuild.stderr, / CACHED\n/);
       const maxImage = await new ImageStore(secondRoot).find('cache-max-destination');
       assert.equal(maxImage.config.config.Labels.revision, 'two');
       const forwardContext = join(root, 'cache-forward');

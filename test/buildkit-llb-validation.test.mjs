@@ -162,10 +162,9 @@ test('BuildKit file copies validate source and destination paths and preserve em
   const copy = (src, dest, extra = {}) => op({ inputs: [{ digest: digest(source) }], file: { actions: [
     { input: -1, secondaryInput: 0, output: 0, copy: { src, dest, mode: -1, timestamp: -1, ...extra } },
   ] } });
+  // The source is a path in the root of the input, so it cannot leave it.
   const traversal = copy('../outside', '/outside', { allowWildcard: true });
   await assert.rejects(solveLlbDefinition(context, def(source, traversal, terminal(traversal))), /Invalid BuildKit copy source/);
-  const invalidPattern = copy('/hello.txt', '/outside', { includePatterns: ['../outside'] });
-  await assert.rejects(solveLlbDefinition(context, def(source, invalidPattern, terminal(invalidPattern))), /Invalid BuildKit copy pattern/);
   const nonDirectory = copy('/hello.txt/child', '/outside', { allowWildcard: true });
   await assert.rejects(solveLlbDefinition(context, def(source, nonDirectory, terminal(nonDirectory))), /path traverses a non-directory/);
   const emptyWildcard = copy('/hello.txt/*', '/empty', { allowWildcard: true, allowEmptyWildcard: true });

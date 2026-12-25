@@ -5,8 +5,10 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { defaultEngineConfig } from '../dist/daemon/config.js';
 import { createEngineRequestHandler } from '../dist/daemon/routes.js';
+import { SwarmTaskRunner } from '../dist/daemon/swarm-task-runner.js';
 import { EngineEventBus } from '../dist/engine/events.js';
 import { ImageEngineError } from '../dist/images/errors.js';
 import { SwarmEngine } from '../dist/swarm/engine.js';
@@ -59,11 +61,24 @@ test('Manager starts, replaces and removes tasks on a dual-stack service network
           GlobalIPv6Address: address.IPv6Address, GlobalIPv6PrefixLen: 64 },
       } } };
     },
+    async list() {return [...created].map(([Id, { Labels }]) => ({ Id, Labels }));},
     async stop(id) {calls.push(['stop', id]);},
     async remove(id) {calls.push(['remove', id]); created.delete(id);},
   };
-  const server = createServer(createEngineRequestHandler(config, {}, { async find() {return {}; } },
-    containers, swarm, {}, {}, {}, {}));
+  const images = { async find() {return {}; } };
+  const plugins = { async releaseSwarmTask() {}, async releaseStaleSwarmTasks() {} };
+  const runner = new SwarmTaskRunner({ config, images, containers, swarm, plugins });
+  runner.start();
+  t.after(() => runner.stop());
+  const running = async (count) => {
+    for (let attempt = 0; attempt < 400; attempt += 1) {
+      const tasks = (await swarm.listTasks({ 'desired-state': ['running'] })).filter((task) => task.Status.State === 'running');
+      if (tasks.length === count && created.size >= count) {return tasks;}
+      await delay(20);
+    }
+    return assert.fail('Timed out waiting for ' + count + ' tasks: ' + JSON.stringify(await swarm.listTasks({})));
+  };
+  const server = createServer(createEngineRequestHandler(config, {}, images, containers, swarm, {}, {}, plugins, {}));
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   t.after(() => new Promise((resolve) => server.close(resolve)));
@@ -93,10 +108,9 @@ test('Manager starts, replaces and removes tasks on a dual-stack service network
   assert.deepEqual(await api('GET', '/services', undefined, 200), []);
 
   const { ID } = await api('POST', '/services/create', spec, 201);
+  const [task] = await running(1);
   const service = await api('GET', '/services/' + ID, undefined, 200);
   assert.equal(service.Endpoint.VirtualIPs.length, 2);
-  const [task] = await swarm.listTasks({ service: [ID] });
-  assert.equal(task.Status.State, 'running');
   const container = created.get('container-1');
   assert.deepEqual(container.NetworkingConfig.EndpointsConfig['app-net'].Aliases, ['app', 'web']);
   assert.notEqual(container.NetworkingConfig.EndpointsConfig['app-net'].IPAMConfig.IPv4Address, '172.28.62.2');
@@ -106,12 +120,18 @@ test('Manager starts, replaces and removes tasks on a dual-stack service network
   await api('POST', '/services/' + ID + '/update?version=' + service.Version.Index,
     { ...spec, TaskTemplate: { ContainerSpec: { Image: 'fixture', Env: ['MODE=updated'] } },
       Mode: { Replicated: { Replicas: 2 } } }, 200);
-  const tasks = (await swarm.listTasks({ service: [ID] })).filter((item) => item.DesiredState === 'running');
-  assert.equal(tasks.length, 2);
-  assert.ok(tasks.every((item) => item.Status.State === 'running'));
-  assert.deepEqual(created.get('container-2').Env, ['MODE=updated']);
-  assert.equal(created.size, 2);
+  const updated = async () => [...created.values()].filter(({ Env }) => Env[0] === 'MODE=updated').length;
+  for (let attempt = 0; attempt < 400 && await updated() < 2; attempt += 1) {await delay(20);}
+  const tasks = await running(2);
+  assert.ok(tasks.every((item) => item.Spec.ContainerSpec.Env[0] === 'MODE=updated'));
+  assert.equal(created.size, 3);
+  assert.equal(new Set(calls.filter(([action]) => action === 'stop').map(([, id]) => id)).size, 1);
+  // Each task has an address of its own, also while the older one stops.
+  const addresses = [...created.values()].map((value) => value.NetworkingConfig.EndpointsConfig['app-net'].IPAMConfig.IPv4Address);
+  assert.equal(new Set(addresses).size, 2);
   await api('DELETE', '/services/' + ID, undefined, 200);
+  await running(0);
+  for (let attempt = 0; attempt < 400 && created.size > 0; attempt += 1) {await delay(20);}
   assert.equal(created.size, 0);
   assert.ok(calls.some(([action, id]) => action === 'remove' && id === 'container-1'));
   assert.deepEqual(await swarm.listServices({}, false), []);

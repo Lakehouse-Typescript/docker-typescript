@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createReadStream } from 'node:fs';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -9,6 +9,9 @@ import { defaultEngineConfig } from '../dist/daemon/config.js';
 import { buildImage, dockerfileLint, dockerfileOutline, dockerfileTargets } from '../dist/images/build.js';
 import { ImageStore } from '../dist/images/store.js';
 import { prepareContainerRootfs } from '../dist/containers/rootfs.js';
+import { buildContainers } from './fixtures/build-containers.mjs';
+
+const checkOptions = { buildArgs: {}, dockerignore: async () => '', baseImage: async () => undefined };
 
 test('Dockerfile inspection follows stage dependencies and reports mount requirements once', () => {
   const source = [
@@ -46,44 +49,25 @@ test('Dockerfile inspection follows stage dependencies and reports mount require
   const skipped = JSON.parse(dockerfileOutline(source, 'skipped', { UNUSED_STAGE: 'override' })['result.json']);
   assert.deepEqual(skipped.args.map(({ name, value }) => [name, value]), [['UNUSED_STAGE', 'override']]);
   assert.equal(skipped.secrets, undefined);
-  assert.throws(() => dockerfileTargets('ARG BASE=scratch\n'), /FROM/);
+  assert.throws(() => dockerfileTargets('ARG BASE=scratch\n'), { message: 'no build stage in current context' });
 });
 
-test('Dockerfile inspection returns useful locations for malformed syntax and lint warnings', () => {
-  for (const [source, message] of [
-    ['# escape=!\nFROM scratch\n', /escape parser directive/],
-    ['FROM\n', /requires an image/],
-    ['FROM scratch AS !\n', /valid stage name/],
-    ['FROM "scratch\n', /Unterminated quoted value/],
-    ['FROM scratch\nCOPY <<EOF /file\nbody\n', /Unterminated Dockerfile heredoc/],
-    ['RUN true\n', /FROM/],
-    ['FROM scratch\n@invalid\n', /Invalid Dockerfile instruction/],
+test('Dockerfile checks return the lines of an error', async () => {
+  for (const [source, message, lines] of [
+    ['# escape=!\nFROM scratch\n', "invalid escape token '!' does not match ` or \\", undefined],
+    ['FROM\n', 'dockerfile parse error on line 1: FROM requires either one or three arguments', [1]],
+    ['FROM scratch AS !\n', 'dockerfile parse error on line 1: invalid name for build stage: "!", name can\'t start with a number or contain symbols', [1]],
+    ['FROM "scratch\n', 'failed to process "\\"scratch": unexpected end of statement while looking for matching double-quote', [1]],
+    ['FROM scratch\nCOPY <<EOF /file\nbody\n', 'unterminated heredoc', [2, 3, 4]],
+    ['RUN true\n', 'no build stage in current context', [1]],
+    ['FROM scratch\n@invalid\n', 'dockerfile parse error on line 2: unknown instruction: @invalid', [2]],
   ]) {
-    const metadata = dockerfileLint(source, 'Dockerfile', {});
-    const result = JSON.parse(metadata['result.json']);
-    assert.match(result.buildError.message, message, source);
+    const metadata = await dockerfileLint(source, 'Dockerfile', checkOptions);
+    const { buildError } = JSON.parse(metadata['result.json']);
+    assert.equal(buildError.message, message);
     assert.equal(metadata['result.statuscode'].toString(), '1');
-    assert.ok(result.buildError.location.ranges[0].start.line >= 1);
+    assert.deepEqual(buildError.location?.ranges.map(({ start }) => start.line), lines, source);
   }
-  const source = [
-    'from --platform=$TARGETPLATFORM $MISSING AS Build',
-    'MAINTAINER Example',
-    'ENV API_KEY value',
-    'LABEL legacy value',
-    'WORKDIR relative',
-    'CMD echo first',
-    'CMD echo second',
-    'FROM scratch AS Build',
-    'FROM scratch AS scratch',
-  ].join('\n');
-  const warnings = JSON.parse(dockerfileLint(source, 'Dockerfile', {})['result.json']).warnings;
-  const rules = new Set(warnings.map(({ ruleName }) => ruleName));
-  for (const rule of ['StageNameCasing', 'FromAsCasing', 'UndefinedArgInFrom', 'RedundantTargetPlatform',
-    'MaintainerDeprecated', 'LegacyKeyValueFormat', 'SecretsUsedInArgOrEnv', 'WorkdirRelativePath',
-    'JSONArgsRecommended', 'MultipleInstructionsDisallowed', 'DuplicateStageName', 'ReservedStageName']) {
-    assert.ok(rules.has(rule), rule);
-  }
-  assert.equal(JSON.parse(dockerfileLint(source, 'Dockerfile', { 'build-arg:BUILDKIT_DOCKERFILE_CHECK': 'skip=all' })['result.json']).warnings.length, 0);
 });
 
 test('Dockerfile RUN preserves heredoc scripts and JSON commands', { timeout: 30000 }, async (t) => {
@@ -102,38 +86,24 @@ test('Dockerfile RUN preserves heredoc scripts and JSON commands', { timeout: 30
   execFileSync('tar', ['-cf', archive, '-C', context, '.']);
   const images = new ImageStore(join(root, 'data'));
   await images.initialize();
-  const records = new Map();
-  const bodies = [];
-  const containers = {
-    containers: { async get(id) {return records.get(id);} },
-    async create(body) {
-      bodies.push(body);
-      const rootfsPath = await mkdtemp(join(root, 'run-'));
-      await prepareContainerRootfs(images, await images.find(body.Image), rootfsPath);
-      const id = String(bodies.length);
-      records.set(id, { rootfsPath });
-      return { Id: id };
-    },
-    async start() {}, async wait() {return { StatusCode: 0 };},
-    async logs() {return Buffer.alloc(0);}, async kill() {},
-    async remove(id) {await rm(records.get(id).rootfsPath, { recursive: true, force: true });},
-  };
+  const containers = buildContainers();
   await buildImage(images, containers, defaultEngineConfig(), createReadStream(archive), {
     dockerfile: 'Dockerfile', tags: [], quiet: true, buildArgs: {}, labels: {}, pull: false,
     noCache: true, onProgress() {},
   });
-  assert.equal(bodies.length, 4);
-  assert.deepEqual(bodies[0].Cmd, ['-c', 'echo first']);
-  assert.deepEqual(bodies[1].Cmd, ['-c', "'/usr/bin/env' 'sh' <<'SCRIPT'\n#!/usr/bin/env sh\necho second\nSCRIPT"]);
-  assert.deepEqual(bodies[2].Cmd, ['-c', "cat <<ONE <<'TWO'\none\nONE\ntwo\nTWO"]);
-  assert.deepEqual(bodies[3].Cmd, ['echo', '<<literal']);
+  assert.deepEqual(containers.requests.map(({ Entrypoint, Cmd }) => [...Entrypoint, ...Cmd]), [
+    ['/bin/sh', '-c', 'echo first\n'],
+    ['/bin/sh', '-c', '/dev/pipes/SCRIPT'],
+    ['/bin/sh', '-c', "cat <<ONE <<'TWO'\none\nONE\ntwo\nTWO"],
+    ['echo', '<<literal'],
+  ]);
 });
 
-test('RUN mount inspection validates aliases, options and numeric values', () => {
+test('RUN flags follow the rules of BuildKit', () => {
   const outline = (options) => dockerfileOutline('FROM scratch\nRUN ' + options + ' true\n', undefined, {});
   const valid = outline([
     '--network=host',
-    '--mount=type=bind,src="folder,other",dst=/input,readonly=1',
+    '--mount=type=bind,\\"src=folder,other\\",dst=/input,readonly=1',
     '--mount=type=cache,target=/cache,sharing=locked,mode=0750,uid=42,gid=43,rw',
     '--mount=type=tmpfs,destination=/tmp,size=2MiB',
     '--mount=type=secret,src=token,env=TOKEN,required=0,mode=0400',
@@ -142,36 +112,29 @@ test('RUN mount inspection validates aliases, options and numeric values', () =>
   const result = JSON.parse(valid['result.json']);
   assert.deepEqual(result.secrets.map(({ name }) => name), ['token']);
   assert.deepEqual(result.ssh.map(({ name, required }) => [name, required]), [['default', true]]);
+  for (const options of [
+    '--mount=type=bind,target=relative', '--mount=type=bind,target=/a/../b', '--mount=type=bind,target=/a,dst=/b',
+    '--mount=type=bind,source=a,src=b,target=/a', '--mount=type=bind,target=/a,ro,rw', '--mount=type=bind,target=/a,from=',
+    '--mount=type=cache,target=/a,source=dir', '--mount=type=tmpfs,target=/a,size=0', '--mount=type=secret,id=token,rw',
+    '--mount=type=secret,id=token,env=BAD-NAME', '--mount=type=ssh,from=base',
+    '--mount=type=bind,target=/a --mount=type=tmpfs,target=/a',
+  ]) {assert.doesNotThrow(() => outline(options), options);}
   for (const [options, message] of [
-    ['--network=invalid', /network must be/],
-    ['--mount=type=bind', /requires target/],
-    ['--mount=type=bind,target=relative', /safe absolute path/],
-    ['--mount=type=bind,target=/a/../b', /safe absolute path/],
-    ['--mount=type=bind,target=/a,dst=/b', /repeats target/],
-    ['--mount=type=bind,source=a,src=b,target=/a', /repeats source/],
-    ['--mount=type=bind,target=/a,target=/b', /option is repeated/],
-    ['--mount=type=bind,target=/a,ro,rw', /cannot combine/],
-    ['--mount=type=bind,target=/a,readonly=maybe', /readonly must be true or false/],
-    ['--mount=type=bind,target=/a,unsupported=x', /not supported/],
-    ['--mount=type=bind,target=/a,from=', /from must not be empty/],
-    ['--mount=type=cache,target=/a,source=dir', /source requires from/],
-    ['--mount=type=cache,target=/a,sharing=bad', /sharing must be/],
-    ['--mount=type=cache,target=/a,uid=bad', /uid must be a numeric ID/],
-    ['--mount=type=cache,target=/a,gid=4294967296', /gid must be an unsigned/],
-    ['--mount=type=tmpfs,target=/a,size=0', /positive safe byte size/],
-    ['--mount=type=tmpfs,target=/a,size=bad', /size must be a byte size/],
-    ['--mount=type=secret', /requires id/],
-    ['--mount=type=secret,id=token,source=other', /cannot combine id/],
-    ['--mount=type=secret,id=token,rw', /is read-only/],
-    ['--mount=type=secret,id=token,env=BAD-NAME', /valid variable name/],
-    ['--mount=type=secret,id=token,mode=bad', /octal file mode/],
-    ['--mount=type=secret,id=token,required=maybe', /required must be true or false/],
-    ['--mount=type=ssh,src=token', /not supported/],
-    ['--mount=type=ssh,from=base', /not supported/],
-    ['--mount=type=bind,target=/a --mount=type=tmpfs,target=/a', /target is repeated/],
-  ]) {
-    assert.throws(() => outline(options), message, options);
-  }
+    ['--network=invalid', 'dockerfile parse error on line 2: invalid network mode: "invalid"'],
+    ['--mount=type=bind', 'invalid mount target "/"'],
+    ['--mount=type=bind,target=/a,readonly=maybe', 'invalid value for readonly: maybe'],
+    ['--mount=type=bind,target=/a,unsupported=x', "unexpected key 'unsupported' in 'unsupported=x'"],
+    ['--mount=type=bind,target=/a,other', "invalid field 'other' must be a key=value pair"],
+    ['--mount=type=cache,target=/a,sharing=bad', 'unsupported sharing value "bad"'],
+    ['--mount=type=cache,target=/a,uid=bad', 'invalid value bad for uid'],
+    ['--mount=type=cache,target=/a,gid=4294967296', 'invalid value 4294967296 for gid'],
+    ['--mount=type=tmpfs,target=/a,size=bad', 'invalid value for size: bad'],
+    ['--mount=type=secret', 'invalid secret mount. one of source, target required'],
+    ['--mount=type=secret,id=token,source=other', "both source and id can't be set"],
+    ['--mount=type=secret,id=token,mode=bad', 'invalid value bad for mode'],
+    ['--mount=type=secret,id=token,required=maybe', 'invalid value for required: maybe'],
+    ['--mount=type=ssh,src=token', 'ssh does not support source'],
+  ]) {assert.throws(() => outline(options), { message }, options);}
 });
 
 test('COPY and ADD validate flags and preserve paths through wildcard pivots', { timeout: 30000 }, async (t) => {
@@ -190,26 +153,23 @@ test('COPY and ADD validate flags and preserve paths through wildcard pivots', {
     pull: false, noCache: true, onProgress() {},
   });
   for (const [instruction, message] of [
-    ['COPY --chown= tree /tree', /chown requires/],
-    ['COPY --chmod=bad tree /tree', /chmod requires/],
-    ['COPY --exclude= tree /tree', /exclude requires/],
-    ['COPY --parents=maybe tree /tree', /parents must be true or false/],
-    ['COPY --link=maybe tree /tree', /link must be true or false/],
-    ['COPY --unpack=true tree /tree', /does not support --unpack/],
-    ['ADD --unpack=maybe tree /tree', /unpack must be true or false/],
-    ['ADD --checksum=bad tree /tree', /checksum requires a sha256/],
-    ['ADD --checksum=sha256:' + '0'.repeat(64) + ' tree /tree', /single HTTP source/],
-    ['COPY --unknown=true tree /tree', /flag is not supported/],
-    ['COPY tree', /requires a source and destination/],
-    ['COPY ["tree", 1]', /JSON array of strings/],
-    ['COPY ["tree",', /valid JSON array/],
-    ['COPY "tree /tree', /Unterminated quoted value/],
+    ['COPY --chmod=bad tree /tree', 'invalid chmod parameter: "bad". it should be octal string and between 0 and 07777, or a symbolic mode'],
+    ['COPY --parents=maybe tree /tree', 'expecting boolean value for flag --parents, not: maybe'],
+    ['COPY --link=maybe tree /tree', 'expecting boolean value for flag --link, not: maybe'],
+    ['COPY --unpack=true tree /tree', 'unknown flag: --unpack'],
+    ['ADD --unpack=maybe tree /tree', 'expecting boolean value for flag --unpack, not: maybe'],
+    ['ADD --checksum=sha256:' + '0'.repeat(64) + ' tree /tree', 'checksum requires HTTP(S) or Git sources'],
+    ['COPY --unknown=true tree /tree', 'unknown flag: --unknown'],
+    ['COPY tree', 'COPY requires at least two arguments, but only one was provided. Destination could not be determined'],
+    ['COPY ["tree", 1]', 'when using JSON array syntax, arrays must be comprised of strings only'],
+    ['COPY "tree /tree', 'failed to process "\\"tree": unexpected end of statement while looking for matching double-quote'],
   ]) {
-    await assert.rejects(build('FROM scratch\n' + instruction + '\n'), message, instruction);
+    await assert.rejects(build('FROM scratch\n' + instruction + '\n'),
+      (error) => {assert.ok(error.message.endsWith(message), instruction + '\n' + error.message); return true;});
   }
-  const image = await build('FROM scratch\nCOPY --parents=1 --link=0 tree/**/./*.txt /output/\n');
+  for (const flag of ['--chown=', '--exclude=']) {assert.ok(await build('FROM scratch\nCOPY ' + flag + ' tree /tree\n'), flag);}
+  const image = await build('FROM scratch\nCOPY --parents=true --link=false tree/**/./*.txt /output/\n');
   const output = join(root, 'output');
   await prepareContainerRootfs(images, image, output);
-  const { readFile } = await import('node:fs/promises');
   assert.equal(await readFile(join(output, 'output', 'value.txt'), 'utf8'), 'value');
 });

@@ -22,8 +22,9 @@ async function fixture(t) {
     await rm(root, { recursive: true, force: true });
   });
   const command = '#!/bin/sh\nprintf "%s %s\\n" "${0##*/}" "$*" >> "$DRIVER_LOG"\n'
+    + 'case "$0" in *-restore) while read -r line; do printf "%s\\n" "$line" >> "$DRIVER_LOG"; done ;; esac\n'
     + 'case "$*" in *" -C "*|"link show dev "*) exit 1 ;; esac\nexit 0\n';
-  for (const name of ['ip', 'bridge', 'iptables', 'ip6tables', 'sysctl']) {
+  for (const name of ['ip', 'bridge', 'iptables', 'ip6tables', 'iptables-restore', 'ip6tables-restore', 'sysctl']) {
     await writeFile(join(root, name), command);
     await chmod(join(root, name), 0o700);
   }
@@ -80,7 +81,9 @@ test('Network plugins receive lifecycle calls and failed endpoints release their
     IPAM: { Config: [{ Subnet: '172.29.31.0/24', Gateway: '172.29.31.1' }] } }, 4789, 'local');
   const rootUid = process.getuid;
   process.getuid = () => 1000;
-  await assert.rejects(networks.allocate('container', {}, { NetworkMode: 'overlay-rootless' }, {}), { statusCode: 501 });
+  const rootless = await networks.allocate('container', {}, { NetworkMode: 'overlay-rootless' }, {});
+  assert.equal(rootless.ipAddress, '172.29.31.2');
+  await networks.releaseEndpoint(rootless);
   process.getuid = rootUid;
   networks.pluginClient = undefined;
   await assert.rejects(networks.allocateEndpoint(Id, 'eth0', {}), { statusCode: 501 });
@@ -96,10 +99,10 @@ test('Network plugins receive lifecycle calls and failed endpoints release their
   assert.equal(network.driver, 'custom:latest');
   assert.equal(network.pluginSocketPath, '/fixture/plugin.sock');
   assert.deepEqual(calls.at(-1).payload.Options, { mode: 'sample' });
-  const originalList = store.list.bind(store);
-  store.list = async () => [{ id: 'attached', name: 'attached', network }];
-  await assert.rejects(networks.removeNetwork(Id), { statusCode: 409 });
-  store.list = originalList;
+  const originalList = store.listForNetwork.bind(store);
+  store.listForNetwork = async () => [{ id: 'attached', name: 'attached', network, state: { running: true } }];
+  await assert.rejects(networks.removeNetwork(Id), { statusCode: 403, message: /has active endpoints \(name:"attached" id:"attached"\)$/ });
+  store.listForNetwork = originalList;
   const originalGet = store.get.bind(store);
   store.get = async () => ({ id: 'container', network: { ...network, secondaryEndpoints: [
     { driver: 'bridge', endpointId: 'builtin-endpoint', networkId: 'builtin', ports: {} },
@@ -157,8 +160,12 @@ test('Swarm network assignments update peers, reservations and service routes', 
   await networks.updateSwarmNetworkRoutingTargets(assignment.Id, targets);
   await networks.refreshSwarmNetworkRoutes();
   const output = await commands();
-  assert.match(output, /iptables .* -A DTS-SWARM-SVC .*172\.29\.31\.10/);
-  assert.match(output, /iptables .* --dport 18080 .*172\.29\.31\.11:80/);
+  assert.match(output, /^iptables-restore -w --noflush\n\*nat$/m);
+  assert.match(output, /^-A DTS-SWARM-SVC -s 172\.29\.31\.0\/24 -d 172\.29\.31\.10 .*--to-destination 172\.29\.31\.11$/m);
+  assert.match(output, /^-A DTS-SWARM-SVC .*--dport 18080 .*172\.29\.31\.11:80$/m);
+  for (const [table, chain, parent] of [['nat', 'DTS-SWARM-SVC', 'PREROUTING'], ['nat', 'DTS-SWARM-MASQ', 'POSTROUTING'], ['filter', 'DTS-SWARM-FWD', 'FORWARD']]) {
+    assert.match(output, new RegExp('^iptables .*-t ' + table + ' .*' + parent + '.* -j ' + chain + '$', 'm'));
+  }
   assert.match(output, /ip address replace 172\.29\.31\.10\/32/);
   await networks.importSwarmNetwork({ ...assignment, Peers: [{ NodeID: 'next', IP: '192.0.2.3' }] }, 4790, 'local');
   assert.equal((await networks.inspectNetwork(assignment.Id)).Peers[0].NodeID, 'next');
@@ -181,10 +188,28 @@ test('Stopping a bridge container removes IPv4 and IPv6 port rules for each endp
   const output = await commands();
   assert.match(output, /iptables -t nat -D PREROUTING .* -d 127\.0\.0\.1 --dport 18080 .* --to-destination [\d.]+:80/);
   assert.match(output, /ip6tables -t nat -D OUTPUT .* --dport 1053 .* --to-destination \[fd42:70::2\]:53/);
-  assert.match(output, /ip link del vabcdef1234567/);
+  assert.doesNotMatch(output, /ip link del/, 'the kernel has already removed the interface');
   assert.doesNotMatch(output, /19000|eth1/);
   store.get = async () => ({ network: { mode: 'none' } });
   await networks.cleanupHostResources('missing');
   store.get = async () => {throw new Error('missing');};
   await networks.cleanupHostResources('missing');
+});
+
+test('Removing a network keeps a bridge that the daemon did not make', async (t) => {
+  const { networks, root, commands } = await fixture(t);
+  await writeFile(join(root, 'ip'), `#!/bin/sh
+echo "ip $*" >> "$DRIVER_LOG"
+case "$*" in
+  "link show dev made-by-us") echo "7: made-by-us: <UP>"; echo "    alias docker-typescript" ;;
+  "link show dev made-by-user") echo "8: made-by-user: <UP>"; echo "    alias not docker-typescript" ;;
+esac
+`);
+  const create = (Name, bridge) => networks.createNetwork({ Name, ...(bridge ? { Options: { 'com.docker.network.bridge.name': bridge } } : {}) });
+  const ids = await Promise.all([create('user', 'made-by-user'), create('own', 'made-by-us'), create('gone', 'missing'), create('generated')]);
+  for (const { Id } of ids) {await networks.removeNetwork(Id);}
+  const deleted = [...(await commands()).matchAll(/^ip link del (.*)$/gm)].map(([, name]) => name);
+  assert.equal(deleted.length, 2);
+  assert.equal(deleted[0], 'made-by-us');
+  assert.match(deleted[1], /^dtsn/);
 });

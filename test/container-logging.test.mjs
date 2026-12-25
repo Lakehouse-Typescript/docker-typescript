@@ -7,9 +7,10 @@ import test from 'node:test';
 import { prepareContainerAttach } from '../dist/containers/attach.js';
 import { mergeLogConfig, parseLogConfig, parseLogSize } from '../dist/containers/log-config.js';
 import { driverLogPath, logAttributes } from '../dist/containers/log-format.js';
-import { listLogSegments, readLogBatch } from '../dist/containers/log-storage.js';
+import { listLogSegments, LogFiles } from '../dist/containers/log-storage.js';
 import { ContainerLogWriter } from '../dist/containers/log-writer.js';
 import { ContainerEngine } from '../dist/containers/engine.js';
+import { readLogBatch } from './fixtures/log-batch.mjs';
 
 async function fixture(t) {
   const root = await mkdtemp(join(tmpdir(), 'docker-ts-log-'));
@@ -77,11 +78,12 @@ test('Rotation retains ordered streams, compresses archives and resumes after re
   const config = { Type: 'json-file', Config: { 'max-size': '4', 'max-file': '2', compress: 'true' } };
   let writer = await ContainerLogWriter.open(paths.stdoutPath, paths.stderrPath, config);
   await write(writer.stdout, 'one\n');
-  const cursors = new Map();
-  assert.deepEqual(entries(await readLogBatch(paths, [1, 2], cursors, true)), [[1, 'one\n']]);
+  const files = await LogFiles.open(paths, true);
+  t.after(() => files.close());
+  assert.deepEqual(entries(await readLogBatch(paths, [1, 2], files)), [[1, 'one\n']]);
   await write(writer.stderr, 'two\n');
   await write(writer.stdout, 'tri\n');
-  assert.deepEqual(entries(await readLogBatch(paths, [1, 2], cursors)), [[2, 'two\n'], [1, 'tri\n']]);
+  assert.deepEqual(entries(await readLogBatch(paths, [1, 2], files)), [[2, 'two\n'], [1, 'tri\n']]);
   await writer.close();
   let segments = await listLogSegments(paths);
   assert.equal(segments.length, 2);
@@ -95,7 +97,7 @@ test('Rotation retains ordered streams, compresses archives and resumes after re
   assert.deepEqual(entries(await readLogBatch(paths, [1, 2])), [[1, 'tri\n'], [2, 'for\n']]);
 });
 
-test('Rotation splits multi-line writes and preserves partial lines', async (t) => {
+test('Rotation splits multi-line writes, and an unfinished line comes at the end', async (t) => {
   const paths = await fixture(t);
   const writer = await ContainerLogWriter.open(paths.stdoutPath, paths.stderrPath,
     { Type: 'local', Config: { 'max-size': '3', 'max-file': '5', compress: 'false' } });
@@ -103,7 +105,7 @@ test('Rotation splits multi-line writes and preserves partial lines', async (t) 
   await write(writer.stderr, 'd\n');
   await writer.close();
   assert.equal((await listLogSegments(paths)).length, 4);
-  assert.equal((await readLogBatch(paths, [1, 2])).map((chunk) => chunk.content.toString()).join(''), 'a\nb\ncd\n');
+  assert.equal((await readLogBatch(paths, [1, 2])).map((chunk) => chunk.content.toString()).join(''), 'a\nb\nd\nc');
 });
 
 test('Driver files contain Docker log records and selected metadata', async (t) => {
@@ -162,12 +164,14 @@ test('None logging streams live attachments without writing or retaining logs', 
     new URLSearchParams('stdout=1')), { statusCode: 501 });
 });
 
-test('Non-blocking logging drops entries larger than its buffer', async (t) => {
+test('Non-blocking logging drops entries that its buffer has no room for', async (t) => {
   const paths = await fixture(t);
   const writer = await ContainerLogWriter.open(paths.stdoutPath, paths.stderrPath,
-    { Type: 'json-file', Config: { mode: 'non-blocking', 'max-buffer-size': '3' } });
-  await write(writer.stdout, 'discard');
-  await write(writer.stdout, 'ok');
+    { Type: 'json-file', Config: { mode: 'non-blocking', 'max-buffer-size': '6' } });
+  // One entry always fits, and so do more until the buffer is full.
+  await write(writer.stdout, 'long entry\ndropped\n');
+  await writer.queue;
+  await write(writer.stdout, 'a\nb\nc\ntoo much\n');
   await writer.close();
-  assert.deepEqual(entries(await readLogBatch(paths, [1, 2])), [[1, 'ok']]);
+  assert.deepEqual(entries(await readLogBatch(paths, [1, 2])), [[1, 'long entry\n'], [1, 'a\n'], [1, 'b\n'], [1, 'c\n']]);
 });

@@ -1,3 +1,5 @@
+// @peculiar/x509 needs this from version 2 on, and it must come first.
+import 'reflect-metadata';
 import { createHash, createPrivateKey, randomBytes, webcrypto, X509Certificate } from 'node:crypto';
 import {
   AuthorityKeyIdentifierExtension,
@@ -21,6 +23,29 @@ cryptoProvider.set(peculiarCrypto);
 export type SwarmNodeRole = 'manager' | 'worker';
 export type NodeIdentity = Readonly<{ certificate: string; privateKey: string }>;
 export type CertificateRequest = Readonly<{ csr: Buffer; publicKey: PublicKey }>;
+
+/** Creates the certificate that signs the certificates of all nodes. It is valid for 20 years. */
+export async function createRootCertificate(): Promise<NodeIdentity> {
+  const keys = await webcrypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']);
+  const publicKey = await PublicKey.create(await webcrypto.subtle.exportKey('spki', keys.publicKey), peculiarCrypto);
+  const notBefore = new Date(Date.now() - 60_000);
+  const notAfter = new Date(notBefore);
+  notAfter.setUTCFullYear(notAfter.getUTCFullYear() + 20);
+  const root = await X509CertificateGenerator.createSelfSigned({
+    serialNumber: randomSerial(),
+    name: 'CN=swarm-ca',
+    keys: keys as unknown as CryptoKeyPair,
+    signingAlgorithm: { name: 'ECDSA', hash: 'SHA-256' },
+    notBefore,
+    notAfter,
+    extensions: [
+      new BasicConstraintsExtension(true, undefined, true),
+      new KeyUsagesExtension(KeyUsageFlags.keyCertSign | KeyUsageFlags.cRLSign, true),
+      await SubjectKeyIdentifierExtension.create(publicKey, false, peculiarCrypto),
+    ],
+  }, peculiarCrypto);
+  return { certificate: root.toString('pem'), privateKey: pem('PRIVATE KEY', Buffer.from(await webcrypto.subtle.exportKey('pkcs8', keys.privateKey))) };
+}
 
 export async function createNodeIdentity(
   rootCACertificate: string,

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { defaultEngineConfig } from '../dist/daemon/config.js';
-import { startAssignedSwarmTask } from '../dist/daemon/routes.js';
+import { startAssignedSwarmTask } from '../dist/daemon/swarm-tasks.js';
 import { EngineEventBus } from '../dist/engine/events.js';
 import { ImageEngineError } from '../dist/images/errors.js';
 
@@ -141,5 +141,6 @@ test('Swarm tasks carry container settings, resource limits and published ports 
   assert.deepEqual(HostConfig.PortBindings['80/tcp'], [
     { HostIp: '0.0.0.0', HostPort: '18080' }, { HostIp: '0.0.0.0', HostPort: '28080' },
   ]);
-  assert.equal(HostConfig.PortBindings['53/udp'], undefined);
+  // Without root the daemon listens on the port of the service and passes the traffic on.
+  assert.deepEqual(HostConfig.PortBindings['53/udp'], process.getuid() === 0 ? undefined : [{ HostIp: '127.0.0.1', HostPort: '0' }]);
 });

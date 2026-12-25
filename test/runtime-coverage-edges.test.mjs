@@ -7,8 +7,8 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { isKillSignal, normalizeLinuxHostConfig, normalizeSignal, RuncRuntime } from '../dist/containers/runtime.js';
 import { consoleBridgePaths, stopConsoleBridge } from '../dist/containers/console-bridge.js';
-import { readLogBatch } from '../dist/containers/log-storage.js';
 import { initialContainerState } from '../dist/containers/types.js';
+import { readLogBatch } from './fixtures/log-batch.mjs';
 
 function container(root, id, state = {}) {
   return { id, name: id, createdAt: new Date().toISOString(), imageReference: 'fixture:latest', imageId: 'image',
@@ -74,11 +74,11 @@ test('Runtime bundle resolves image users and validates block-device resource fi
   item.hostConfig = { LogConfig: { Type: 'none', Config: {} }, GroupAdd: ['extra'] };
   await runtime.createBundle(item);
   const spec = JSON.parse(await readFile(join(item.bundlePath, 'config.json'), 'utf8'));
-  assert.deepEqual(spec.process.user, { uid: 1000, gid: 1001, additionalGids: [1002] });
+  assert.deepEqual(spec.process.user, { uid: 1000, gid: 1001, additionalGids: [1001, 1002] });
 
   for (const [hostConfig, expected] of [
     [{ GroupAdd: 'extra' }, /GroupAdd must be an array/],
-    [{ GroupAdd: ['unknown'] }, /group could not be resolved/],
+    [{ GroupAdd: ['unknown'] }, /unable to find group unknown: no matching entries in group file/],
     [{ BlkioWeightDevice: 'invalid' }, /BlkioWeightDevice must be an array/],
     [{ BlkioWeightDevice: [{ Path: 'relative', Weight: 100 }] }, /absolute block device path/],
     [{ BlkioWeightDevice: [{ Path: '/missing-device', Weight: 100 }] }, /does not exist/],
@@ -91,7 +91,7 @@ test('Runtime bundle resolves image users and validates block-device resource fi
   }
   item.config = { User: 'invalid-name' };
   item.hostConfig = { LogConfig: { Type: 'none', Config: {} } };
-  await assert.rejects(runtime.createBundle(item), /user could not be resolved/);
+  await assert.rejects(runtime.createBundle(item), /unable to find user invalid-name: no matching entries in passwd file/);
 });
 
 test('Runtime bundle validates sysctls, device rules, namespace modes and ulimits', async (t) => {
@@ -357,13 +357,13 @@ test('Runtime starts a child, records its PID, and reports OCI command failures'
 
   const starts = [];
   const runtime = new RuncRuntime(store, { binary, runtimeRoot: join(root, 'runc') }, undefined,
-    async (id, automatic) => starts.push([id, automatic]));
+    async (id) => starts.push(id));
   runtime.portProxies.start = async () => {};
   runtime.portProxies.stop = async () => {};
   const started = await runtime.start(item);
   assert.equal(started.state.running, true);
   assert.ok(started.state.pid > 0);
-  assert.deepEqual(starts, [[item.id, false]]);
+  assert.deepEqual(starts, [item.id]);
 
   const child = runtime.children.get(item.id);
   assert.ok(child);
@@ -505,7 +505,7 @@ test('Runtime reconciles pending exits and protects lifecycle operations during 
   assert.equal(await runtime.refreshState(original.id), latest);
 
   await assert.rejects(runtime.pause(latest), { statusCode: 409 });
-  await assert.rejects(runtime.resume(latest), { statusCode: 409 });
+  await assert.rejects(runtime.resume(latest), { statusCode: 500, message: 'Container ' + latest.id + ' is not paused' });
 });
 
 test('Runtime applies restart policies once and clears delayed restart state', async (t) => {
@@ -636,7 +636,9 @@ test('Runtime establishes a rootless namespace before starting a container', asy
   assert.equal(spec.linux.gidMappings, undefined);
   assert.ok(spec.linux.namespaces.some((namespace) => namespace.type === 'user'
     && namespace.path === '/proc/44/ns/user'));
-  assert.ok(spec.hooks.createContainer.length > 0);
+  // Without a user namespace of its own, the daemon can only reach the container from a hook inside of it.
+  assert.deepEqual(spec.hooks.createContainer.map((hook) => [hook.path, hook.args.at(-1)]), [['/bin/sh', join(logs, 'network-request')]]);
+  assert.ok(!JSON.stringify(spec.hooks.createRuntime ?? []).includes('network-hook'));
   await runtime.children.get(item.id).handled;
 });
 

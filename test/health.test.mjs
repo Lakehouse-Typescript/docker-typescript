@@ -10,8 +10,8 @@ import { HealthcheckManager, containerHealthInspect, containerHealthStatus, cont
 import { parseHealthcheckInstruction } from '../dist/images/healthcheck.js';
 
 test('Health check instruction durations reject malformed and excessively large values', () => {
-  assert.throws(() => parseHealthcheckInstruction('--interval=2seconds CMD true'), /Invalid HEALTHCHECK duration/);
-  assert.throws(() => parseHealthcheckInstruction('--interval=10000000000000000h CMD true'), /duration is too large/);
+  assert.throws(() => parseHealthcheckInstruction('--interval=2seconds CMD true'), { message: 'time: unknown unit "seconds" in duration "2seconds"' });
+  assert.throws(() => parseHealthcheckInstruction('--interval=10000000000000000h CMD true'), { message: 'time: invalid duration "10000000000000000h"' });
 });
 
 async function until(predicate, timeout = 10000) {

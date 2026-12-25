@@ -85,7 +85,8 @@ test('Exec resumes output after the client drains a full buffer', { timeout: 100
 const fs = require('node:fs');
 const args = process.argv.slice(2);
 fs.writeFileSync(args[args.indexOf('--pid-file') + 1], String(process.pid));
-process.stdout.write(Buffer.alloc(512 * 1024, 0x61));
+// More than the daemon holds back until the process has started.
+process.stdout.write(Buffer.alloc(3 * 1024 * 1024, 0x61));
 `);
   const { Id } = await manager.create(container, { Cmd: ['output'], AttachStdout: true });
   const frames = [];
@@ -116,6 +117,6 @@ process.stdout.write(Buffer.alloc(512 * 1024, 0x61));
     assert.equal(frame.readUInt32BE(4), frame.length - 8);
     return frame.subarray(8);
   }));
-  assert.deepEqual(output, Buffer.alloc(512 * 1024, 0x61));
+  assert.deepEqual(output, Buffer.alloc(3 * 1024 * 1024, 0x61));
   assert.equal((await manager.inspect(Id)).ExitCode, 0);
 });

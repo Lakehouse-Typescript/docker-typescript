@@ -116,6 +116,36 @@ test('Local driver mount failures preserve the volume and report the command err
   await writeFile(command, '#!/bin/sh\nexit 0\n');
   const [mounted] = await attach({ Binds: ['mounted:/data'] });
   assert.equal(mounted.source, volume.mountpoint);
+
+  // The mount is gone after a restart of the host, and comes back with the container.
+  await writeFile(command, '#!/bin/sh\nprintf "%s\\n" "$@" > "$VOLUME_MOUNT_LOG"\n');
+  await rm(log);
+  await manager.mountLocalVolumes([{ type: 'bind', source: root, destination: '/bind' }, mounted]);
+  assert.match(await readFile(log, 'utf8'), /size=1m/);
+});
+
+test('A new volume takes the mode of the directory in the image, also when that is empty', async (t) => {
+  const { rootfs, manager, attach } = await fixture(t);
+  await mkdir(join(rootfs, 'empty'));
+  await chmod(join(rootfs, 'empty'), 0o1770);
+  await mkdir(join(rootfs, 'full'));
+  await writeFile(join(rootfs, 'full', 'file'), 'content');
+  await chmod(join(rootfs, 'full', 'file'), 0o600);
+  await chmod(join(rootfs, 'full'), 0o2750);
+  const mode = async (name, path = '') => (await lstat(join((await manager.get(name)).mountpoint, path))).mode & 0o7777;
+  await attach({ Binds: ['empty:/empty', 'full:/full', 'other:/not-in-image', 'plain:/full:nocopy'] });
+  assert.deepEqual([await mode('empty'), await mode('full'), await mode('full', 'file')], [0o1770, 0o2750, 0o600]);
+  assert.deepEqual([await mode('other'), await mode('plain')], [0o755, 0o755]);
+  await chmod((await manager.get('full')).mountpoint, 0o700);
+  await attach({ Binds: ['full:/full'] });
+  assert.equal(await mode('full'), 0o700, 'a volume that is in use keeps its mode');
+});
+
+test('A failed creation leaves no anonymous volumes', async (t) => {
+  const { root, manager, attach } = await fixture(t);
+  await assert.rejects(attach({ Binds: ['/anonymous', 'named:/named'], Mounts: [{ Type: 'volume', Target: '/other' },
+    { Type: 'bind', Source: join(root, 'missing'), Target: '/missing' }] }), /bind source path does not exist/);
+  assert.deepEqual((await manager.list()).map((volume) => volume.name), ['named']);
 });
 
 test('Legacy bind paths are created while explicit bind sources must exist', async (t) => {
@@ -131,6 +161,6 @@ test('Legacy bind paths are created while explicit bind sources must exist', asy
   assert.equal(mounts[0].readWrite, false);
   assert.equal(mounts[1].source, file);
   await assert.rejects(attach({ Mounts: [{ Type: 'bind', Source: missing, Target: '/missing' }] }),
-    /Bind mount source does not exist/);
+    { statusCode: 400, message: 'invalid mount config for type "bind": bind source path does not exist: ' + missing });
   await assert.rejects(lstat(missing), { code: 'ENOENT' });
 });

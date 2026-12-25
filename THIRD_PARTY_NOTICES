@@ -14,7 +14,9 @@ Version 2.0.
 
 re2-wasm is licensed under the Apache License, Version 2.0.
 
-@peculiar/x509 and selfsigned are licensed under the MIT License.
+@peculiar/x509 is licensed under the MIT License.
+
+reflect-metadata is licensed under the Apache License, Version 2.0.
 
 yaml is licensed under the ISC License.
 

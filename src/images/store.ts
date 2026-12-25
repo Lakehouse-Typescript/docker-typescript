@@ -1,15 +1,18 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { Buffer } from 'node:buffer';
 import { createHash, randomUUID, type Hash } from 'node:crypto';
-import { createReadStream, createWriteStream } from 'node:fs';
+import { createWriteStream } from 'node:fs';
 import { lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { arch as hostArchitecture, platform as hostPlatform } from 'node:os';
 import { Transform, type TransformCallback } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { Readable } from 'node:stream';
+import { setTimeout as delay } from 'node:timers/promises';
 import { ImageEngineError, ImageNotFoundError } from './errors.js';
-import { matchesOciPlatform } from './platform.js';
+import { estimateLayerSize } from './layer-size.js';
+import { readLayer } from './layer-stream.js';
+import { matchesOciPlatform, parseOciPlatform } from './platform.js';
 import { imageReferenceDigest, imageReferenceTag, normalizeDigest, parseImageReference } from './reference.js';
 import { type ImageSummary, type OciDescriptor, type StoredImage, type StoredImageIndex } from './types.js';
 import { type ContainerdSnapshotter } from '../containers/containerd-snapshotter.js';
@@ -27,14 +30,22 @@ export type ImageRemovalResult = readonly Readonly<{
 
 export type BlobProgress = (written: number) => void;
 
+type BlobReferences = readonly string[] | (() => readonly string[]);
+type BlobTransaction = {
+  active: number;
+  readonly startedAt: number;
+  readonly retained: Set<string>;
+  readonly ended: Promise<void>;
+  readonly end: () => void;
+};
+
+// Collection lets short operations finish so that it can report what it removed. It never waits for long ones.
+const COLLECTION_WAIT_MS = 1_000;
+const SETTLED_FILE_MS = 50;
+
 function selectPlatform(images: readonly StoredImage[], requested: string | undefined, name: string): StoredImage {
   if (!requested) {return images[0]!;}
-  const parts = requested.toLowerCase().split('/');
-  const [os, rawArchitecture, variant] = parts;
-  if (!os || !rawArchitecture || parts.length > 3 || (parts.length === 3 && !variant)) {
-    throw new ImageEngineError(400, 'Platform must use os/architecture[/variant] format');
-  }
-  const target = { os, architecture: rawArchitecture, ...(variant ? { variant } : {}) };
+  const target = parseOciPlatform(requested);
   const match = images.find((image) => matchesOciPlatform(image.platform, target));
   if (!match) {throw new ImageEngineError(404, 'Image ' + name + ' is not available for platform ' + requested);}
   return match;
@@ -100,10 +111,21 @@ export class ImageStore {
     digests: ReadonlyMap<string, StoredImageIndex>;
   }> | undefined;
   private writeQueue: Promise<void> = Promise.resolve();
-  private readonly blobTransactionContext = new AsyncLocalStorage<{ active: number }>();
-  private blobTransactionCount = 0;
-  private blobTransactionsDrained: (() => void) | undefined;
-  private collectionBarrier: Promise<void> | undefined;
+  private readonly blobTransactionContext = new AsyncLocalStorage<BlobTransaction>();
+  private readonly blobTransactions = new Set<BlobTransaction>();
+  // Orders transaction starts and collection scans.
+  private blobClock = 0;
+  // Blobs without a reference and the time of the scan that found them. Any use removes the entry.
+  private readonly unreferencedBlobs = new Map<string, number>();
+  private readonly blobRemovals = new Map<string, Promise<void>>();
+  /** The state of each blob file when its content was last compared with its digest. */
+  private readonly verifiedBlobs = new Map<string, string>();
+  private readonly temporaryBlobs = new Set<string>();
+  /** The size of each layer without compression, by its digest. */
+  private readonly layerSizes = new Map<string, number>();
+  private layerSizesRecalled = false;
+  private blobsUsedDuringScan: Set<string> | undefined;
+  private deferredCollection: Readonly<{ references: BlobReferences; scannedAt: number }> | undefined;
   private collectionQueue: Promise<void> = Promise.resolve();
   private readonly blobLeases = new Set<Set<string>>();
   private containerImages: (() => Promise<readonly StoredImage[]>) | undefined;
@@ -257,23 +279,39 @@ export class ImageStore {
     }
   }
 
+  /** Keeps every blob available that the operation uses or could have found when it started. */
   async withBlobTransaction<T>(operation: () => Promise<T>): Promise<T> {
     const parent = this.blobTransactionContext.getStore();
-    const context = parent && parent.active > 0 ? parent : { active: 0 };
-    if (context !== parent) {
-      while (this.collectionBarrier) {await this.collectionBarrier;}
-    }
-    context.active += 1;
-    this.blobTransactionCount += 1;
-    try {return await this.blobTransactionContext.run(context, operation);}
+    const transaction = parent && parent.active > 0 ? parent : this.beginBlobTransaction();
+    transaction.active += 1;
+    try {return await this.blobTransactionContext.run(transaction, operation);}
     finally {
-      context.active -= 1;
-      this.blobTransactionCount -= 1;
-      if (this.blobTransactionCount === 0) {
-        this.blobTransactionsDrained?.();
-        this.blobTransactionsDrained = undefined;
-      }
+      transaction.active -= 1;
+      if (transaction.active === 0) {this.endBlobTransaction(transaction);}
     }
+  }
+
+  private beginBlobTransaction(): BlobTransaction {
+    let end = (): void => undefined;
+    const ended = new Promise<void>((resolve) => {end = resolve;});
+    const transaction = { active: 0, startedAt: ++this.blobClock, retained: new Set<string>(), ended, end };
+    this.blobTransactions.add(transaction);
+    return transaction;
+  }
+
+  private endBlobTransaction(transaction: BlobTransaction): void {
+    this.blobTransactions.delete(transaction);
+    transaction.end();
+    const deferred = this.deferredCollection;
+    if (deferred && transaction.startedAt <= deferred.scannedAt) {
+      void this.garbageCollectBlobs(deferred.references).catch(() => undefined);
+    }
+  }
+
+  private useBlob(digest: string): void {
+    this.unreferencedBlobs.delete(digest);
+    this.blobsUsedDuringScan?.add(digest);
+    this.blobTransactionContext.getStore()?.retained.add(digest);
   }
 
   // Retain blobs written by a long-running operation between short transactions.
@@ -286,6 +324,7 @@ export class ImageStore {
 
   blobPath(digestValue: string): string {
     const digest = normalizeDigest(digestValue);
+    this.useBlob(digest);
     const separator = digest.indexOf(':');
     return join(this.blobsDirectory, digest.slice(0, separator), digest.slice(separator + 1));
   }
@@ -295,8 +334,22 @@ export class ImageStore {
     return this.hasVerifiedBlob(this.blobPath(digest), digest, expectedSize);
   }
 
+  /** Checks only that a blob is there with the right size. Use `hasBlob` before its content is used. */
+  async hasBlobFile(digestValue: string, expectedSize: number): Promise<boolean> {
+    const digest = normalizeDigest(digestValue);
+    await this.blobRemovals.get(digest);
+    try {
+      const file = await lstat(this.blobPath(digest));
+      return file.isFile() && file.size === expectedSize;
+    } catch (error) {
+      if (isMissingFile(error)) {return false;}
+      throw error;
+    }
+  }
+
   async readBlob(digestValue: string, maxBytes: number): Promise<Buffer> {
     const path = this.blobPath(digestValue);
+    await this.blobRemovals.get(normalizeDigest(digestValue));
     const fileStat = await stat(path);
     if (fileStat.size > maxBytes) {
       throw new ImageEngineError(502, 'Image metadata blob exceeded the configured size limit');
@@ -318,13 +371,11 @@ export class ImageStore {
       return;
     }
 
-    const tempPath = targetPath + '.tmp-' + process.pid + '-' + randomUUID();
+    const tempPath = this.temporaryBlobPath(targetPath);
     try {
       await writeFile(tempPath, content, { flag: 'wx', mode: 0o600 });
       await rename(tempPath, targetPath);
-    } finally {
-      await rm(tempPath, { force: true });
-    }
+    } finally {await this.removeTemporaryBlob(tempPath);}
   }
 
   async putBlobStream(source: Readable, signal?: AbortSignal): Promise<Readonly<{ digest: string; size: number }>> {
@@ -363,7 +414,7 @@ export class ImageStore {
       throw new ImageEngineError(502, 'Registry returned an empty image layer');
     }
 
-    const tempPath = targetPath + '.tmp-' + process.pid + '-' + randomUUID();
+    const tempPath = this.temporaryBlobPath(targetPath);
     const [algorithm] = splitDigest(digest);
     const meter = new DigestMeter(algorithm, options.onProgress);
     const source = Readable.from(readWebStream(response.body));
@@ -385,9 +436,18 @@ export class ImageStore {
       }
       await rename(tempPath, targetPath);
       return { cached: false, size: meter.size };
-    } finally {
-      await rm(tempPath, { force: true });
-    }
+    } finally {await this.removeTemporaryBlob(tempPath);}
+  }
+
+  private temporaryBlobPath(targetPath: string): string {
+    const path = targetPath + '.tmp-' + process.pid + '-' + randomUUID();
+    this.temporaryBlobs.add(path);
+    return path;
+  }
+
+  private async removeTemporaryBlob(path: string): Promise<void> {
+    try {await rm(path, { force: true });}
+    finally {this.temporaryBlobs.delete(path);}
   }
 
   async list(): Promise<readonly StoredImage[]> {
@@ -397,14 +457,23 @@ export class ImageStore {
   async listMetadata(options: Readonly<{ sharedSize?: boolean; includeManifests?: boolean }> = {}): Promise<Readonly<{
     summaries: readonly ImageSummary[];
     indexDigests: ReadonlyMap<string, string>;
+    /** The image of each index that is for the platform of this computer. */
+    defaultImages: ReadonlySet<string>;
     records: readonly StoredImage[];
   }>> {
     const images = await this.storedImages();
     const indexDigests = new Map<string, string>();
-    for (const image of images) {if (image.indexDigest) {indexDigests.set(image.id, image.indexDigest);}}
+    const platforms = new Map<string, StoredImage[]>();
+    for (const image of images) {
+      if (!image.indexDigest) {continue;}
+      indexDigests.set(image.id, image.indexDigest);
+      const others = platforms.get(image.indexDigest);
+      if (others) {others.push(image);} else {platforms.set(image.indexDigest, [image]);}
+    }
     return {
-      summaries: summarizeImages(images, options),
+      summaries: await this.summary(options),
       indexDigests,
+      defaultImages: new Set([...platforms.values()].map((group) => defaultPlatformImage(group)!.id)),
       records: options.includeManifests ? structuredClone(images) : [],
     };
   }
@@ -507,8 +576,12 @@ export class ImageStore {
       for (const tag of image.repoTags) {
         if (image.indexDigest) {delete tagImages[tag];} else {tagImages[tag] = indexImageSnapshot(image);}
       }
+      this.recallLayerSizes(images);
+      // The sizes of an image that this one was made from may not be those of its layers.
+      const { layerSizes: _layerSizes, ...measured } = image;
       const updated: StoredImage = {
         ...image,
+        layerSizes: await this.unpackedLayerSizes(measured),
         repoTags: [...tags].sort(),
         repoDigests: [...digests].sort(),
         tagImages,
@@ -682,29 +755,135 @@ export class ImageStore {
   }
 
   async summary(options: Readonly<{ sharedSize?: boolean }> = {}): Promise<readonly ImageSummary[]> {
-    return summarizeImages(await this.storedImages(), options);
+    const images = await this.storedImages();
+    const sizes = new Map(await Promise.all(images.map(async (image) => [image, await this.unpackedLayerSizes(image)] as const)));
+    return summarizeImages(images, sizes, options);
   }
 
-  async garbageCollectBlobs(externalReferences: readonly string[] | (() => readonly string[]) = []): Promise<number> {
+  /** The size of all layers together. A layer that several images share counts once. */
+  async layersSize(): Promise<number> {
+    const layers = new Map<string, number>();
+    for (const image of await this.storedImages()) {
+      const sizes = await this.unpackedLayerSizes(image);
+      for (const [index, layer] of image.manifest.layers.entries()) {layers.set(normalizeDigest(layer.digest), sizes[index]!);}
+    }
+    return [...layers.values()].reduce((sum, size) => sum + size, 0);
+  }
+
+  /** Notes how large the content of a layer is, for the images that will be stored with it. */
+  rememberLayerSize(digest: string, size: number): void {this.layerSizes.set(normalizeDigest(digest), size);}
+
+  /** Takes the sizes over that an earlier run of the daemon measured. */
+  private recallLayerSizes(images: readonly StoredImage[]): void {
+    if (this.layerSizesRecalled) {return;}
+    this.layerSizesRecalled = true;
+    for (const image of images) {
+      for (const [index, layer] of image.manifest.layers.entries()) {
+        const digest = normalizeDigest(layer.digest);
+        const size = image.layerSizes?.[index];
+        if (size !== undefined && !this.layerSizes.has(digest)) {this.layerSizes.set(digest, size);}
+      }
+    }
+  }
+
+  /** The size of each layer without compression, in the order of the manifest. */
+  async unpackedLayerSizes(image: StoredImage): Promise<readonly number[]> {
+    const { layers } = image.manifest;
+    if (image.layerSizes?.length === layers.length) {return image.layerSizes;}
+    return Promise.all(layers.map(async (layer) => {
+      const digest = normalizeDigest(layer.digest);
+      const known = this.layerSizes.get(digest);
+      if (known !== undefined) {return known;}
+      const size = await estimateLayerSize(this.blobPath(digest), layer);
+      if (await this.hasBlobFile(digest, layer.size)) {this.layerSizes.set(digest, size);}
+      return size;
+    }));
+  }
+
+  /**
+   * Removes blobs that no image, container, plugin or lease refers to and returns their size. Blobs that a running
+   * operation can still use are removed after it ends, so a long download does not hold up anything else.
+   */
+  async garbageCollectBlobs(externalReferences: BlobReferences = []): Promise<number> {
     const previousCollection = this.collectionQueue;
     let releaseCollection = (): void => undefined;
     this.collectionQueue = new Promise<void>((resolve) => {releaseCollection = resolve;});
     await previousCollection;
-    let releaseBarrier = (): void => undefined;
-    this.collectionBarrier = new Promise<void>((resolve) => {releaseBarrier = resolve;});
+    this.deferredCollection = undefined;
     try {
-      if (this.blobTransactionCount > 0) {
-        await new Promise<void>((resolve) => {this.blobTransactionsDrained = resolve;});
+      let { reclaimed, remaining } = await this.collectUnreferencedBlobs(externalReferences);
+      if (remaining && await this.earlierTransactionsEnd()) {
+        const second = await this.collectUnreferencedBlobs(externalReferences);
+        reclaimed += second.reclaimed;
+        remaining = second.remaining;
       }
-      return await this.collectUnreferencedBlobs(externalReferences);
-    } finally {
-      this.collectionBarrier = undefined;
-      releaseBarrier();
-      releaseCollection();
-    }
+      if (remaining && this.blobTransactions.size > 0) {
+        this.deferredCollection = { references: externalReferences, scannedAt: this.blobClock };
+      }
+      return reclaimed;
+    } finally {releaseCollection();}
   }
 
-  private async collectUnreferencedBlobs(externalReferences: readonly string[] | (() => readonly string[])): Promise<number> {
+  private async earlierTransactionsEnd(): Promise<boolean> {
+    const ended = Promise.all([...this.blobTransactions].map((transaction) => transaction.ended)).then(() => true);
+    const timeout = new AbortController();
+    try {return await Promise.race([ended, delay(COLLECTION_WAIT_MS, false, { signal: timeout.signal })]);}
+    finally {timeout.abort();}
+  }
+
+  private async collectUnreferencedBlobs(externalReferences: BlobReferences): Promise<Readonly<{ reclaimed: number; remaining: boolean }>> {
+    const runningTransactions = [...this.blobTransactions];
+    const usedDuringScan = new Set<string>();
+    this.blobsUsedDuringScan = usedDuringScan;
+    const unreferenced: Array<Readonly<{ digest: string; path: string }>> = [];
+    try {
+      const referenced = await this.referencedBlobs(externalReferences);
+      for (const algorithm of await readdir(this.blobsDirectory, { withFileTypes: true })) {
+        if (!algorithm.isDirectory()) {continue;}
+        const directory = join(this.blobsDirectory, algorithm.name);
+        for (const blob of await readdir(directory, { withFileTypes: true })) {
+          const path = join(directory, blob.name);
+          const digest = algorithm.name + ':' + blob.name;
+          if (blob.isFile() && !referenced.has(digest) && !this.temporaryBlobs.has(path)) {unreferenced.push({ digest, path });}
+        }
+      }
+    } finally {this.blobsUsedDuringScan = undefined;}
+
+    const scannedAt = ++this.blobClock;
+    let remaining = false;
+    let reclaimed = 0;
+    const candidates = unreferenced.filter(({ digest }) => {
+      if (usedDuringScan.has(digest) || runningTransactions.some((transaction) => transaction.retained.has(digest))) {
+        remaining = true;
+        return false;
+      }
+      if (!this.unreferencedBlobs.has(digest)) {this.unreferencedBlobs.set(digest, scannedAt);}
+      return true;
+    });
+    for (const { digest, path } of candidates) {
+      // An operation that started before the scan can know an image that has been removed since.
+      const since = this.unreferencedBlobs.get(digest);
+      if (since === undefined || [...this.blobTransactions].some((transaction) => transaction.startedAt <= since)) {
+        remaining = true;
+        continue;
+      }
+      const removal = stat(path).then(async (info) => {
+        await rm(path, { force: true });
+        reclaimed += info.size;
+      });
+      this.verifiedBlobs.delete(digest);
+      this.blobRemovals.set(digest, removal.catch(() => undefined));
+      try {await removal;}
+      catch (error) {if (!isMissingFile(error)) {throw error;}}
+      finally {this.blobRemovals.delete(digest); this.unreferencedBlobs.delete(digest);}
+    }
+    return { reclaimed, remaining };
+  }
+
+  /** The blobs of each image record. A record is replaced when an image changes, so they are looked up once. */
+  private readonly recordDigests = new WeakMap<StoredImage, readonly string[]>();
+
+  private async referencedBlobs(externalReferences: BlobReferences): Promise<ReadonlySet<string>> {
     const referenced = new Set<string>();
     for (const lease of this.blobLeases) {for (const digest of lease) {referenced.add(digest);}}
     const activeExternalReferences = typeof externalReferences === 'function' ? externalReferences() : externalReferences;
@@ -720,34 +899,11 @@ export class ImageStore {
       }
     }
     for (const image of [...await this.storedImages(), ...await this.containerImages?.() ?? []]) {
-      referenced.add(normalizeDigest(image.configDigest));
-      referenced.add(normalizeDigest(image.manifestDigest));
-      referenced.add(normalizeDigest(image.manifest.config.digest));
-      for (const layer of image.manifest.layers) {referenced.add(normalizeDigest(layer.digest));}
-      for (const snapshot of Object.values(image.tagImages ?? {})) {
-        referenced.add(normalizeDigest(snapshot.configDigest));
-        referenced.add(normalizeDigest(snapshot.manifestDigest));
-        for (const layer of snapshot.manifest.layers) {referenced.add(normalizeDigest(layer.digest));}
-        for (const descriptor of [...(snapshot.attestationManifests ?? []), ...(snapshot.attestationBlobs ?? [])]) {referenced.add(normalizeDigest(descriptor.digest));}
-      }
-      for (const descriptor of image.attestationManifests ?? []) {referenced.add(normalizeDigest(descriptor.digest));}
-      for (const descriptor of image.attestationBlobs ?? []) {referenced.add(normalizeDigest(descriptor.digest));}
+      let digests = this.recordDigests.get(image);
+      if (!digests) {digests = imageDigests(image); this.recordDigests.set(image, digests);}
+      for (const digest of digests) {referenced.add(digest);}
     }
-    let reclaimed = 0;
-    for (const algorithmEntry of await readdir(this.blobsDirectory, { withFileTypes: true })) {
-      if (!algorithmEntry.isDirectory()) {continue;}
-      const algorithmDirectory = join(this.blobsDirectory, algorithmEntry.name);
-      for (const blob of await readdir(algorithmDirectory, { withFileTypes: true })) {
-        if (!blob.isFile()) {continue;}
-        const digest = algorithmEntry.name + ':' + blob.name;
-        if (referenced.has(digest)) {continue;}
-        const path = join(algorithmDirectory, blob.name);
-        const info = await stat(path);
-        await rm(path, { force: true });
-        reclaimed += info.size;
-      }
-    }
-    return reclaimed;
+    return referenced;
   }
 
   async inspect(name: string): Promise<Record<string, unknown>> {
@@ -758,14 +914,14 @@ export class ImageStore {
       RepoTags: image.repoTags,
       RepoDigests: image.repoDigests,
       Parent: image.parentId ?? '',
-      Comment: '',
+      Comment: config.history?.at(-1)?.comment ?? '',
       Author: config.author ?? '',
       Config: config.config ?? {},
       Architecture: config.architecture,
       Os: config.os,
-      Size: image.size,
+      Size: (await this.unpackedLayerSizes(image)).reduce((sum, size) => sum + size, 0),
       GraphDriver: { Name: 'none', Data: {} },
-      RootFS: { Type: config.rootfs?.type ?? 'layers', Layers: config.rootfs?.diff_ids ?? [] },
+      RootFS: { Type: config.rootfs?.type ?? 'layers', ...(config.rootfs?.diff_ids?.length ? { Layers: config.rootfs.diff_ids } : {}) },
       Metadata: { LastTagTime: image.lastTagTime },
     };
     if (config.created) {result.Created = config.created;}
@@ -777,17 +933,18 @@ export class ImageStore {
   async history(name: string): Promise<readonly Record<string, unknown>[]> {
     const image = await this.find(name);
     const history = image.config.history ?? [];
+    const sizes = await this.unpackedLayerSizes(image);
     let layerIndex = 0;
     const entries: Record<string, unknown>[] = [];
     for (const item of history) {
       const emptyLayer = item.empty_layer === true;
-      const layer = emptyLayer ? undefined : image.manifest.layers[layerIndex++];
+      const size = emptyLayer ? 0 : sizes[layerIndex++] ?? 0;
       entries.push({
         Id: '<missing>',
         Created: item.created ? createdSeconds(item.created) : 0,
         CreatedBy: item.created_by ?? '',
         Tags: [],
-        Size: layer?.size ?? 0,
+        Size: size,
         Comment: item.comment ?? '',
       });
     }
@@ -842,25 +999,33 @@ export class ImageStore {
   }
 
   private async hasVerifiedBlob(path: string, digest: string, expectedSize: number): Promise<boolean> {
+    await this.blobRemovals.get(digest);
     let fileStat;
     try {
-      fileStat = await lstat(path);
+      fileStat = await lstat(path, { bigint: true });
     } catch (error) {
       if (isMissingFile(error)) {
+        this.verifiedBlobs.delete(digest);
         return false;
       }
       throw error;
     }
-    if (!fileStat.isFile() || (expectedSize >= 0 && fileStat.size !== expectedSize)) {
+    if (!fileStat.isFile()) {
       await rm(path, { force: true });
       return false;
     }
+    const fileSize = Number(fileStat.size);
+    const state = [fileStat.dev, fileStat.ino, fileStat.size, fileStat.mtimeNs, fileStat.ctimeNs].join(':');
+    if (this.verifiedBlobs.get(digest) === state) {return expectedSize < 0 || fileSize === expectedSize;}
+    this.verifiedBlobs.delete(digest);
+    // A file that changes again within the resolution of its timestamps would look the same.
+    const settled = Date.now() - Number(fileStat.ctimeMs) > SETTLED_FILE_MS;
 
     const [algorithm] = splitDigest(digest);
     const hash = createHash(algorithm);
     let size = 0;
     try {
-      for await (const chunk of createReadStream(path)) {
+      for await (const chunk of readLayer(path)) {
         const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
         size += bytes.length;
         hash.update(bytes);
@@ -871,11 +1036,13 @@ export class ImageStore {
       }
       throw error;
     }
-    if (size !== fileStat.size || algorithm + ':' + hash.digest('hex') !== digest) {
+    if (size !== fileSize || algorithm + ':' + hash.digest('hex') !== digest) {
       await rm(path, { force: true });
       return false;
     }
-    return true;
+    if (settled) {this.verifiedBlobs.set(digest, state);}
+    // A descriptor with a wrong size must not remove content that other images use.
+    return expectedSize < 0 || size === expectedSize;
   }
 
   private async withWriteLock<T>(action: () => Promise<T>): Promise<T> {
@@ -891,7 +1058,8 @@ export class ImageStore {
   }
 }
 
-function summarizeImages(images: readonly StoredImage[], options: Readonly<{ sharedSize?: boolean }> = {}): readonly ImageSummary[] {
+function summarizeImages(images: readonly StoredImage[], sizes: ReadonlyMap<StoredImage, readonly number[]>,
+  options: Readonly<{ sharedSize?: boolean }>): readonly ImageSummary[] {
   const layerReferences = new Map<string, number>();
   if (options.sharedSize) {
     for (const image of images) {
@@ -906,10 +1074,10 @@ function summarizeImages(images: readonly StoredImage[], options: Readonly<{ sha
     RepoTags: [...image.repoTags],
     RepoDigests: [...image.repoDigests],
     Created: createdSeconds(image.config.created),
-    Size: image.size,
+    Size: sizes.get(image)!.reduce((sum, size) => sum + size, 0),
     SharedSize: options.sharedSize
-      ? image.manifest.layers.filter((layer) => (layerReferences.get(normalizeDigest(layer.digest)) ?? 0) > 1)
-        .reduce((size, layer) => size + layer.size, 0)
+      ? sizes.get(image)!.filter((_size, index) => (layerReferences.get(normalizeDigest(image.manifest.layers[index]!.digest)) ?? 0) > 1)
+        .reduce((sum, size) => sum + size, 0)
       : -1,
     Labels: stringRecord(image.config.config?.['Labels']),
     Containers: 0,
@@ -1015,6 +1183,15 @@ function isStoredImage(value: unknown): value is StoredImage {
     && record.config !== null
     && typeof record.manifest === 'object'
     && record.manifest !== null;
+}
+
+/** Lists the blobs that an image and the earlier images of its tags need. */
+function imageDigests(image: StoredImage): readonly string[] {
+  const snapshots = Object.values(image.tagImages ?? {});
+  const descriptors = [image, ...snapshots].flatMap((item) =>
+    [...item.manifest.layers, ...(item.attestationManifests ?? []), ...(item.attestationBlobs ?? [])]);
+  return [...new Set([image.manifest.config, ...descriptors].map((descriptor) => descriptor.digest)
+    .concat([image, ...snapshots].flatMap((item) => [item.configDigest, item.manifestDigest])).map((digest) => normalizeDigest(digest)))];
 }
 
 function isMissingFile(error: unknown): boolean {

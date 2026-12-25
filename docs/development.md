@@ -25,6 +25,9 @@ DOCKER_TYPESCRIPT_ROOTLESS_TEST=1 DOCKER_TYPESCRIPT_COMPOSE_TEST=1 npm test
 
 The second command also exercises Docker Compose when its CLI plugin is installed.
 
+The rootless checks with several users need subordinate IDs for your user, as described in
+[Run without root](daemon.md#run-without-root).
+
 To exercise native snapshots with a private containerd instance, run the following as an
 unprivileged Linux user with `containerd`, `ctr`, Docker Buildx, and BusyBox installed.
 The check uses user and mount namespaces.

@@ -7,10 +7,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { defaultEngineConfig } from '../dist/daemon/config.js';
-import { buildImage, dockerfileOutline, dockerfileTargets, extractBuildContext, getBuildInstructionCache, globRegex } from '../dist/images/build.js';
+import { buildImage, dockerfileOutline, dockerfileTargets, extractBuildContext, getBuildInstructionCache } from '../dist/images/build.js';
+import { globRegex } from '../dist/images/path-patterns.js';
 import { saveFilesystemImage } from '../dist/images/create.js';
 import { ImageStore } from '../dist/images/store.js';
 import { prepareContainerRootfs } from '../dist/containers/rootfs.js';
+import { buildContainers } from './fixtures/build-containers.mjs';
+
+const DEFAULT_PATH = 'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin';
 
 async function fixture(t) {
   const root = await mkdtemp(join(tmpdir(), 'docker-ts-build-edges-'));
@@ -24,17 +28,17 @@ async function fixture(t) {
   await images.initialize();
   const options = { dockerfile: 'Dockerfile', tags: [], quiet: true, buildArgs: {}, labels: {}, pull: false,
     noCache: true, onProgress() {} };
-  const build = (extra = {}) => buildImage(images, {}, defaultEngineConfig(), createReadStream(archive), { ...options, ...extra });
+  const build = (extra = {}) => buildImage(images, buildContainers(), defaultEngineConfig(), createReadStream(archive), { ...options, ...extra });
   return { root, context, images, archive, build };
 }
 
 test('Dockerfile builds reject invalid stage plans and escaped context paths', async (t) => {
   const { build } = await fixture(t);
   for (const [extra, expected] of [
-    [{ dockerfileContent: 'RUN echo before\nFROM scratch\n' }, /must contain a FROM/],
-    [{ dockerfileContent: 'FROM scratch AS repeated\nFROM scratch AS repeated\n', pruneStages: true }, /Duplicate stage name/],
-    [{ dockerfileContent: 'FROM scratch\n', target: 'missing', pruneStages: true }, /Build target not found/],
-    [{ dockerfileContent: 'FROM scratch\n', platform: 'linux' }, /Invalid build platform/],
+    [{ dockerfileContent: 'RUN echo before\nFROM scratch\n' }, /^DockerfileError: no build stage in current context$/],
+    [{ dockerfileContent: 'FROM scratch AS repeated\nFROM scratch AS repeated\n', pruneStages: true }, /repeated stage name already used/],
+    [{ dockerfileContent: 'FROM scratch\n', target: 'missing', pruneStages: true }, /target stage "missing" could not be found/],
+    [{ dockerfileContent: 'FROM scratch\n', platform: 'nonsense' }, /unknown operating system or architecture/],
     [{ dockerfile: '../Dockerfile' }, /unsafe path/],
   ]) {
     await assert.rejects(build(extra), expected);
@@ -60,7 +64,7 @@ test('Legacy targeted builds stop after the selected stage', async (t) => {
   const { build } = await fixture(t);
   const image = await build({ target: 'base', dockerfileContent: 'FROM scratch AS base\nENV STAGE=selected\n'
     + 'FROM scratch AS skipped\nCOPY missing /missing\n' });
-  assert.deepEqual(image.config.config.Env, ['STAGE=selected']);
+  assert.deepEqual(image.config.config.Env, [DEFAULT_PATH, 'STAGE=selected']);
 });
 
 test('Instruction cache fetches remote entries and rebuilds after a damaged snapshot', async (t) => {
@@ -100,7 +104,7 @@ test('Restored instruction caches discard malformed environment entries', async 
     config: { ...metadata.config, Env: ['BASE=cache-value', 'BROKEN', '=ignored'] } }));
 
   const restored = await build({ dockerfileContent, noCache: false });
-  assert.deepEqual(restored.config.config.Env, ['BASE=cache-value', 'RESULT=cache-value']);
+  assert.deepEqual(restored.config.config.Env, [DEFAULT_PATH, 'BASE=cache-value', 'RESULT=cache-value']);
 });
 
 test('Native build cache imports a completed remote image and applies requested tags', async (t) => {
@@ -169,9 +173,9 @@ test('Dockerfile base environments ignore malformed entries and discard corrupt 
 test('Dockerfile rejects WORKDIR paths below image files and unsafe RUN mount sources', async (t) => {
   const { build } = await fixture(t);
   await assert.rejects(build({ dockerfileContent: 'FROM scratch\nCOPY Dockerfile /occupied\nWORKDIR /occupied/child\n' }),
-    /path traverses a non-directory/);
+    /lstat \/occupied\/child: not a directory/);
   await assert.rejects(build({ dockerfileContent: 'FROM scratch AS source\nCOPY Dockerfile /source\nFROM scratch\nRUN --mount=type=bind,from=source,source=../outside,target=/input true\n' }),
-    /RUN --mount source must be a safe path/);
+    /failed to compute cache key: "\/outside": not found/);
 });
 
 test('Dockerfile builds reject missing files, invalid ignore patterns and corrupt archives', async (t) => {
@@ -232,32 +236,47 @@ test('Dockerfile pulls resolve registry credentials from Docker config keys', as
 test('Dockerfile builds reject malformed assignments, paths, ownership and run commands', async (t) => {
   const { build } = await fixture(t);
   for (const [dockerfileContent, expected] of [
-    ['FROM scratch\nENV\n', /ENV requires a value/],
-    ['FROM scratch\nENV =broken\n', /Expected KEY=value form/],
-    ['FROM scratch\nLABEL only-key\n', /LABEL requires a value/],
-    ['FROM scratch\nRUN\n', /RUN requires a command/],
-    ['FROM scratch\nRUN --mount==value true\n', /empty option/],
-    ['FROM scratch\nRUN --mount=type=bind,target=relative true\n', /safe absolute path/],
-    ['FROM scratch\nRUN --mount=type=cache,source=/seed,target=/cache true\n', /cache mount source requires from/],
-    ['FROM scratch\nRUN --mount=type=secret,id=token,target=/token,required=true true\n', /Required build secret is unavailable/],
-    ['FROM scratch\nRUN --mount=type=ssh,id=default,required=true true\n', /Required SSH agent is unavailable/],
-    ['FROM scratch\nCOPY ../outside /outside\n', /escapes the build context/],
-    ['FROM scratch\nCOPY --chown=: value /value\n', /requires a user or group/],
-    ['FROM scratch\nCOPY --chown=999999999999999 value /value\n', /must exist in the image or be numeric IDs/],
-    ['FROM scratch\nWORKDIR ../../outside\n', /escapes the image root/],
+    ['FROM scratch\nENV\n', /line 2: ENV requires at least one argument/],
+    ['FROM scratch\nENV =broken\n', /line 2: ENV names can not be blank/],
+    ['FROM scratch\nLABEL only-key\n', /^DockerfileError: failed to parse Dockerfile: LABEL must have two arguments$/],
+    ['FROM scratch\nRUN --mount==value true\n', /unexpected key '' in '=value' \(did you mean id\?\)/],
+    ['FROM scratch\nRUN --mount=type=bind,source=one,target=/ true\n', /invalid mount target "\/"/],
+    ['FROM scratch\nRUN --mount=type=cache,source=/seed,target=/cache true\n', /failed to compute cache key: "\/seed": not found/],
+    ['FROM scratch\nRUN --mount=type=secret,id=token,target=/token,required=true true\n', /secret token: not found/],
+    ['FROM scratch\nRUN --mount=type=ssh,id=default,required=true true\n', /unset ssh forward key default/],
+    ['FROM scratch\nCOPY ../outside /outside\n', /COPY failed: forbidden path outside the build context: \.\.\/outside \(\)/],
+    ['FROM scratch\nCOPY --chown=: value /value\n', /can't find uid for user : no such user/],
+    ['FROM scratch\nCOPY --chown=999999999999999 value /value\n', /failed to copy files: lchown: invalid argument/],
     ['FROM scratch\nRUN echo hi\n', /RUN requires a Linux platform/],
   ]) {
     const platform = dockerfileContent.includes('RUN echo hi') ? 'windows/amd64' : undefined;
     await assert.rejects(build({ dockerfileContent, ...(platform ? { platform } : {}) }), expected, dockerfileContent);
   }
+  const image = await build({ dockerfileContent: 'FROM scratch\nWORKDIR ../../inside\n' });
+  assert.equal(image.config.config.WorkingDir, '/inside');
 });
 
-test('Dockerfile builds reject stage instructions before FROM and preserve comment instructions', async (t) => {
+test('The two builders treat owners of COPY differently', async (t) => {
+  const { context, archive, build } = await fixture(t);
+  await writeFile(join(context, 'value'), 'value');
+  execFileSync('tar', ['-cf', archive, '-C', context, '.']);
+  const copy = (owner, buildkit) => build({ buildkit, dockerfileContent: 'FROM scratch\nCOPY --chown=' + owner + ' value /file\n' });
+  for (const [owner, classic] of [
+    ['nobody', /unable to convert uid\/gid chown string to host mapping: can't find uid for user nobody: no such user: nobody/],
+    ['4294967296', /failed to copy files: lchown: invalid argument/],
+  ]) {
+    await assert.rejects(copy(owner, false), classic);
+    await assert.rejects(copy(owner, true), /failed to load cache key: invalid user index -1/);
+  }
+  assert.ok((await copy(':', true)).id);
+});
+
+test('Dockerfile builds reject stage instructions before FROM and unknown instructions', async (t) => {
   const { build } = await fixture(t);
   await assert.rejects(build({ dockerfileContent: 'ENV BEFORE_STAGE=value\nFROM scratch\n' }),
-    /must contain a FROM instruction/);
-  const image = await build({ dockerfileContent: 'FROM scratch\nCOMMENT build metadata\nENV AFTER_COMMENT=kept\n' });
-  assert.deepEqual(image.config.config.Env, ['AFTER_COMMENT=kept']);
+    /no build stage in current context/);
+  await assert.rejects(build({ dockerfileContent: 'FROM scratch\nCOMMENT build metadata\n' }),
+    /dockerfile parse error on line 2: unknown instruction: COMMENT/);
 });
 
 test('Native Dockerfile copy falls back for glob, link and missing stage sources', async (t) => {
@@ -274,10 +293,6 @@ test('Native Dockerfile copy falls back for glob, link and missing stage sources
 
   await assert.rejects(build({ dockerfileContent: 'FROM scratch\nCOPY --from=missing /value /value\n',
     nativeCache: { exportMode: 'max' } }), /pull access denied for missing, repository does not exist/);
-  for (const owner of ['nobody', '4294967296']) {
-    await assert.rejects(build({ dockerfileContent: 'FROM scratch\nCOPY --chown=' + owner + ' missing /file\n',
-      nativeCache: {} }), /COPY --chown user and group must exist/);
-  }
 });
 
 test('Build context indexing rejects oversized tar listings before extraction', async (t) => {
@@ -371,11 +386,12 @@ test('Dockerfile copies reject missing inputs and invalid destinations', async (
   await mkdir(join(context, 'tree'));
   await writeFile(join(context, 'tree', 'child'), 'child');
   execFileSync('tar', ['-cf', archive, '-C', context, '.']);
-  await assert.rejects(build({ dockerfileContent: 'FROM scratch\nCOPY missing /dest\n' }), /did not match any files/);
+  await assert.rejects(build({ dockerfileContent: 'FROM scratch\nCOPY missing /dest\n' }), /stat missing: file does not exist/);
   await assert.rejects(build({ dockerfileContent: 'FROM scratch\nCOPY value Dockerfile /dest\n' }),
-    /multiple sources requires a directory destination/);
-  await assert.rejects(build({ dockerfileContent: 'FROM scratch\nCOPY value /target\nCOPY tree /target\n' }),
-    /Cannot copy a directory over a non-directory destination/);
+    /When using COPY with more than one source file, the destination must be a directory and end with a \//);
+  const overFile = 'FROM scratch\nCOPY value /target\nCOPY tree /target\n';
+  await assert.rejects(build({ dockerfileContent: overFile }), /failed to create new directory: mkdir \/target: not a directory/);
+  await assert.rejects(build({ dockerfileContent: overFile, buildkit: true }), /cannot copy to non-directory: \/target/);
 });
 
 test('Dockerfile COPY resolves destination links and rejects unsafe parent paths', async (t) => {
@@ -392,7 +408,9 @@ test('Dockerfile COPY resolves destination links and rejects unsafe parent paths
   execFileSync('tar', ['-cf', archive, '-C', context, '.']);
 
   await assert.rejects(build({ dockerfileContent: 'FROM copy-path-base\nCOPY value /file/child\n' }),
-    /path traverses a non-directory image entry/);
+    /failed to copy files: lstat \/file\/child: not a directory/);
+  await assert.rejects(build({ dockerfileContent: 'FROM copy-path-base\nCOPY value /file/child\n', buildkit: true }),
+    /mkdir \/file: not a directory/);
   await assert.rejects(build({ dockerfileContent: 'FROM copy-path-base\nCOPY value /loop-0/child\n' }),
     /path contains too many symbolic links/);
 });
@@ -412,7 +430,7 @@ test('Dockerfile ADD --chown applies ownership to extracted files and symbolic l
   let image;
   process.getuid = () => 0;
   try {
-    image = await build({ dockerfileContent: `FROM scratch\nADD --chown=${uid}:${gid} payload.tar /out/\n` });
+    image = await build({ buildkit: true, dockerfileContent: `FROM scratch\nADD --chown=${uid}:${gid} payload.tar /out/\n` });
   } finally {
     process.getuid = originalGetuid;
   }
@@ -425,29 +443,14 @@ test('Dockerfile ADD --chown applies ownership to extracted files and symbolic l
   }
 });
 
-test('RUN rejects unsafe mount destinations while restoring its container root', async (t) => {
-  const { root, images, archive } = await fixture(t);
+test('RUN rejects unsafe mount destinations', async (t) => {
+  const { context, build } = await fixture(t);
   for (const [target, expected] of [
     ['/unsafe/../path', /Invalid build mount destination/],
     ['/', /cannot replace the root filesystem/],
-    ['/file/child', /traverses a non-directory/],
   ]) {
-    const rootfsPath = join(root, 'runner-' + Buffer.from(target).toString('hex'));
-    await mkdir(rootfsPath);
-    const containers = {
-      containers: { async get() {return { rootfsPath };} },
-      async create() {return { Id: 'runner' };},
-      async start() {},
-      async wait() {return { StatusCode: 0 };},
-      async logs() {return Buffer.alloc(0);},
-      async kill() {},
-      async remove() {},
-    };
-    await assert.rejects(buildImage(images, containers, defaultEngineConfig(), createReadStream(archive), {
-      dockerfile: 'Dockerfile', dockerfileContent: 'FROM scratch\nCOPY Dockerfile /file\nRUN true\n',
-      tags: [], quiet: true, buildArgs: {}, labels: {}, pull: false, noCache: true, forceRemoveIntermediateContainers: true,
-      runHostConfig: { Mounts: [{ Type: 'bind', Source: rootfsPath, Target: target }] }, onProgress() {},
-    }), expected, target);
+    await assert.rejects(build({ dockerfileContent: 'FROM scratch\nCOPY Dockerfile /file\nRUN true\n',
+      runHostConfig: { Mounts: [{ Type: 'bind', Source: context, Target: target }] } }), expected, target);
   }
 });
 
@@ -461,8 +464,7 @@ test('Dockerfile shell words, variable defaults and build context names preserve
   ].join('\n') + '\n',
     namedContexts: { 'invalid context@@': async () => {throw new Error('unmatched context must not load');} },
   });
-  assert.deepEqual(image.config.config.Labels, { expanded: 'fallback', quoted: 'hello world' });
-
+  assert.deepEqual(image.config.config.Labels, { expanded: 'fallback', quoted: 'hello\\ world' });
 });
 
 test('Dockerfile metadata instructions update image configuration', async (t) => {
@@ -479,7 +481,7 @@ test('Dockerfile metadata instructions update image configuration', async (t) =>
     'EXPOSE 8080/tcp',
     'VOLUME /data',
   ].join('\n') + '\n' });
-  assert.equal(image.config.config.Maintainer, 'build-team');
+  assert.equal(image.config.author, 'build-team');
   assert.equal(image.config.config.StopSignal, 'SIGTERM');
   assert.deepEqual(image.config.config.OnBuild, ['ENV RELEASE=stable']);
   assert.equal(image.config.config.Healthcheck.Test[0], 'NONE');
@@ -489,8 +491,8 @@ test('Dockerfile metadata instructions update image configuration', async (t) =>
   assert.deepEqual(image.config.config.ExposedPorts, { '8080/tcp': {} });
   assert.deepEqual(image.config.config.Volumes, { '/data': {} });
 
-  await assert.rejects(build({ dockerfileContent: 'FROM scratch\nSHELL []\n' }), /SHELL must provide an executable/);
-  await assert.rejects(build({ dockerfileContent: 'FROM scratch\nUNSUPPORTED value\n' }), /not supported/);
+  await assert.rejects(build({ dockerfileContent: 'FROM scratch\nSHELL []\n' }), /line 2: SHELL requires at least one argument/);
+  await assert.rejects(build({ dockerfileContent: 'FROM scratch\nUNSUPPORTED value\n' }), /^DockerfileError: dockerfile parse error on line 2: unknown instruction: UNSUPPORTED$/);
 });
 
 test('Native build exports retain maximum cache layers and track stage environment', async (t) => {
@@ -535,8 +537,8 @@ test('Build cache snapshot failures preserve tar stderr details', async (t) => {
   const previousPath = process.env.PATH;
   process.env.PATH = bin + (previousPath ? ':' + previousPath : '');
   try {
-    await assert.rejects(build({ dockerfileContent: 'FROM scratch\nENV SNAPSHOT=attempted\n', noCache: false }),
-      (error) => error.statusCode === 500 && /snapshot rejected by fixture/.test(error.message));
+    await assert.rejects(build({ dockerfileContent: 'FROM scratch\nCOPY Dockerfile /file\n', noCache: false }),
+      /snapshot rejected by fixture/);
   } finally {
     if (previousPath === undefined) {delete process.env.PATH;}
     else {process.env.PATH = previousPath;}
@@ -631,7 +633,7 @@ test('Dockerfile inspection follows directives, dependencies, mount metadata and
     + 'FROM base AS `\r\nfinal\r\n'
     + 'RUN --mount=type=bind,from=0,source=.,target=/source --mount=type=secret,id=token,required=true '
     + '--mount=type=ssh,id=agent echo ready\r\nCOPY --from=base /source /copy\r\n'
-    + 'RUN echo <<EOF <<-"TABS"\r\nfirst body\r\nEOF\r\n\tsecond body\r\n\tTABS\r\nCOMMENT ignored\r\n';
+    + 'RUN echo <<EOF <<-"TABS"\r\nfirst body\r\nEOF\r\n\tsecond body\r\n\tTABS\r\n';
   const targets = JSON.parse(dockerfileTargets(source)['result.json']);
   assert.deepEqual(targets.targets.map(({ name }) => name), ['base', 'final']);
   const outline = JSON.parse(dockerfileOutline(source, 'final', {})['result.json']);
@@ -639,8 +641,8 @@ test('Dockerfile inspection follows directives, dependencies, mount metadata and
   assert.deepEqual(outline.args.map(({ name }) => name), ['BASE', 'RELEASE']);
   assert.deepEqual(outline.secrets.map(({ name, required }) => [name, required]), [['token', true]]);
   assert.deepEqual(outline.ssh.map(({ name }) => name), ['agent']);
-  assert.throws(() => dockerfileTargets('# escape=/\nFROM scratch\n'), /escape parser directive/);
-  assert.throws(() => dockerfileTargets('FROM scratch\nRUN <<EOF\nmissing terminator\n'), /Unterminated Dockerfile heredoc/);
+  assert.throws(() => dockerfileTargets('# escape=/\nFROM scratch\n'), /invalid escape token '\/' does not match ` or \\/);
+  assert.throws(() => dockerfileTargets('FROM scratch\nRUN <<EOF\nmissing terminator\n'), /unterminated heredoc/);
 });
 
 test('Build glob patterns handle recursive paths, classes and escaping', () => {
@@ -659,8 +661,8 @@ test('Build glob patterns handle recursive paths, classes and escaping', () => {
 test('Dockerfile outline parses quoted mount values and secret aliases', () => {
   const source = [
     'FROM scratch AS base',
-    'RUN --mount=type=cache,id="cache,one",target=/cache,sharing=locked,mode=0755,uid=12,gid=34,rw true',
-    'RUN --mount=type=secret,source=secret\\,one,env=TOKEN,required=1,mode=0400,uid=7,gid=8 true',
+    'RUN --mount=type=cache,\\"id=cache,one\\",target=/cache,sharing=locked,mode=0755,uid=12,gid=34,rw true',
+    'RUN --mount=type=secret,\\"source=secret,one\\",env=TOKEN,required=1,mode=0400,uid=7,gid=8 true',
     'RUN --mount=type=secret,id=default-secret,required=false true',
     'RUN --mount=type=ssh,target=/run/agent,id=agent,required=0 true',
   ].join('\n');
@@ -673,29 +675,33 @@ test('Dockerfile outline parses quoted mount values and secret aliases', () => {
 
 test('Dockerfile outline rejects malformed RUN mount quoting and option combinations', () => {
   for (const [mount, expected] of [
-    ['type=secret,id="unterminated', /unterminated quoted value/],
-    ['type=bind,target=/input,from=', /from must not be empty/],
-    ['type=bind,source=/seed', /requires target=/],
-    ['type=bind,source=one,src=two,target=/input', /repeats source/],
-    ['type=bind,target=/input,ro,rw', /cannot combine read-only and read-write/],
-    ['type=secret,id=token,required=maybe', /required must be true or false/],
-    ['type=cache,target=/cache,uid=4294967296', /unsigned 32-bit integer/],
+    ['type=bind,source=/seed', /invalid mount target "\/"/],
+    ['type=secret,id=token,required=maybe', /invalid value for required: maybe/],
+    ['type=cache,target=/cache,uid=4294967296', /invalid value 4294967296 for uid/],
+    ['type=tmpfs,target=/x,other', /invalid field 'other' must be a key=value pair/],
   ]) {
     assert.throws(() => dockerfileOutline('FROM scratch\nRUN --mount=' + mount + ' true\n', undefined, {}), expected, mount);
   }
+  // Docker accepts these.
+  for (const mount of ['type=secret,id="unterminated', 'type=bind,target=/input,from=', 'type=bind,source=one,src=two,target=/input',
+    'type=bind,target=/input,ro,rw']) {
+    assert.doesNotThrow(() => dockerfileOutline('FROM scratch\nRUN --mount=' + mount + ' true\n', undefined, {}), mount);
+  }
 });
 
-test('COPY --parents reports a source that does not match its pivot', async (t) => {
+test('COPY --parents accepts a pattern that matches nothing and reports a missing file', async (t) => {
   const { context, archive, build } = await fixture(t);
   await mkdir(join(context, 'tree', 'nested'), { recursive: true });
   await writeFile(join(context, 'tree', 'nested', 'value'), 'value');
   execFileSync('tar', ['-cf', archive, '-C', context, '.']);
-  await assert.rejects(build({ dockerfileContent: 'FROM scratch\nCOPY --parents tree/./missing*/value /out/\n' }),
-    /did not match any files|does not match its source path/);
+  const parents = (source) => build({ buildkit: true, dockerfileContent: 'FROM scratch\nCOPY --parents ' + source + ' /out/\n' });
+  assert.ok((await parents('tree/./missing*/value')).id);
+  await assert.rejects(parents('tree/./missing/value'), /failed to compute cache key: "\/tree\/missing\/value": not found/);
 });
 
 test('Dockerfile outline separates recognized RUN options from command arguments', () => {
-  assert.doesNotThrow(() => dockerfileOutline('FROM scratch\nRUN --network=host --custom=value echo ready\n', undefined, {}));
+  assert.doesNotThrow(() => dockerfileOutline('FROM scratch\nRUN --network=host echo --custom=value ready\n', undefined, {}));
+  assert.throws(() => dockerfileOutline('FROM scratch\nRUN --network=host --custom=value echo\n', undefined, {}), /unknown flag: --custom/);
   assert.throws(() => dockerfileOutline('FROM scratch\nRUN --mount=type=bind,target=/input,source=/bad\u0000path echo\n', undefined, {}),
     /invalid character/);
 });
@@ -748,10 +754,10 @@ test('Dockerfile COPY parents preserve paths after the pivot and LABEL accepts l
   assert.deepEqual(image.config.config.Labels, { description: 'human readable label' });
 });
 
-test('COPY heredocs reject delimiters that do not name a source', async (t) => {
+test('COPY rejects a heredoc as its destination', async (t) => {
   const { build } = await fixture(t);
   await assert.rejects(build({ dockerfileContent: 'FROM scratch\nCOPY Dockerfile Dockerfile Dockerfile <<EOF\nbody\nEOF\n' }),
-    /COPY heredoc sources do not match their delimiters/);
+    /line 2: COPY cannot accept a heredoc as a destination/);
 });
 
 test('COPY heredocs create files from spaced delimiters', async (t) => {
@@ -799,19 +805,36 @@ test('Dockerfile build parsing rejects malformed checksums and unsafe source pat
   await writeFile(join(context, 'value'), 'value');
   execFileSync('tar', ['-cf', archive, '-C', context, '.']);
   await assert.rejects(build({ dockerfileContent: 'FROM scratch\nCOPY <<EOF value /output\nbody\nEOF\n' }),
-    /multiple sources requires a directory destination/);
+    /more than one source file, the destination must be a directory/);
   await assert.rejects(build({ dockerfileContent: 'FROM scratch\nADD --checksum=' + 'a'.repeat(64) + ' value /output\n' }),
-    /ADD --checksum requires a sha256 digest/);
+    /checksum requires HTTP\(S\) or Git sources/);
   await assert.rejects(build({ dockerfileContent: 'FROM scratch\nRUN --mount=type=bind,source=../escape,target=/input true\n' }),
-    /escapes the build context/);
+    /failed to compute cache key: "\/escape": not found/);
   await assert.rejects(build({ dockerfileContent: 'FROM scratch\nADD --checksum=sha256:' + '0'.repeat(64) + ' value /output\n' }),
-    /requires a single HTTP source/);
+    /checksum requires HTTP\(S\) or Git sources/);
 });
 
 test('Dockerfile command parsing rejects malformed JSON arrays and quoted values', async (t) => {
   const { build } = await fixture(t);
-  await assert.rejects(build({ dockerfileContent: 'FROM scratch\nCMD [unterminated]\n' }), /Expected a valid JSON array/);
-  await assert.rejects(build({ dockerfileContent: 'FROM scratch\nCMD [1]\n' }), /Expected a JSON array of strings/);
-  await assert.rejects(build({ dockerfileContent: 'FROM scratch\nENV VALUE="unfinished\n' }), /Unterminated quoted value/);
+  // Text that is no JSON array is a shell command.
+  const image = await build({ dockerfileContent: 'FROM scratch\nCMD [unterminated]\n' });
+  assert.deepEqual(image.config.config.Cmd, ['/bin/sh', '-c', '[unterminated]']);
+  await assert.rejects(build({ dockerfileContent: 'FROM scratch\nCMD [1]\n' }), /when using JSON array syntax, arrays must be comprised of strings only/);
+  await assert.rejects(build({ dockerfileContent: 'FROM scratch\nENV VALUE="unfinished\n' }), /unexpected end of statement while looking for matching double-quote/);
 });
 
+test('Build contexts keep unusual file names and refuse names that leave the context', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'docker-ts-context-names-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const source = join(root, 'source');
+  await mkdir(source);
+  const names = ['unit\\x2dname.slice', 'new\nline', 'back\\..\\slash', 'é'];
+  for (const name of names) {await writeFile(join(source, name), name);}
+  await writeFile(join(root, 'outside'), 'outside');
+  const archive = join(root, 'context.tar');
+  execFileSync('tar', ['--create', '--file=' + archive, '--directory=' + source, '.']);
+  await extractBuildContext(archive, join(root, 'extracted'));
+  assert.deepEqual((await readdir(join(root, 'extracted'))).sort(), [...names].sort());
+  execFileSync('tar', ['--create', '--absolute-names', '--file=' + archive, '--directory=' + source, '../outside']);
+  await assert.rejects(extractBuildContext(archive, join(root, 'refused')), { statusCode: 400, message: 'Build context contains an unsafe path: ../outside' });
+});

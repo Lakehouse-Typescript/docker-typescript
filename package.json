@@ -2,11 +2,17 @@
   "name": "docker-typescript",
   "version": "0.2.0",
   "description": "A TypeScript implementation of the Docker Engine API and container runtime control plane.",
+  "keywords": [
+    "docker",
+    "containers",
+    "container-runtime",
+    "typescript"
+  ],
   "repository": {
     "type": "git",
     "url": "git+https://github.com/Lakehouse-Typescript/docker-typescript.git"
   },
-  "homepage": "https://github.com/Lakehouse-Typescript/docker-typescript#readme",
+  "homepage": "https://github.com/Lakehouse-Typescript/docker-typescript",
   "bugs": {
     "url": "https://github.com/Lakehouse-Typescript/docker-typescript/issues"
   },
@@ -17,6 +23,7 @@
   },
   "files": [
     "dist",
+    "!dist/**/*.map",
     "spec",
     "docs",
     "README.md",
@@ -50,8 +57,9 @@
   "scripts": {
     "lint": "npm run lint:errors",
     "lint:errors": "node scripts/check-error-contracts.mjs",
-    "prepack": "npm run build",
-    "build": "tsc -p tsconfig.json && node scripts/copy-assets.mjs",
+    "prepack": "npm run build -- --sourceMap false --declarationMap false",
+    "build": "tsc -p tsconfig.json",
+    "postbuild": "node scripts/copy-assets.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "start": "node dist/cli.js",
     "test": "npm run build && node --test",
@@ -77,7 +85,7 @@
     "gcp-metadata": ">=9.3.0",
     "google-auth-library": ">=11.4.1",
     "re2-wasm": ">=1.0.2",
-    "selfsigned": ">=5.5.0",
+    "reflect-metadata": ">=0.2.2",
     "yaml": ">=2.9.1"
   }
 }

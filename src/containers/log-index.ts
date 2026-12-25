@@ -24,17 +24,7 @@ export async function readLogFormat(path: string): Promise<'json-file' | 'local'
   } finally {await handle.close();}
 }
 
-/** Reads the format of a log, or its index when it has none. */
-export async function readLogLayout(path: string, start = 0): Promise<Readonly<{ format: 'json-file' | 'local' } | { index: ContainerLogIndex; format?: undefined }>> {
-  const format = await readLogFormat(path);
-  if (format) {return { format };}
-  const index = await readLogIndex(path, start);
-  // A starting container writes the format between these reads. Its length must not become a position in the log.
-  const added = index.cursor > start ? await readLogFormat(path) : undefined;
-  return added ? { format: added } : { index };
-}
-
-export async function readLogIndex(path: string, start = 0): Promise<ContainerLogIndex> {
+export async function readLogIndex(path: string, start = 0, limit = Infinity): Promise<ContainerLogIndex> {
   let handle;
   try {handle = await open(path, 'r');}
   catch (error) {
@@ -43,7 +33,7 @@ export async function readLogIndex(path: string, start = 0): Promise<ContainerLo
   }
   let content: Buffer;
   try {
-    const end = (await handle.stat()).size;
+    const end = Math.min(limit, (await handle.stat()).size);
     const chunks: Buffer[] = [];
     const buffer = Buffer.allocUnsafe(32 * 1024);
     let offset = start;

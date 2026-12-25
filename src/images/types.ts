@@ -82,7 +82,10 @@ export type StoredImage = Readonly<{
   repoDigests: readonly string[];
   manifest: OciManifest;
   config: OciImageConfiguration;
+  /** The size of the image as it is stored and sent, with its configuration and manifest. */
   size: number;
+  /** The size of each layer without compression. */
+  layerSizes?: readonly number[];
   lastTagTime: string | null;
 }>;
 

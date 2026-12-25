@@ -56,7 +56,7 @@ test('BuildKit file sync reports duplicate entries and unexpected file data', { 
   await assert.rejects(receiveBuildkitFiles(missing.connection, 'context', missing.root), /Invalid build context file response/);
   const unsafe = await fixture(t, [{ stat: { path: '../escape', mode: 0o644 } }]);
   await assert.rejects(receiveBuildkitFiles(unsafe.connection, 'context', unsafe.root), /Invalid build context path/);
-  const unsupported = await fixture(t, [{ stat: { path: 'pipe', mode: 0x02000000 } }]);
+  const unsupported = await fixture(t, [{ stat: { path: 'device', mode: 0x04000000 } }]);
   await assert.rejects(receiveBuildkitFiles(unsupported.connection, 'context', unsupported.root), /Unsupported build context file type/);
 });
 

@@ -54,7 +54,6 @@ test('Build contexts handle uploaded archives, HTTP archives and Dockerfile URLs
     const context = await control.frontendContext('session', { context: url }, directory, signal);
     assert.ok((await readFile(join(context.root, index === 3 ? 'context' : 'Dockerfile'), 'utf8')).startsWith('FROM scratch'));
     assert.equal(context.filename, index === 3 ? 'context' : undefined);
-    assert.ok((await readFile(context.archive)).length > 0);
   }
   for (const value of ['', 'local:context', 'file:///tmp/context']) {
     assert.equal(await control.frontendContext('session', { context: value }, root, signal), undefined);

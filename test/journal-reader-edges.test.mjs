@@ -24,9 +24,9 @@ test('Journal reads filter priorities and time ranges', async (t) => {
   const path = await command(t, 'process.stdout.write(' + JSON.stringify(entries.map(JSON.stringify).join('\n') + '\n') + ');');
   const logs = [];
   for await (const entry of readJournalLogs({ id: 'abc' }, { tail: Infinity, follow: false, since: 1500, until: 3000 }, path)) {
-    logs.push([entry.stream, entry.time, entry.sequence, entry.content.toString()]);
+    logs.push([entry.stream, entry.time, entry.content.toString()]);
   }
-  assert.deepEqual(logs, [[2, 2000, 0, 'hi\n']]);
+  assert.deepEqual(logs, [[2, 2000, 'hi\n']]);
   assert.equal(decodeJournalEntry(JSON.stringify({ MESSAGE: null, PRIORITY: '6' })), undefined);
   assert.throws(() => decodeJournalEntry('[]'), { statusCode: 502 });
   assert.throws(() => decodeJournalEntry(JSON.stringify({ MESSAGE: 'x', PRIORITY: '6', __REALTIME_TIMESTAMP: 'bad' })), { statusCode: 502 });
@@ -60,4 +60,23 @@ test('Journal reader reports command failures and stops on cancellation', { time
   assert.equal((await logs.next()).value.content.toString(), 'live\n');
   stop.abort();
   assert.equal((await logs.next()).done, true);
+});
+
+test('The journal is read up to the last entry that it was sent', { timeout: 10_000 }, async (t) => {
+  const entry = (epoch, ordinal, MESSAGE) => JSON.stringify({ MESSAGE, PRIORITY: '6', __REALTIME_TIMESTAMP: '1000000',
+    CONTAINER_LOG_EPOCH: epoch, CONTAINER_LOG_ORDINAL: String(ordinal) }) + '\n';
+  const stored = entry('first run', 7, 'before') + entry('this run', 1, 'one');
+  // The journal stores the second entry later, and goes on.
+  const path = await command(t, 'process.stdout.write(' + JSON.stringify(stored) + ');\n'
+    + 'if (process.argv.includes("--follow")) {setTimeout(() => {process.stdout.write(' + JSON.stringify(entry('this run', 2, 'two') + entry('this run', 3, 'three')) + ');}, 100); setInterval(() => {}, 1000);}');
+  const read = async (ordinal) => {
+    const logs = [];
+    const last = { time: 0, journal: { epoch: 'this run', ordinal } };
+    for await (const { content } of readJournalLogs({ id: 'abc' }, { tail: Infinity, follow: false, last }, path)) {logs.push(content.toString());}
+    return logs.join('');
+  };
+  assert.equal(await read(1), 'before\none\n');
+  assert.equal(await read(2), 'before\none\ntwo\n');
+  assert.equal(await read(0), 'before\none\n', 'the container has printed nothing yet, so nothing is waited for');
+  assert.equal(await read(9), 'before\none\ntwo\nthree\n', 'an entry that the journal has dropped is not waited for without end');
 });

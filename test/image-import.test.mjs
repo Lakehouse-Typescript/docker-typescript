@@ -1,14 +1,14 @@
 import assert from 'node:assert/strict';
-import childProcess from 'node:child_process';
 import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
-import { chmod, mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, mkdir, readdir, rm, writeFile } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { Readable } from 'node:stream';
 import test from 'node:test';
 import { gzipSync } from 'node:zlib';
+import { prepareContainerRootfs } from '../dist/containers/rootfs.js';
 import { importImage } from '../dist/images/import.js';
 import { ImageStore } from '../dist/images/store.js';
 
@@ -143,22 +143,20 @@ test('Image import reports failures while opening an uncompressed layer archive'
   }
 });
 
-test('Image import honors cancellation after tar validation completes', async (t) => {
+test('Image import honors cancellation while it checks the archive', async (t) => {
   const { store, tar } = await fixture(t);
   const controller = new AbortController();
-  const originalSpawn = childProcess.spawn;
-  childProcess.spawn = (command, ...args) => {
-    const child = originalSpawn(command, ...args);
-    if (command === 'tar' && Array.isArray(args[0]) && args[0][0] === '--list') {
-      child.once('close', () => controller.abort(new Error('cancel archive validation')));
-    }
-    return child;
+  const originalCreateReadStream = fs.createReadStream;
+  fs.createReadStream = (path, ...args) => {
+    const stream = originalCreateReadStream(path, ...args);
+    if (String(path).endsWith('/layer.tar')) {stream.once('end', () => controller.abort(new Error('cancel archive validation')));}
+    return stream;
   };
   syncBuiltinESMExports();
   try {
     await assert.rejects(importImage(store, { source: Readable.from([tar]), signal: controller.signal }), /cancel archive validation/);
   } finally {
-    childProcess.spawn = originalSpawn;
+    fs.createReadStream = originalCreateReadStream;
     syncBuiltinESMExports();
   }
 });
@@ -217,22 +215,36 @@ test('Image import handles legacy compress archives, cancellation and remote bod
   }
 });
 
-test('Image import rejects a tar listing that exceeds its entry limit', async (t) => {
-  const { root, store, tar: archive } = await fixture(t);
-  const bin = join(root, 'oversized-list-bin');
-  await mkdir(bin);
-  const tar = join(bin, 'tar');
-  await writeFile(tar, '#!/bin/sh\nif [ "$1" = "--list" ]; then head -c 134217729 /dev/zero; exit 0; fi\nexec /usr/bin/tar "$@"\n');
-  await chmod(tar, 0o755);
-  const previousPath = process.env.PATH;
-  process.env.PATH = bin + (previousPath ? ':' + previousPath : '');
-  try {
-    await assert.rejects(importImage(store, { source: Readable.from([archive]) }), {
-      statusCode: 413,
-      message: 'Image import archive contains too many entries',
-    });
-  } finally {
-    if (previousPath === undefined) {delete process.env.PATH;}
-    else {process.env.PATH = previousPath;}
-  }
+test('Image import limits the total length of the file names', async (t) => {
+  const { store } = await fixture(t);
+  const header = (name, type, size) => {
+    const block = Buffer.alloc(512);
+    block.write(name);
+    block.write('0000644\0' + '0000000\0'.repeat(2) + size.toString(8).padStart(11, '0') + '\0' + '00000000000\0' + ' '.repeat(8) + type, 100);
+    block.write('ustar\0' + '00', 257);
+    block.write(block.reduce((sum, value) => sum + value, 0).toString(8).padStart(6, '0') + '\0 ', 148);
+    return block;
+  };
+  const length = 15 * 1024 * 1024;
+  const entry = Buffer.concat([header('././@LongLink', 'L', length), Buffer.alloc(length, 'n'), header('n', '0', 0)]);
+  const source = Readable.from([gzipSync(Buffer.concat([...Array(9).fill(entry), Buffer.alloc(1024)]), { level: 1 })]);
+  await assert.rejects(importImage(store, { source }), { statusCode: 413, message: 'Image import archive contains too many entries' });
+});
+
+test('Image import accepts every file name and an empty source, and explains what failed', async (t) => {
+  const { root, store } = await fixture(t);
+  const source = join(root, 'names');
+  await mkdir(source);
+  const names = ['system-systemd\\x2dcryptsetup.slice', 'new\nline', 'é'];
+  for (const name of names) {await writeFile(join(source, name), name);}
+  const absolute = execFileSync('tar', ['--absolute-names', '--transform', 's,^names,/top,', '-cf', '-', '-C', root, 'names'], { stdio: ['ignore', 'pipe', 'ignore'] });
+  const image = await importImage(store, { source: Readable.from([absolute]) });
+  const target = join(root, 'unpacked');
+  await prepareContainerRootfs(store, image, target);
+  assert.deepEqual((await readdir(join(target, 'top'))).sort(), [...names].sort());
+  const empty = await importImage(store, { source: Readable.from([]) });
+  assert.deepEqual([empty.manifest.layers.length, empty.manifest.layers[0].size], [1, 1024]);
+  await assert.rejects(importImage(store, { source: Readable.from([Buffer.alloc(4096, 'x')]) }), { statusCode: 400, message: /not a valid tar archive/ });
+  t.mock.method(globalThis, 'fetch', async () => {throw new TypeError('fetch failed', { cause: new Error('connect ECONNREFUSED 192.0.2.1:80') });});
+  await assert.rejects(importImage(store, { source: 'http://192.0.2.1/image.tar' }), { statusCode: 500, message: /request failed: connect ECONNREFUSED/ });
 });

@@ -38,7 +38,7 @@ test('Legacy links validate targets, populate hosts and follow container removal
   const targetRecord = await store.get(target.Id);
   const hostsPath = join(record.rootfsPath, 'etc', 'hosts');
   const hosts = await readFile(hostsPath, 'utf8');
-  assert.ok(hosts.includes(targetRecord.network.ipAddress + ' db database-host database'));
+  assert.ok(hosts.includes(targetRecord.network.ipAddress + '\tdb database-host database'));
   assert.deepEqual((await engine.inspect(linked.Id)).HostConfig.Links, ['/database:/application/db', '/other:/application/other']);
   await assert.rejects(engine.start(linked.Id), { statusCode: 500 });
   await store.update(target.Id, (current) => ({ ...current, state: { ...current.state, status: 'running', running: true, pid: 123 } }));

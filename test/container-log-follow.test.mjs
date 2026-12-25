@@ -7,7 +7,7 @@ import { ContainerEngine } from '../dist/containers/engine.js';
 
 function engineFor(container, runtime) {
   return Object.assign(Object.create(ContainerEngine.prototype), {
-    containers: { get: async () => container }, runtime,
+    containers: { get: async () => container }, runtime, logReaders: new Map(),
   });
 }
 
@@ -57,7 +57,8 @@ test('Plugin log streams filter output, assemble partial lines and propagate fai
   const engine = engineFor(container, runtime);
   const chunks = [];
   for await (const chunk of engine.streamLogs('test', new URLSearchParams('stdout=1'), new AbortController().signal)) {chunks.push(chunk);}
-  assert.deepEqual(chunks.map((chunk) => chunk.subarray(8).toString()), ['partial\n', 'last']);
+  const header = (length) => '\x01\0\0\0\0\0\0' + String.fromCharCode(length);
+  assert.equal(Buffer.concat(chunks).toString(), header(8) + 'partial\n' + header(4) + 'last');
   runtime.readPluginLogs = async function* () {throw new Error('driver failed');};
   await assert.rejects(async () => {
     for await (const chunk of engine.streamLogs('test', new URLSearchParams('stdout=1'), new AbortController().signal)) {void chunk;}

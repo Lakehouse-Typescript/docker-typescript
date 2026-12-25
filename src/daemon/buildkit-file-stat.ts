@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { lstat, readlink, readdir } from 'node:fs/promises';
 import { basename, join, relative, sep } from 'node:path';
-import { globRegex } from '../images/build.js';
+import { globRegex } from '../images/path-patterns.js';
 import { readOwnership, rootlessOwnership } from '../images/root-ownership.js';
 
 const readAttributes = `

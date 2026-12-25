@@ -65,7 +65,7 @@ test('Exec validates configuration and resolves image users and environment', as
   }
   const { Id } = await manager.create(container, { Cmd: ['echo', 'hello'], Env: ['A=exec', 'UNSET', '=ignored'], AttachStdout: true });
   const spec = JSON.parse(await readFile(join(root, 'exec', 'process', Id + '.json'), 'utf8'));
-  assert.deepEqual(spec.user, { uid: 123, gid: 789, additionalGids: [] });
+  assert.deepEqual(spec.user, { uid: 123, gid: 789, additionalGids: [789] });
   assert.deepEqual(spec.env, ['PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin', 'HOSTNAME=container', 'A=exec']);
   assert.equal(spec.cwd, '/app');
   assert.deepEqual((await manager.inspect(Id)).ProcessConfig.arguments, ['hello']);

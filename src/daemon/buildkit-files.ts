@@ -1,7 +1,9 @@
+import { execFile } from 'node:child_process';
 import { chmod, link, lstat, lutimes, mkdir, open, readdir, readlink, symlink, utimes, type FileHandle } from 'node:fs/promises';
 import { createReadStream } from 'node:fs';
 import { dirname, join, posix } from 'node:path';
-import type { ClientHttp2Session, ClientHttp2Stream, OutgoingHttpHeaders } from 'node:http2';
+import { promisify } from 'node:util';
+import type { ClientHttp2Session, ClientHttp2Stream, IncomingHttpHeaders, OutgoingHttpHeaders } from 'node:http2';
 import { bytesCodec, filePacketCodec, grpcFrame, grpcMessages } from './buildkit-codec.js';
 import { rootlessOwnership, type Ownership } from '../images/root-ownership.js';
 
@@ -17,9 +19,7 @@ export async function sendBuildkitFiles(connection: ClientHttp2Session, root: st
   const abort = (): void => {stream.destroy(new Error('Build output transfer cancelled'));};
   if (signal?.aborted) {abort();}
   else {signal?.addEventListener('abort', abort, { once: true });}
-  let status: string | undefined;
-  stream.on('response', (headers) => {status = String(headers['grpc-status'] ?? '');});
-  stream.on('trailers', (headers) => {status = String(headers['grpc-status'] ?? '');});
+  const outcome = trackOutcome(stream);
   const files = new Map<number, string>();
   const hardlinks = new Map<string, string>();
   let index = 0;
@@ -75,7 +75,7 @@ export async function sendBuildkitFiles(connection: ClientHttp2Session, root: st
         stream.end();
       }
     }
-    if (!finished || (status && status !== '0')) {throw new Error('Build output transfer did not complete' + (status ? ' (gRPC ' + status + ')' : ''));}
+    if (!finished || outcome.failed()) {throw outcome.error('Build output transfer did not complete');}
   } finally {
     signal?.removeEventListener('abort', abort);
     stream.close();
@@ -90,9 +90,7 @@ export async function sendBuildkitBytes(connection: ClientHttp2Session, source: 
   const abort = (): void => {stream.destroy(new Error('Build output transfer cancelled'));};
   if (signal?.aborted) {abort();}
   else {signal?.addEventListener('abort', abort, { once: true });}
-  let status: string | undefined;
-  stream.on('response', (headers) => {status = String(headers['grpc-status'] ?? '');});
-  stream.on('trailers', (headers) => {status = String(headers['grpc-status'] ?? '');});
+  const outcome = trackOutcome(stream);
   try {
     for await (const chunk of source) {
       const data = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
@@ -103,7 +101,7 @@ export async function sendBuildkitBytes(connection: ClientHttp2Session, source: 
     }
     stream.end();
     for await (const _message of grpcMessages(stream)) { /* The client acknowledges by closing the stream. */ }
-    if (status !== '0') {throw new Error('Build output transfer failed' + (status ? ' (gRPC ' + status + ')' : ''));}
+    if (!outcome.succeeded()) {throw outcome.error('Build output transfer failed');}
   } finally {
     signal?.removeEventListener('abort', abort);
     stream.close();
@@ -117,7 +115,7 @@ export async function receiveBuildkitFiles(
   followPaths: readonly string[] = [],
   signal?: AbortSignal,
   patterns?: Readonly<{ include?: readonly string[]; exclude?: readonly string[] }>,
-): Promise<void> {
+): Promise<number> {
   await mkdir(destination, { recursive: true });
   const headers: OutgoingHttpHeaders = {
     ':method': 'POST', ':path': '/moby.filesync.v1.FileSync/DiffCopy',
@@ -137,13 +135,14 @@ export async function receiveBuildkitFiles(
   const files = new Map<number, { path: string; mode: number; time?: number; handle?: FileHandle }>();
   const directories: Array<{ path: string; mode: number; time?: number }> = [];
   const names = new Set<string>();
+  // Directories that were made here. No other path can be below them, so they need no second check.
+  const made = new Set<string>();
+  let received = 0;
   const hardlinks: Array<{ path: string; target: string }> = [];
   let index = 0;
   let endedStats = false;
   let sentFin = false;
-  let status: string | undefined;
-  stream.on('response', (response) => {status = String(response['grpc-status'] ?? '');});
-  stream.on('trailers', (trailers) => {status = String(trailers['grpc-status'] ?? '');});
+  const outcome = trackOutcome(stream);
   try {
     for await (const message of grpcMessages(stream)) {
       const packet = filePacketCodec.requestDeserialize(message) as Packet;
@@ -152,7 +151,7 @@ export async function receiveBuildkitFiles(
         if (!packet.stat) {endedStats = true;}
         else {
           const stat = packet.stat;
-          const path = await safeBuildPath(destination, stat.path ?? '');
+          const path = await safeBuildPath(destination, stat.path ?? '', made);
           if (names.has(path)) {throw new Error('Duplicate build context path');}
           names.add(path);
           const mode = stat.mode ?? 0;
@@ -162,6 +161,7 @@ export async function receiveBuildkitFiles(
           const id = index++;
           if (mode & 0x80000000) {
             await mkdir(path);
+            made.add(path);
             directories.push({ path, mode: permissions, ...(time === undefined ? {} : { time }) });
           }
           else if (mode & 0x08000000) {
@@ -169,6 +169,10 @@ export async function receiveBuildkitFiles(
             if (time !== undefined) {await lutimes(path, time, time);}
           }
           else if (stat.linkname) {hardlinks.push({ path, target: await safeBuildPath(destination, stat.linkname) });}
+          else if (mode & 0x02000000) {
+            await promisify(execFile)('mkfifo', ['--mode=' + (mode & 0o777).toString(8), '--', path]);
+            if (time !== undefined) {await utimes(path, time, time);}
+          }
           else if ((mode & 0x07280000) === 0) {
             files.set(id, { path, mode: permissions, ...(time === undefined ? {} : { time }) });
             sendPacket(stream, { type: 1, id });
@@ -178,6 +182,7 @@ export async function receiveBuildkitFiles(
         const file = files.get(packet.id ?? 0);
         if (!file) {throw new Error('Invalid build context file response');}
         if (packet.data?.length) {
+          received += packet.data.length;
           file.handle ??= await open(file.path, 'wx', file.mode);
           await file.handle.writeFile(packet.data);
         } else {
@@ -201,26 +206,45 @@ export async function receiveBuildkitFiles(
         sentFin = true;
       }
     }
-    if (!sentFin || (status && status !== '0')) {throw new Error('Build context transfer did not complete' + (status ? ' (gRPC ' + status + ')' : ''));}
+    if (!sentFin || outcome.failed()) {throw outcome.error('Build context transfer did not complete');}
   } finally {
     signal?.removeEventListener('abort', abort);
     stream.close();
     for (const file of files.values()) {await file.handle?.close().catch(() => undefined);}
   }
+  return received;
+}
+
+/** Notes how the client ended a call, and why. */
+function trackOutcome(stream: ClientHttp2Stream): Readonly<{ failed: () => boolean; succeeded: () => boolean; error: (fallback: string) => Error }> {
+  let status = '';
+  let message = '';
+  const read = (headers: IncomingHttpHeaders): void => {
+    status = String(headers['grpc-status'] ?? '');
+    message = String(headers['grpc-message'] ?? '');
+    try {message = decodeURIComponent(message);} catch { /* It was not encoded. */ }
+  };
+  stream.on('response', read);
+  stream.on('trailers', read);
+  return {
+    failed: () => status !== '' && status !== '0',
+    succeeded: () => status === '0',
+    error: (fallback) => new Error(message || fallback + (status ? ' (gRPC ' + status + ')' : '')),
+  };
 }
 
 function sendPacket(stream: ClientHttp2Stream, packet: Packet): void {
   stream.write(grpcFrame(filePacketCodec.requestSerialize(packet)));
 }
 
-async function safeBuildPath(root: string, name: string): Promise<string> {
-  if (!name || name.includes('\\') || name.includes('\0') || posix.isAbsolute(name)
+async function safeBuildPath(root: string, name: string, made?: ReadonlySet<string>): Promise<string> {
+  if (!name || name.includes('\0') || posix.isAbsolute(name)
     || name.split('/').some((part) => part === '..' || part === '.' || part === '')) {
     throw new Error('Invalid build context path');
   }
   const path = join(root, name);
   const parent = dirname(name);
-  if (parent !== '.') {
+  if (parent !== '.' && !made?.has(join(root, parent))) {
     let current = root;
     for (const part of parent.split('/')) {
       current = join(current, part);

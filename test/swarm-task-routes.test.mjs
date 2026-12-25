@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { defaultEngineConfig } from '../dist/daemon/config.js';
-import { refreshAssignedSwarmTask, removeStaleAssignedSwarmTasks, startAssignedSwarmTask, stopAssignedSwarmTask } from '../dist/daemon/routes.js';
+import { importAssignedNetworks, refreshAssignedSwarmTask, removeStaleAssignedSwarmTasks, startAssignedSwarmTask, stopAssignedSwarmTask } from '../dist/daemon/swarm-tasks.js';
 import { EngineEventBus } from '../dist/engine/events.js';
 import { ImageEngineError } from '../dist/images/errors.js';
 import { SwarmEngine } from '../dist/swarm/engine.js';
@@ -220,18 +220,20 @@ test('Swarm task recovery, refresh and cleanup handle stopped containers', async
   };
   const report = async (id, status) => reports.push([id, status]);
   const envelope = { task: { ID: 'keep', Spec: {} }, service: { Spec: { Mode: { ReplicatedJob: {} } } }, resources: [] };
-  await refreshAssignedSwarmTask(envelope, 'keep-container', swarm, containers, plugins, report);
+  await refreshAssignedSwarmTask(envelope, 'keep-container', containers, plugins, report);
   assert.equal(reports[0][1].state, 'complete');
   await refreshAssignedSwarmTask({ ...envelope, task: { ID: 'plugin', ServiceID: 'service', Spec: { Runtime: 'plugin' } } },
-    undefined, swarm, containers, plugins, report);
+    undefined, containers, plugins, report);
   assert.equal(reports[1][1].state, 'failed');
   containers.inspect = async () => {throw new ImageEngineError(404, 'missing');};
-  await refreshAssignedSwarmTask(envelope, 'keep-container', swarm, containers, plugins, report);
-  assert.match(reports[2][1].message, /no longer available/);
-  await removeStaleAssignedSwarmTasks(['keep'], swarm, containers, plugins);
+  await refreshAssignedSwarmTask(envelope, 'keep-container', containers, plugins, report);
+  assert.deepEqual([reports[2][1].state, reports[2][1].error], ['failed', 'No such container: keep-container']);
+  assert.deepEqual(await removeStaleAssignedSwarmTasks(['keep'], swarm, containers, plugins), ['old']);
   assert.deepEqual(calls.slice(-4), [['release', 'old'], ['stop', 'old-container'], ['remove', 'old-container'], ['stale', ['keep']]]);
   await stopAssignedSwarmTask('keep', 'keep-container', containers, plugins);
   assert.deepEqual(calls.slice(-3), [['release', 'keep'], ['stop', 'keep-container'], ['remove', 'keep-container']]);
+  await stopAssignedSwarmTask('keep', 'keep-container', containers, plugins, true);
+  assert.deepEqual(calls.slice(-2), [['release', 'keep'], ['stop', 'keep-container']]);
 });
 
 test('Swarm task networking reports reserved addresses and host-published ports', async (t) => {
@@ -368,21 +370,25 @@ test('Assigned tasks recover containers, report failures and manage plugin owner
   state = { Running: false, ExitCode: 0, Pid: 0 };
   assert.equal(await start(envelope), 'existing');
   assert.equal(reports.at(-1).state, 'complete');
-  await refreshAssignedSwarmTask({ ...envelope, service: { Spec: { Mode: { Replicated: {} } } } },
-    'existing', swarm, containers, plugins, report);
-  assert.equal(reports.at(-1).state, 'failed');
+  state = { Running: false, ExitCode: 3, Pid: 0, Error: 'broken' };
+  await refreshAssignedSwarmTask(envelope, 'existing', containers, plugins, report);
+  assert.deepEqual([reports.at(-1).state, reports.at(-1).error, reports.at(-1).exitCode], ['failed', 'task: non-zero exit (3): broken', 3]);
   existing = undefined;
   startFailure = new Error('runtime unavailable');
   const failedContainer = await start(envelope);
   assert.equal(failedContainer, 'new-container', JSON.stringify(reports.at(-1)));
   assert.deepEqual(reports.slice(-2).map(({ state }) => state), ['starting', 'failed']);
   assert.match(reports.at(-1).error, /runtime unavailable/);
+  assert.equal(calls.at(-1), 'stop:new-container', 'another task takes its place');
   assert.ok(events.since(0).some(({ Action }) => Action === 'die'));
   const invalid = structuredClone(envelope);
   invalid.task.Spec.Networks = [{ Target: 'host', Aliases: ['app'] }];
   await start(invalid);
   assert.equal(reports.at(-1).state, 'rejected');
   assert.match(reports.at(-1).error, /host network aliases/);
+  containers.importSwarmNetwork = async () => {throw new ImageEngineError(409, 'subnet overlaps an existing network');};
+  assert.equal(await start({ ...envelope, networks: [{ Id: 'network' }] }), undefined);
+  assert.deepEqual([reports.at(-1).state, reports.at(-1).error], ['rejected', 'subnet overlaps an existing network']);
   const invalidEnvironment = structuredClone(envelope);
   invalidEnvironment.task.Spec.ContainerSpec.Env = ['MODE=prod', 7];
   await start(invalidEnvironment);
@@ -392,9 +398,9 @@ test('Assigned tasks recover containers, report failures and manage plugin owner
   assert.equal(await start(pluginTask), undefined);
   assert.equal(reports.at(-1).state, 'running');
   assert.ok(calls.some((call) => Array.isArray(call) && call[0] === 'plugin'));
-  await refreshAssignedSwarmTask(pluginTask, undefined, swarm, containers, plugins, report);
+  await refreshAssignedSwarmTask(pluginTask, undefined, containers, plugins, report);
   matches = false;
-  await refreshAssignedSwarmTask(pluginTask, undefined, swarm, containers, plugins, report);
+  await refreshAssignedSwarmTask(pluginTask, undefined, containers, plugins, report);
   assert.equal(reports.at(-1).state, 'failed');
   await removeStaleAssignedSwarmTasks(['task'], swarm, containers, plugins);
   assert.deepEqual(calls.at(-1), ['stale', ['task']]);
@@ -426,9 +432,9 @@ test('Swarm task cleanup tolerates missing containers and preserves other runtim
   const reports = [];
   const report = async (_id, status) => {reports.push(status);};
   const running = { async inspect() {return { State: { Running: true } };} };
-  await refreshAssignedSwarmTask(envelope, 'running-container', swarm, running, plugins, report);
+  await refreshAssignedSwarmTask(envelope, 'running-container', running, plugins, report);
   assert.deepEqual(reports, []);
-  await assert.rejects(refreshAssignedSwarmTask(envelope, 'broken-container', swarm, {
+  await assert.rejects(refreshAssignedSwarmTask(envelope, 'broken-container', {
     async inspect() {throw new ImageEngineError(500, 'inspect failed');},
   }, plugins, report), /inspect failed/);
 });
@@ -443,10 +449,11 @@ test('Assigned task helpers skip envelopes without task IDs', async () => {
   const envelope = { task: { Spec: {} }, service: { Spec: {} }, resources: [] };
   const report = async () => assert.fail('task without an ID cannot report status');
   assert.equal(await startAssignedSwarmTask(envelope, swarm, {}, containers, {}, {}, report), undefined);
-  await refreshAssignedSwarmTask(envelope, undefined, swarm, containers, {}, report);
+  await refreshAssignedSwarmTask(envelope, undefined, containers, {}, report);
 
   const unstarted = { ...envelope, task: { ID: 'unstarted', Spec: {} }, networks: [{ Id: 'network' }], dataPathPort: 4791 };
-  await refreshAssignedSwarmTask(unstarted, undefined, swarm, containers, {}, report);
+  await refreshAssignedSwarmTask(unstarted, undefined, containers, {}, report);
+  await importAssignedNetworks(unstarted, swarm, containers);
   assert.deepEqual(imported, [[{ Id: 'network' }, 4791, 'node']]);
 });
 
@@ -546,5 +553,5 @@ test('Swarm tasks pull missing images from the configured registry', async (t) =
   assert.equal(result, undefined);
   assert.ok(requests.includes('/v2/missing/manifests/latest'));
   assert.deepEqual(reports.map((status) => status.state), ['preparing', 'rejected']);
-  assert.match(reports.at(-1).error, /^manifest for 127\.0\.0\.1:\d+\/missing:latest not found/);
+  assert.match(reports.at(-1).error, /^failed to resolve reference "127\.0\.0\.1:\d+\/missing:latest": 127\.0\.0\.1:\d+\/missing:latest: not found$/);
 });

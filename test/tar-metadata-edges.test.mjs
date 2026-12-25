@@ -28,8 +28,8 @@ test('Tar metadata helpers reject malformed numeric, PAX and path values', () =>
   assert.throws(() => setNumber(Buffer.alloc(8), 0, 8, -1), /Invalid file owner/);
   assert.throws(() => parsePax(Buffer.from('3 xy\n')), /Invalid PAX record/);
   assert.throws(() => parsePax(Buffer.from('4 x\n')), /Invalid PAX field/);
-  assert.throws(() => tarPath('../outside'), /Invalid tar path/);
-  assert.throws(() => tarPath('/outside'), /Invalid tar path/);
+  assert.throws(() => tarPath('../outside'), /invalid entry name/);
+  assert.equal(tarPath('//below/./it/'), 'below/it');
   assert.equal(stringField(Buffer.from('name'), 0, 4), 'name');
 });
 

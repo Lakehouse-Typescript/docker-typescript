@@ -103,13 +103,12 @@ test('Network modes and endpoint settings validate their inputs', async (t) => {
   const { networks, store } = await fixture(t);
   assert.equal((await networks.allocate('id', {}, { NetworkMode: 'host' }, {})).mode, 'host');
   assert.equal((await networks.allocate('id', { NetworkDisabled: true }, {}, {})).mode, 'none');
-  for (const mode of ['host', 'none', 'container:other']) {
+  for (const mode of ['host', 'none']) {
     await assert.rejects(networks.allocate('id', {}, { NetworkMode: mode }, { EndpointsConfig: { bridge: {} } }), { statusCode: 400 });
   }
-  store.get = async () => ({ state: { running: false, pid: 0 } });
-  await assert.rejects(networks.allocate('id', {}, { NetworkMode: 'container:other' }, {}), { statusCode: 400 });
-  store.get = async () => ({ state: { running: true, pid: 1234 }, network: { mode: 'bridge', ports: {} } });
-  assert.equal((await networks.allocate('id', {}, { NetworkMode: 'container:other' }, {})).namespacePath, '/proc/1234/ns/net');
+  // The other container is only needed when this one starts.
+  store.get = async () => {throw new Error('unexpected');};
+  assert.equal((await networks.allocate('id', {}, { NetworkMode: 'container:other' }, { EndpointsConfig: { bridge: {} } })).mode, 'container');
   for (const config of [null, { Aliases: [1] }, { Links: ['a:b:c'] }, { GwPriority: 1.5 }, { MacAddress: 'bad' },
     { Links: [1] }, { IPAMConfig: { IPv4Address: 'fd00::1' } }, { IPAMConfig: { IPv6Address: 'not-an-ip' } }]) {
     await assert.rejects(networks.allocateEndpoint('bridge', 'eth0', config), { statusCode: 400 });
@@ -125,7 +124,7 @@ test('Network creation rejects conflicting and invalid IPAM configurations', asy
   const { networks } = await fixture(t);
   await networks.createNetwork({ Name: 'first', IPAM: { Config: [{ Subnet: '172.28.46.0/24' }] } });
   await assert.rejects(networks.createNetwork({ Name: 'first' }), { statusCode: 409 });
-  await assert.rejects(networks.createNetwork({ Name: 'overlap', IPAM: { Config: [{ Subnet: '172.28.46.0/25' }] } }), { statusCode: 409 });
+  await assert.rejects(networks.createNetwork({ Name: 'overlap', IPAM: { Config: [{ Subnet: '172.28.46.0/25' }] } }), { statusCode: 403, message: /Pool overlaps with other one/ });
   for (const value of [null, { Name: 'bad/name' }, { Name: 'bad', EnableIPv4: false },
     { Name: 'bad', IPAM: { Config: 'bad' } }, { Name: 'bad', IPAM: { Config: [{ Subnet: 'not-cidr' }] } },
     { Name: 'bad', IPAM: { Config: [{ Subnet: '172.28.47.0/24', IPRange: '172.28.48.0/24' }] } },
@@ -135,7 +134,7 @@ test('Network creation rejects conflicting and invalid IPAM configurations', asy
   }
   await assert.rejects(networks.createNetwork({ Name: 'missing', ConfigFrom: { Network: 'missing' } }), { statusCode: 404 });
   await assert.rejects(networks.createNetwork({ Name: 'overlay', Driver: 'overlay' }), { statusCode: 403 });
-  await assert.rejects(networks.removeNetwork('bridge'), { statusCode: 403 });
+  await assert.rejects(networks.removeNetwork('bridge'), { statusCode: 403, message: 'bridge is a pre-defined network and cannot be removed' });
 });
 
 test('Imported Swarm bridge assignments preserve identity and refresh IPAM safely', async (t) => {

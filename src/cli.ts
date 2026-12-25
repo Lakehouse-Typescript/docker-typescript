@@ -3,8 +3,11 @@ import { startEngine } from './daemon/server.js';
 import { ENGINE_API_VERSION, MIN_ENGINE_API_VERSION } from './engine/api-version.js';
 import { parseArguments } from './cli-options.js';
 import { bridgeNetworkingWarning } from './daemon/host-tools.js';
+import { enterUserNamespace, releaseUserNamespace, restoreWorkingDirectory } from './daemon/user-namespace.js';
+import { hasOwnUserNamespace, isRootless } from './engine/privileges.js';
 
 async function main(arguments_: readonly string[]): Promise<void> {
+  if (hasOwnUserNamespace()) {restoreWorkingDirectory();}
   const options = parseArguments(arguments_);
   if (options.kind === 'help') {
     printHelp();
@@ -17,19 +20,33 @@ async function main(arguments_: readonly string[]): Promise<void> {
   const config = options.config;
 
   if (process.platform === 'linux') {
+    if (isRootless() && !hasOwnUserNamespace() && options.userNamespace !== 'none') {
+      if (options.userNamespace === 'subordinate-ids') {
+        const reason = await enterUserNamespace(config.dataRoot, process.argv.slice(1), true);
+        process.stderr.write('dockerd-ts: Containers can only run as root, because ' + reason + '.\n');
+      }
+      const reason = await enterUserNamespace(config.dataRoot, process.argv.slice(1), false);
+      process.stderr.write('dockerd-ts: Containers may fail to start with networks, because the daemon has no user namespace of its own: '
+        + reason + '.\n');
+    }
     const warning = await bridgeNetworkingWarning();
     if (warning) {process.stderr.write('dockerd-ts: ' + warning + '\n');}
   }
-  const engine = await startEngine(config);
+  const engine = await startEngine(config).catch(async (error: unknown) => {
+    // Nothing else ends the namespace of a daemon that does not start.
+    if (hasOwnUserNamespace()) {await releaseUserNamespace(config.dataRoot, 500).catch(() => undefined);}
+    throw error;
+  });
   let stopping = false;
   const shutdown = (): void => {
     if (stopping) {
       return;
     }
     stopping = true;
-    void engine.close().then(() => {
+    void engine.close().then(async () => {
+      if (hasOwnUserNamespace()) {await releaseUserNamespace(config.dataRoot);}
       process.exitCode = 0;
-    }, (error: unknown) => {
+    }).catch((error: unknown) => {
       process.stderr.write('Shutdown failed: ' + errorMessage(error) + '\n');
       process.exitCode = 1;
     });
@@ -55,6 +72,7 @@ function printHelp(): void {
     '      --tls-cert <path>                       Server certificate',
     '      --tls-key <path>                        Server private key',
     '      --data-root <path>                    Persistent engine data directory',
+    '      --no-subordinate-ids                  Run rootless containers as the daemon user only',
     '      --ipv6                                Enable IPv6 on the default bridge',
     '      --insecure-registry <host>             Allow an HTTP registry endpoint',
     '      --cdi-spec-dir <path>                  Add a CDI specification directory',

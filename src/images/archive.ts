@@ -1,6 +1,6 @@
 import { createHash, type Hash } from 'node:crypto';
 import { constants as fsConstants, createReadStream, createWriteStream } from 'node:fs';
-import { copyFile, link, lstat, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { copyFile, link, lstat, mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import { dirname, join } from 'node:path';
 import { Readable, Transform, type TransformCallback } from 'node:stream';
@@ -18,11 +18,24 @@ const MAX_TAR_LIST_BYTES = 128 * 1024 * 1024;
 const MAX_ATTESTATION_BYTES = 80 * 1024 * 1024;
 const ATTESTATION_REFERENCE_TYPE = 'vnd.docker.reference.type';
 const ATTESTATION_REFERENCE_DIGEST = 'vnd.docker.reference.digest';
+const IMAGE_NAME = 'io.containerd.image.name';
+const REFERENCE_NAME = 'org.opencontainers.image.ref.name';
+const INDEX_MEDIA_TYPES = ['application/vnd.oci.image.index.v1+json', 'application/vnd.docker.distribution.manifest.list.v2+json'];
 
-export type PreparedImageArchive = Readonly<{ directory: string; cleanup: () => Promise<void> }>;
+/** `entries` are the top-level names. Tools look up `manifest.json`, so an archive must not name it `./manifest.json`. */
+export type PreparedImageArchive = Readonly<{ directory: string; entries: readonly string[]; cleanup: () => Promise<void> }>;
 export type LoadedImage = Readonly<{ id: string; indexDigest?: string; tags: readonly string[] }>;
 
 export async function prepareImageArchive(
+  store: ImageStore,
+  names: readonly string[],
+  platformValue?: string,
+  requestedIndex?: string,
+): Promise<PreparedImageArchive> {
+  return store.withBlobTransaction(() => prepareImageArchiveTransaction(store, names, platformValue, requestedIndex));
+}
+
+async function prepareImageArchiveTransaction(
   store: ImageStore,
   names: readonly string[],
   platformValue?: string,
@@ -72,30 +85,21 @@ export async function prepareImageArchive(
     const repositories: Record<string, Record<string, string>> = {};
     for (const selection of filtered) {
       const image = selection.image;
-      const configName = image.configDigest.replace(/^[^:]+:/, '') + '.json';
-      await linkBlobToPath(store, image.configDigest, join(directory, configName), true);
-      const layerNames: string[] = [];
-      for (const layer of image.manifest.layers) {
-        const layerName = layer.digest.replace(/^[^:]+:/, '') + '/layer.tar';
-        await linkBlobToPath(store, layer.digest, join(directory, layerName), true);
-        await linkBlobToPath(store, layer.digest, ociBlobPath(directory, layer.digest));
-        layerNames.push(layerName);
-      }
+      for (const layer of image.manifest.layers) {await linkBlobToPath(store, layer.digest, ociBlobPath(directory, layer.digest));}
       await linkBlobToPath(store, image.configDigest, ociBlobPath(directory, image.configDigest));
       await linkBlobToPath(store, image.manifestDigest, ociBlobPath(directory, image.manifestDigest));
       const manifestBytes = await store.readBlob(image.manifestDigest, MAX_MANIFEST_BYTES);
       const refNames = [...selection.tags].sort();
-      dockerManifest.push({ Config: configName, RepoTags: refNames.length > 0 ? refNames : null, Layers: layerNames });
+      dockerManifest.push({ Config: ociBlobMember(image.configDigest), RepoTags: refNames.length > 0 ? refNames : null,
+        Layers: image.manifest.layers.map((layer) => ociBlobMember(layer.digest)) });
       const descriptor: OciDescriptor = {
         mediaType: image.manifest.mediaType ?? 'application/vnd.oci.image.manifest.v1+json',
         digest: image.manifestDigest,
         size: manifestBytes.byteLength,
         platform: image.platform,
-        ...(refNames.length === 1 ? { annotations: { 'org.opencontainers.image.ref.name': refNames[0]! } } : {}),
       };
-      if (refNames.length > 1) {
-        for (const name of refNames) {ociDescriptors.push({ ...descriptor, annotations: { 'org.opencontainers.image.ref.name': name } });}
-      } else {ociDescriptors.push(descriptor);}
+      if (refNames.length === 0) {ociDescriptors.push(descriptor);}
+      for (const name of refNames) {ociDescriptors.push({ ...descriptor, annotations: archiveNameAnnotations(name) });}
       for (const attestation of image.attestationManifests ?? []) {
         await linkBlobToPath(store, attestation.digest, ociBlobPath(directory, attestation.digest));
         ociDescriptors.push(attestation);
@@ -129,20 +133,20 @@ export async function prepareImageArchive(
     }
     for (const [digest, { selections, tags, untagged }] of indexes) {
       const manifests = new Set(selections.map((selection) => selection.image.manifestDigest));
-      const index = await completeImageIndex(store, digest, manifests);
+      const index = await completeImageIndex(store, digest, manifests) ?? (platform ? undefined : await partialImageIndex(store, digest));
       if (!index) {continue;}
       for (const descriptor of index.blobs) {
         await linkBlobToPath(store, descriptor.digest, ociBlobPath(directory, descriptor.digest));
       }
       ociDescriptors = ociDescriptors.filter((descriptor) => {
         if (!index.members.has(descriptor.digest)) {return true;}
-        const tag = descriptor.annotations?.['org.opencontainers.image.ref.name'];
-        return tag ? !tags.has(tag) : !untagged && descriptor.annotations?.[ATTESTATION_REFERENCE_TYPE] !== 'attestation-manifest';
+        const tag = descriptor.annotations?.[IMAGE_NAME];
+        return tag ? !tags.has(imageReferenceTag(parseImageReference(tag))) : !untagged && descriptor.annotations?.[ATTESTATION_REFERENCE_TYPE] !== 'attestation-manifest';
       });
       if (tags.size === 0) {ociDescriptors.push(index.descriptor);}
       else {
         for (const tag of [...tags].sort()) {
-          ociDescriptors.push({ ...index.descriptor, annotations: { 'org.opencontainers.image.ref.name': tag } });
+          ociDescriptors.push({ ...index.descriptor, annotations: archiveNameAnnotations(tag) });
         }
       }
     }
@@ -150,18 +154,46 @@ export async function prepareImageArchive(
     await writeFile(join(directory, 'index.json'), JSON.stringify({ schemaVersion: 2, mediaType: 'application/vnd.oci.image.index.v1+json', manifests: ociDescriptors }), { mode: 0o600 });
     await writeFile(join(directory, 'manifest.json'), JSON.stringify(dockerManifest), { mode: 0o600 });
     await writeFile(join(directory, 'repositories'), JSON.stringify(repositories), { mode: 0o600 });
-    return { directory, cleanup: () => rm(directory, { recursive: true, force: true }) };
+    return { directory, entries: (await readdir(directory)).sort(), cleanup: () => rm(directory, { recursive: true, force: true }) };
   } catch (error) {
     await rm(directory, { recursive: true, force: true });
     throw error;
   }
 }
 
+/** The annotations that containerd and BuildKit write, and that `docker load` reads. */
+export function archiveNameAnnotations(tag: string): Record<string, string> {
+  const reference = parseImageReference(tag);
+  return { [IMAGE_NAME]: reference.registry + '/' + reference.repository + ':' + reference.tag, [REFERENCE_NAME]: reference.tag! };
+}
+
+type ImageIndexContent = Readonly<{ descriptor: OciDescriptor; blobs: readonly OciDescriptor[]; members: ReadonlySet<string> }>;
+
+/** Describes an index whose other platforms were never downloaded. Docker exports such an index as it is. */
+async function partialImageIndex(store: ImageStore, digest: string): Promise<ImageIndexContent | undefined> {
+  if (!await store.hasBlob(digest)) {return undefined;}
+  const blobs: OciDescriptor[] = [];
+  const members = new Set<string>();
+  const visit = async (item: OciDescriptor, depth: number): Promise<void> => {
+    if (depth > 32 || members.has(item.digest)) {return;}
+    members.add(item.digest);
+    if (!INDEX_MEDIA_TYPES.includes(item.mediaType) || !await store.hasBlob(item.digest, item.size)) {return;}
+    blobs.push(item);
+    const index = parseArchiveJson(await store.readBlob(item.digest, MAX_MANIFEST_BYTES), 'stored image index');
+    for (const child of Array.isArray(index.manifests) ? index.manifests.map(parseArchiveDescriptor) : []) {await visit(child, depth + 1);}
+  };
+  const bytes = await store.readBlob(digest, MAX_MANIFEST_BYTES);
+  const { mediaType } = parseArchiveJson(bytes, 'stored image index');
+  const descriptor = { mediaType: typeof mediaType === 'string' ? mediaType : INDEX_MEDIA_TYPES[0]!, digest, size: bytes.length };
+  await visit(descriptor, 0);
+  return { descriptor, blobs, members };
+}
+
 export async function completeImageIndex(
   store: ImageStore,
   digest: string,
   selected: ReadonlySet<string>,
-): Promise<Readonly<{ descriptor: OciDescriptor; blobs: readonly OciDescriptor[]; members: ReadonlySet<string> }> | undefined> {
+): Promise<ImageIndexContent | undefined> {
   if (!await store.hasBlob(digest)) {return undefined;}
   const bytes = await store.readBlob(digest, MAX_MANIFEST_BYTES);
   const root = parseArchiveJson(bytes, 'stored image index');
@@ -178,7 +210,7 @@ export async function completeImageIndex(
     members.add(item.digest);
     blobs.push(item);
     if (selected.has(item.digest)) {return true;}
-    if (['application/vnd.oci.image.index.v1+json', 'application/vnd.docker.distribution.manifest.list.v2+json'].includes(item.mediaType)) {
+    if (INDEX_MEDIA_TYPES.includes(item.mediaType)) {
       const index = parseArchiveJson(await store.readBlob(item.digest, MAX_MANIFEST_BYTES), 'stored image index');
       if (!Array.isArray(index.manifests)) {return false;}
       for (const child of index.manifests.map(parseArchiveDescriptor)) {
@@ -329,7 +361,7 @@ async function loadOciArchive(
   platforms: readonly OciPlatform[],
 ): Promise<readonly LoadedImage[]> {
   const layoutMember = entries.get('oci-layout');
-  if (!layoutMember) {throw new ImageEngineError(400, 'Image archive requires manifest.json or an OCI layout');}
+  if (!layoutMember) {throw new ImageEngineError(400, 'unrecognized image format: the archive has neither a manifest.json nor an OCI layout');}
   const layout = parseArchiveJson(await readTarEntry(archivePath, layoutMember, MAX_CONFIG_BYTES), 'oci-layout');
   if (layout.imageLayoutVersion !== '1.0.0') {throw new ImageEngineError(400, 'Unsupported OCI image layout version');}
   const root = await readArchiveIndex(archivePath, entries);
@@ -337,6 +369,13 @@ async function loadOciArchive(
 
   const images: OciArchiveImage[] = [];
   const descriptors: OciDescriptor[] = [];
+  // An index lists every platform of an image, but `docker save` only stores the ones that were downloaded.
+  let absent: OciDescriptor | undefined;
+  const isAbsent = async (descriptor: OciDescriptor): Promise<boolean> => {
+    if (descriptor.data !== undefined || entries.has(ociBlobMember(descriptor.digest)) || await store.hasBlob(descriptor.digest, descriptor.size)) {return false;}
+    absent ??= descriptor;
+    return true;
+  };
   const visit = async (descriptor: OciDescriptor, tags: readonly string[], indexes: readonly OciDescriptor[]): Promise<void> => {
     descriptors.push(descriptor);
     if (indexes.length >= 32 || indexes.some((index) => index.digest === descriptor.digest)) {
@@ -344,12 +383,12 @@ async function loadOciArchive(
     }
     if (descriptor.annotations?.[ATTESTATION_REFERENCE_TYPE] === 'attestation-manifest'
       || descriptor.artifactType || descriptor.platform?.os === 'unknown') {return;}
-    const name = descriptor.annotations?.['org.opencontainers.image.ref.name']
-      ?? descriptor.annotations?.['io.containerd.image.name'];
+    const name = descriptor.annotations?.[IMAGE_NAME] ?? descriptor.annotations?.[REFERENCE_NAME];
     const currentTags = name ? [archiveImageTag(name)] : tags;
-    const isIndex = ['application/vnd.oci.image.index.v1+json', 'application/vnd.docker.distribution.manifest.list.v2+json'].includes(descriptor.mediaType);
+    const isIndex = INDEX_MEDIA_TYPES.includes(descriptor.mediaType);
     const isManifest = ['application/vnd.oci.image.manifest.v1+json', 'application/vnd.docker.distribution.manifest.v2+json'].includes(descriptor.mediaType);
     if (!isIndex && !isManifest) {return;}
+    if (indexes.length > 0 && descriptor.data === undefined && !entries.has(ociBlobMember(descriptor.digest))) {absent ??= descriptor; return;}
     const bytes = await readArchiveDescriptor(archivePath, entries, descriptor, MAX_MANIFEST_BYTES, isIndex ? 'image index' : 'image manifest');
     await store.putBlobBuffer(descriptor.digest, bytes);
     if (isIndex) {
@@ -359,10 +398,14 @@ async function loadOciArchive(
     } else {
       const manifest = parseArchiveManifest(bytes, 'image manifest');
       if (!['application/vnd.oci.image.config.v1+json', 'application/vnd.docker.container.image.v1+json'].includes(manifest.config.mediaType)) {return;}
+      if (indexes.length > 0) {
+        for (const blob of [manifest.config, ...manifest.layers]) {if (await isAbsent(blob)) {return;}}
+      }
       images.push({ descriptor, manifest, tags: currentTags, indexes });
     }
   };
   for (const descriptor of root.descriptors) {await visit(descriptor, [], []);}
+  if (images.length === 0 && absent) {throw new ImageEngineError(400, 'Image archive is missing blob ' + absent.digest);}
 
   const groups = new Map<string, OciArchiveImage[]>();
   for (const image of images) {
@@ -726,7 +769,7 @@ async function listTarEntries(archivePath: string): Promise<Map<string, string>>
   child.stderr?.on('data', (chunk: Buffer) => errors.push(Buffer.from(chunk)));
   const code = await waitForProcess(child);
   if (size > MAX_TAR_LIST_BYTES) {throw new ImageEngineError(413, 'Image archive contains too many entries');}
-  if (code !== 0) {throw new ImageEngineError(400, Buffer.concat(errors).toString('utf8').trim() || 'Image archive is not a valid tar file');}
+  if (code !== 0) {throw new ImageEngineError(400, 'unrecognized image format: ' + (Buffer.concat(errors).toString('utf8').split('\n')[0] || 'not a tar archive'));}
   const result = new Map<string, string>();
   for (const line of Buffer.concat(entries, size).toString('utf8').split('\n')) {
     if (!line) {continue;}

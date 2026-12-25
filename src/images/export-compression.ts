@@ -5,6 +5,7 @@ import { open } from 'node:fs/promises';
 import { PassThrough, Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { createGzip, createGunzip } from 'node:zlib';
+import { feedProcess } from '../engine/process-input.js';
 import { ImageEngineError } from './errors.js';
 import { encodeEStargz, type EStargzInfo } from './estargz.js';
 import { layerDiffId } from './pull.js';
@@ -88,7 +89,7 @@ async function transcode(store: ImageStore, layer: OciDescriptor, from: LayerCom
     const child = spawn('zstd', args, { stdio: ['pipe', 'pipe', 'pipe'] });
     children.push(child);
     tasks.push(childExit(child, action));
-    tasks.push(pipeline(stream, child.stdin!, signal ? { signal } : {}));
+    tasks.push(feedProcess(child.stdin!, stream, { signal }));
     return child.stdout!;
   };
   try {

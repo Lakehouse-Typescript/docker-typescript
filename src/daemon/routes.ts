@@ -1,168 +1,53 @@
-import { hostname, arch, platform, release, totalmem, availableParallelism } from 'node:os';
+import { platform } from 'node:os';
 import { type IncomingMessage, type ServerResponse } from 'node:http';
-import { isIP, type Socket } from 'node:net';
+import { type Socket } from 'node:net';
 import { spawn } from 'node:child_process';
-import { lstat, mkdtemp, readdir, rm, statfs, writeFile } from 'node:fs/promises';
-import { join, posix } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { ApiVersionError, assertSupportedApiVersion, compareApiVersions, ENGINE_API_VERSION, MIN_ENGINE_API_VERSION } from '../engine/api-version.js';
+import { asRecord, errorMessage, RequestApiError, statusCodeForError } from './api-errors.js';
 import { type EngineConfig } from './config.js';
 import { assertSupportedFilters, filterValues, matchesLabel, matchesLabelFilters, parseUntilFilter } from '../engine/filters.js';
 import { type EngineState } from './state.js';
 import { BuildCommandError, ImageEngineError } from '../images/errors.js';
-import { imageReferenceDigest, imageReferenceTag, InvalidImageReferenceError, normalizeDigest, parseImageReference } from '../images/reference.js';
+import { imageReferenceDigest, imageReferenceTag, normalizeDigest, parseImageReference } from '../images/reference.js';
 import { decodeRegistryAuthHeader } from '../images/registry-auth.js';
 import { pullImage } from '../images/pull.js';
 import { pushImage, pushImageByDigest } from '../images/push.js';
 import { loadImageArchive, prepareImageArchive } from '../images/archive.js';
-import { buildCacheUsage, buildImage, openRemoteBuildContext, openTextBuildContext, pruneBuildCache, type BuildCachePruneOptions, type BuildProgress, type RemoteBuildContext } from '../images/build.js';
+import { buildImage, openRemoteBuildContext, openTextBuildContext, pruneBuildCache, type BuildCachePruneOptions, type BuildProgress, type RemoteBuildContext } from '../images/build.js';
 import { ImageStore, type ImageRemovalResult } from '../images/store.js';
 import { getImageAttestations } from '../images/attestations.js';
-import { type ImagePullProgress, type ImageSummary, type OciDescriptor, type OciPlatform, type StoredImage } from '../images/types.js';
+import { type ImagePullProgress, type ImageSummary } from '../images/types.js';
 import { searchImages } from '../images/search.js';
 import { inspectDistribution } from '../images/distribution.js';
 import { authenticateRegistry } from '../images/login.js';
 import { importImage } from '../images/import.js';
-import { ContainerEngine, swarmFileDirectoryPrefix } from '../containers/engine.js';
+import { ContainerEngine } from '../containers/engine.js';
 import { buildRlimits } from '../containers/runtime.js';
 import { discoverCdiDevices } from '../containers/cdi.js';
-import { containerFilesystemChanges, containerPathStat, exportContainer, getContainerPathArchive, putContainerArchive } from '../containers/archive.js';
+import { containerFilesystemChanges, containerPathStat, exportContainer, getContainerPathArchive } from '../containers/archive.js';
+import { putContainerArchive } from '../containers/archive-upload.js';
 import { containerStats, previousCpuStats, type ContainerCpuSample } from '../containers/stats.js';
 import { setTimeout as delay } from 'node:timers/promises';
+import { booleanQuery } from '../engine/boolean-query.js';
 import { eventMatches, type EngineEvent } from '../engine/events.js';
+import { parseLogOptions } from '../containers/log-reader.js';
 import { isJsonObject } from '../containers/store.js';
 import { acceptWebSocket } from './websocket.js';
 import { SwarmEngine } from '../swarm/engine.js';
 import { SwarmControlServer } from '../swarm/control-server.js';
-import type { SwarmWorkerAgent, WorkerTaskEnvelope, WorkerTaskStatus } from '../swarm/worker-agent.js';
-import { expandSwarmContainerSpec, expandSwarmTemplate, swarmTemplateContext, type SwarmPayloadTemplateFunctions, type SwarmTemplateContext } from '../swarm/template.js';
+import type { SwarmWorkerAgent } from '../swarm/worker-agent.js';
 import { PluginEngine } from '../plugins/engine.js';
 import { BuildSessionManager } from './build-session.js';
 import type { BuildkitControl } from './buildkit-control.js';
-import { collectEngineSystemInfo } from './system-info.js';
+import { systemDiskUsage } from './disk-usage.js';
+import { swarmTaskLogs, type SwarmLogContext } from './swarm-logs.js';
+import { removeNetwork, servicesByNetwork } from './swarm-networks.js';
+import { ensureSwarmIngressNetwork, removeSwarmNodeResources, resolveSwarmTaskNetworking, resumeSwarmTasks, swarmNetworkSettings, syncSwarmTaskNetworkReservations } from './swarm-tasks.js';
+import { imageIndexDescriptor, imageManifestSummaries, inspectedImage, listedImage, mergePlatforms, selectImageInspectVariant } from './image-responses.js';
+import { engineInfo, engineVersion } from './system-info.js';
 
 const versionedPathPattern = /^\/v(\d+\.\d+)(\/.*|$)/;
-const MAX_IMAGE_INDEX_BYTES = 16 * 1024 * 1024;
-const MAX_IMAGE_MANIFEST_BYTES = 64 * 1024 * 1024;
-
-async function ensureSwarmIngressNetwork(containers: ContainerEngine, swarm: SwarmEngine): Promise<void> {
-  if ((process.getuid?.() ?? 0) !== 0) {return;}
-  const swarmInfo = await swarm.info();
-  const dataPathPort = typeof asRecord(swarmInfo.cluster).DataPathPort === 'number'
-    ? asRecord(swarmInfo.cluster).DataPathPort as number
-    : 4789;
-  let existing: Record<string, unknown> | undefined;
-  try {existing = await containers.inspectNetwork('ingress');}
-  catch (error) {
-    if (statusCodeForError(error) !== 404) {throw error;}
-  }
-  if (existing) {
-    if (existing.Driver === 'overlay' && existing.Scope === 'swarm' && existing.Ingress === true) {return;}
-    throw new ImageEngineError(409, 'A network named ingress already exists with a different configuration');
-  }
-  await containers.createNetwork({
-    Name: 'ingress',
-    Driver: 'overlay',
-    Scope: 'swarm',
-    Ingress: true,
-    Attachable: false,
-    IPAM: { Driver: 'default' },
-  }, 'active', dataPathPort);
-}
-
-export async function resumeSwarmTasks(
-  config: EngineConfig,
-  images: ImageStore,
-  containers: ContainerEngine,
-  swarm: SwarmEngine,
-  plugins: PluginEngine,
-): Promise<void> {
-  const swarmInfo = await swarm.info();
-  if (!swarmInfo.cluster) {return;}
-  const localNodeId = String(asRecord(swarmInfo.swarm).NodeID ?? '');
-  if (asRecord(swarmInfo.swarm).ControlAvailable === true) {await ensureSwarmIngressNetwork(containers, swarm);}
-  const tasks = await swarm.listTasks({});
-  for (const task of tasks) {
-    if (String(task.NodeID ?? '') !== localNodeId) {continue;}
-    const status = asRecord(task.Status);
-    const containerId = taskContainerIdFromApi(task);
-    const taskId = typeof task.ID === 'string' ? task.ID : '';
-    if (status.State === 'preparing' && !containerId && taskId) {
-      await swarm.updateTaskRuntime(taskId, { state: 'assigned', message: 'task resumed after daemon restart' });
-      continue;
-    }
-    if (status.State !== 'starting' || !taskId) {continue;}
-    if (asRecord(task.Spec).Runtime === 'plugin') {
-      await swarm.updateTaskRuntime(taskId, { state: 'assigned', message: 'plugin task resumed after daemon restart' });
-      continue;
-    }
-    if (!containerId) {
-      await swarm.updateTaskRuntime(taskId, { state: 'assigned', message: 'task resumed after daemon restart' });
-      continue;
-    }
-    try {
-      const inspect = await containers.inspect(containerId);
-      const containerState = asRecord(inspect.State);
-      await swarm.updateTaskRuntime(taskId, {
-        state: containerState.Running === true ? 'running' : 'failed',
-        message: containerState.Running === true ? 'started' : 'container stopped during daemon restart',
-        containerId,
-        ...(typeof containerState.Pid === 'number' ? { pid: containerState.Pid } : {}),
-        ...(typeof containerState.ExitCode === 'number' ? { exitCode: containerState.ExitCode } : {}),
-      });
-    } catch (error) {
-      if (statusCodeForError(error) !== 404) {throw error;}
-      await swarm.updateTaskRuntime(taskId, { state: 'failed', message: 'task container is no longer available', containerId });
-    }
-  }
-  const currentTasks = await swarm.listTasks({});
-  const pending = currentTasks.filter((task) => task.DesiredState === 'running'
-    && task.Status !== undefined
-    && asRecord(task.Status).State === 'assigned'
-    && task.NodeID === localNodeId);
-  if (pending.length > 0) {await startSwarmTasks(pending, swarm, images, containers, config, undefined, plugins);}
-}
-
-export function startSwarmTaskReconciler(
-  config: EngineConfig,
-  images: ImageStore,
-  containers: ContainerEngine,
-  swarm: SwarmEngine,
-  plugins: PluginEngine,
-): () => void {
-  let running = false;
-  const timer = setInterval(() => {
-    if (running) {return;}
-    running = true;
-    void (async () => {
-      try {
-        const swarmInfo = await swarm.info();
-        if (!swarmInfo.cluster) {return;}
-        const localNodeId = String(asRecord(swarmInfo.swarm).NodeID ?? '');
-        await refreshSwarmTaskStatuses(await swarm.listTasks({}), swarm, containers, plugins);
-        await swarm.reconcileTasks();
-        const assigned = (await swarm.listTasks({})).filter((task) => task.DesiredState === 'running'
-          && asRecord(task.Status).State === 'assigned'
-          && task.NodeID === localNodeId);
-        await startSwarmTasks(assigned, swarm, images, containers, config, undefined, plugins);
-        if (asRecord(swarmInfo.swarm).ControlAvailable === true) {
-          const activePluginTaskIds = (await swarm.listTasks({})).filter((task) => task.NodeID === localNodeId
-            && task.DesiredState === 'running'
-            && !['complete', 'failed', 'rejected', 'shutdown'].includes(String(asRecord(task.Status).State))
-            && asRecord(task.Spec).Runtime === 'plugin')
-            .flatMap((task) => typeof task.ID === 'string' ? [task.ID] : []);
-          await plugins.releaseStaleSwarmTasks(activePluginTaskIds);
-        }
-      } catch (error) {
-        console.error('Swarm task reconciliation failed:', errorMessage(error));
-      } finally {
-        running = false;
-      }
-    })();
-  }, 1000);
-  timer.unref();
-  return () => clearInterval(timer);
-}
 
 export function createEngineRequestHandler(
   config: EngineConfig,
@@ -367,32 +252,16 @@ async function handleRequest(
   }
 
   if (request.method === 'GET' && path === '/version') {
-    sendJson(response, 200, versionInfo(config));
+    sendJson(response, 200, await engineVersion(config));
     return;
   }
 
   if (request.method === 'GET' && path === '/info') {
-    const [imageCount, containerList, swarmInfo, discoveredDevices, systemInfo] = await Promise.all([
-      images.list(),
-      containers.list(new URLSearchParams('all=1')),
-      swarm.info(),
-      compareApiVersions(apiVersion ?? ENGINE_API_VERSION, '1.50') >= 0
-        ? discoverCdiDevices(config.cdiSpecDirs)
-        : Promise.resolve(undefined),
-      collectEngineSystemInfo(apiVersion ?? ENGINE_API_VERSION, containers.events.listenerCount),
+    const [imageList, containerList, swarmInfo, cdiDevices] = await Promise.all([
+      images.list(), containers.list(new URLSearchParams('all=1')), swarm.info(), discoverCdiDevices(config.cdiSpecDirs),
     ]);
-    sendJson(response, 200, engineInfo(
-      config,
-      state,
-      imageCount.length,
-      containerList,
-      swarmInfo.swarm,
-      swarmInfo.cluster,
-      plugins.info(),
-      systemInfo,
-      compareApiVersions(apiVersion ?? ENGINE_API_VERSION, '1.46') >= 0 ? config.cdiSpecDirs : undefined,
-      discoveredDevices,
-    ));
+    sendJson(response, 200, await engineInfo({ config, state, apiVersion: apiVersion ?? ENGINE_API_VERSION, imageCount: imageList.length,
+      containers: containerList, swarm: swarmInfo, plugins: plugins.info(), eventListeners: containers.events.listenerCount, cdiDevices }));
     return;
   }
 
@@ -442,7 +311,7 @@ async function handleRequest(
       return;
     }
     if (operation === 'disable' && request.method === 'POST') {
-      await plugins.disable(name, parseBooleanParameter(requestUrl.searchParams.get('force')));
+      await plugins.disable(name, booleanQuery(requestUrl.searchParams.get('force')));
       sendJson(response, 200, {});
       return;
     }
@@ -469,7 +338,7 @@ async function handleRequest(
 
   const pluginDeleteMatch = /^\/plugins\/(.+)$/.exec(path);
   if (pluginDeleteMatch?.[1] && request.method === 'DELETE') {
-    const removed = await plugins.remove(decodePathParameter(pluginDeleteMatch[1]), parseBooleanParameter(requestUrl.searchParams.get('force')));
+    const removed = await plugins.remove(decodePathParameter(pluginDeleteMatch[1]), booleanQuery(requestUrl.searchParams.get('force')));
     sendJson(response, 200, removed);
     return;
   }
@@ -487,14 +356,17 @@ async function handleRequest(
   }
 
   if (request.method === 'POST' && path === '/swarm/init') {
+    const wasActive = Boolean((await swarm.info()).cluster);
     const nodeId = await swarm.init(await readJsonBody(request));
     try {
+      // A forced new cluster can have other addresses.
+      await swarmControl.stop();
       await swarmControl.startIfActive();
       await ensureSwarmIngressNetwork(containers, swarm);
     }
     catch (error) {
       await swarmControl.stop().catch(() => undefined);
-      await swarm.leave(true).catch(() => undefined);
+      if (!wasActive) {await swarm.leave(true).catch(() => undefined);}
       throw error;
     }
     sendJson(response, 200, nodeId);
@@ -502,9 +374,11 @@ async function handleRequest(
   }
 
   if (request.method === 'POST' && path === '/swarm/leave') {
-    await swarm.leave(parseBooleanParameter(requestUrl.searchParams.get('force')));
-    swarmWorker.refresh();
+    const nodeId = String((await swarm.info()).swarm.NodeID ?? '');
+    await swarm.leave(booleanQuery(requestUrl.searchParams.get('force')));
+    await swarmWorker.leave();
     await swarmControl.stop();
+    await removeSwarmNodeResources(nodeId, containers, plugins);
     sendJson(response, 200, {});
     return;
   }
@@ -512,9 +386,9 @@ async function handleRequest(
   if (request.method === 'POST' && path === '/swarm/update') {
     const version = parseRequiredVersionParameter(requestUrl.searchParams.get('version'), 'version');
     await swarm.update(version, await readJsonBody(request), {
-      rotateWorkerToken: parseBooleanParameter(requestUrl.searchParams.get('rotateWorkerToken')),
-      rotateManagerToken: parseBooleanParameter(requestUrl.searchParams.get('rotateManagerToken')),
-      rotateManagerUnlockKey: parseBooleanParameter(requestUrl.searchParams.get('rotateManagerUnlockKey')),
+      rotateWorkerToken: booleanQuery(requestUrl.searchParams.get('rotateWorkerToken')),
+      rotateManagerToken: booleanQuery(requestUrl.searchParams.get('rotateManagerToken')),
+      rotateManagerUnlockKey: booleanQuery(requestUrl.searchParams.get('rotateManagerUnlockKey')),
     });
     sendJson(response, 200, {});
     return;
@@ -527,6 +401,8 @@ async function handleRequest(
 
   if (request.method === 'POST' && path === '/swarm/unlock') {
     await swarm.unlock(await readJsonBody(request));
+    await swarmControl.startIfActive();
+    await resumeSwarmTasks(containers, swarm);
     sendJson(response, 200, {});
     return;
   }
@@ -544,7 +420,7 @@ async function handleRequest(
       return;
     }
     if (request.method === 'DELETE') {
-      await swarm.removeNode(nodeId, parseBooleanParameter(requestUrl.searchParams.get('force')));
+      await swarm.removeNode(nodeId, booleanQuery(requestUrl.searchParams.get('force')));
       const swarmInfo = await swarm.info();
       if (swarmInfo.cluster && asRecord(swarmInfo.swarm).ControlAvailable === true) {await swarmControl.refreshNetworkPeers();}
       sendJson(response, 200, {});
@@ -563,8 +439,7 @@ async function handleRequest(
 
   if (request.method === 'GET' && path === '/services') {
     const filters = decodeEventFilters(requestUrl.searchParams.get('filters'));
-    const includeStatus = parseBooleanParameter(requestUrl.searchParams.get('status'));
-    if (includeStatus) {await refreshSwarmTaskStatuses(await swarm.listTasks({}), swarm, containers, plugins);}
+    const includeStatus = booleanQuery(requestUrl.searchParams.get('status'));
     sendJson(response, 200, await swarm.listServices(
       filters,
       includeStatus,
@@ -572,77 +447,45 @@ async function handleRequest(
     return;
   }
 
+  /** A service whose networks do not exist or do not fit together is refused before anything is stored. */
+  const checkNetworks = async (spec: Readonly<Record<string, unknown>>): Promise<void> => {
+    if (asRecord(spec.TaskTemplate).Runtime === 'plugin') {return;}
+    await resolveSwarmTaskNetworking(asRecord(spec.TaskTemplate), spec, String(spec.Name ?? ''), containers, swarm);
+  };
+
   if (request.method === 'POST' && path === '/services/create') {
-    const created = await swarm.createService(await readJsonBody(request));
+    const registryAuth = headerValue(request.headers['x-registry-auth']);
+    const created = await swarm.createService(await readJsonBody(request), registryAuth ? { registryAuth } : {}, checkNetworks);
     const service = await swarm.inspectService(created.ID);
-    const serviceSpec = asRecord(service.Spec);
-    try {
-      if (asRecord(serviceSpec.TaskTemplate).Runtime !== 'plugin') {
-        const serviceNetworking = await resolveSwarmTaskNetworking(
-          asRecord(serviceSpec.TaskTemplate), serviceSpec, String(serviceSpec.Name ?? ''), containers, swarm,
-        );
-        await reserveSwarmServiceNetworkVirtualIPs(created.ID, serviceNetworking.networks, swarm, containers);
-        await syncSwarmTaskNetworkReservations(serviceNetworking.networks, swarm, containers);
-      }
-    } catch (error) {
-      await swarm.removeService(created.ID).catch((cleanupError: unknown) => {
-        console.error('Failed to remove incomplete service:', created.ID, errorMessage(cleanupError));
-      });
-      throw error;
-    }
     containers.events.emit('service', 'create', created.ID, { name: String(asRecord(service.Spec).Name ?? '') });
-    const tasks = await swarm.scheduleService(created.ID);
-    for (const task of tasks) {
-      containers.events.emit('task', 'create', String(task.ID ?? ''), { name: String(task.Name ?? ''), service: created.ID });
-    }
-    const warnings = [...created.Warnings, ...await startSwarmTasks(
-      tasks, swarm, images, containers, config, headerValue(request.headers['x-registry-auth']), plugins,
-    )];
-    sendJson(response, 201, { ID: created.ID, Warnings: warnings });
+    sendJson(response, 201, { ID: created.ID, Warnings: created.Warnings });
     return;
   }
 
   const serviceLogsMatch = /^\/services\/(.+)\/logs$/.exec(path);
   if (request.method === 'GET' && serviceLogsMatch?.[1]) {
     const reference = decodePathParameter(serviceLogsMatch[1]);
-    await swarm.inspectService(reference);
-    const tasks = await swarm.listTasks({ service: [reference] });
-    const containerIds = tasks.map(taskContainerIdFromApi).filter((id): id is string => id !== undefined);
-    await sendSwarmLogs(response, request, containers, containerIds, requestUrl.searchParams, apiVersion);
+    const { ID, Spec } = await swarm.inspectService(reference);
+    await sendSwarmLogs(response, request, { service: [String(ID)] }, asRecord(Spec).TaskTemplate, requestUrl.searchParams, apiVersion,
+      { containers, swarm, remote: swarmControl.logs });
     return;
   }
 
   const serviceUpdateMatch = /^\/services\/(.+)\/update$/.exec(path);
   if (request.method === 'POST' && serviceUpdateMatch?.[1]) {
     const version = parseRequiredVersionParameter(requestUrl.searchParams.get('version'), 'version');
-    const rollback = requestUrl.searchParams.get('rollback') === 'previous';
-    const serviceReference = decodePathParameter(serviceUpdateMatch[1]);
-    const previousTasks = await swarm.listTasks({ service: [serviceReference] });
-    const networking: { value?: Awaited<ReturnType<typeof resolveSwarmTaskNetworking>> } = {};
-    const oldContainerIds = await swarm.updateService(
-      serviceReference, version, await readJsonBody(request), rollback,
-      async (spec) => {
-        if (asRecord(spec.TaskTemplate).Runtime !== 'plugin') {
-          networking.value = await resolveSwarmTaskNetworking(
-            asRecord(spec.TaskTemplate), spec, String(spec.Name ?? ''), containers, swarm,
-          );
-        }
-      },
-    );
-    await removeSwarmContainers(containers, oldContainerIds);
-    await releaseSwarmPluginTasks(previousTasks, plugins);
-    const service = await swarm.inspectService(serviceReference);
-    const serviceId = typeof service.ID === 'string' ? service.ID : decodePathParameter(serviceUpdateMatch[1]);
-    if (networking.value) {
-      await reserveSwarmServiceNetworkVirtualIPs(serviceId, networking.value.networks, swarm, containers);
-      await syncSwarmTaskNetworkReservations(networking.value.networks, swarm, containers);
-    }
-    const tasks = await swarm.scheduleService(serviceId);
-    const warnings = await startSwarmTasks(
-      tasks, swarm, images, containers, config, headerValue(request.headers['x-registry-auth']), plugins,
-    );
-    containers.events.emit('service', 'update', serviceId, { name: String(asRecord(service.Spec).Name ?? '') });
-    sendJson(response, 200, { Warnings: warnings });
+    const registryAuth = headerValue(request.headers['x-registry-auth']);
+    const registryAuthFrom = requestUrl.searchParams.get('registryAuthFrom');
+    const reference = decodePathParameter(serviceUpdateMatch[1]);
+    const { ID: serviceId } = await swarm.inspectService(reference);
+    await swarm.updateService(reference, version, await readJsonBody(request), {
+      rollback: requestUrl.searchParams.get('rollback') === 'previous',
+      ...(registryAuth ? { registryAuth } : {}),
+      ...(registryAuthFrom ? { registryAuthFrom } : {}),
+    }, checkNetworks);
+    const service = await swarm.inspectService(String(serviceId));
+    containers.events.emit('service', 'update', String(serviceId), { name: String(asRecord(service.Spec).Name ?? '') });
+    sendJson(response, 200, { Warnings: null });
     return;
   }
 
@@ -650,16 +493,14 @@ async function handleRequest(
   if (serviceMatch?.[1]) {
     const reference = decodePathParameter(serviceMatch[1]);
     if (request.method === 'GET') {
-      sendJson(response, 200, await swarm.inspectService(reference, parseBooleanParameter(requestUrl.searchParams.get('insertDefaults'))));
+      sendJson(response, 200, await swarm.inspectService(reference, booleanQuery(requestUrl.searchParams.get('insertDefaults'))));
       return;
     }
     if (request.method === 'DELETE') {
       const service = await swarm.inspectService(reference);
       const serviceId = String(service.ID ?? reference);
       const serviceName = String(asRecord(service.Spec).Name ?? reference);
-      const previousTasks = await swarm.listTasks({ service: [serviceId] });
-      await removeSwarmContainers(containers, await swarm.removeService(reference));
-      await releaseSwarmPluginTasks(previousTasks, plugins);
+      await swarm.removeService(reference);
       await syncSwarmTaskNetworkReservations(await containers.listNetworks(new URLSearchParams()), swarm, containers);
       containers.events.emit('service', 'destroy', serviceId, { name: serviceName });
       sendJson(response, 200, {});
@@ -668,8 +509,6 @@ async function handleRequest(
   }
 
   if (request.method === 'GET' && path === '/tasks') {
-    const tasks = await swarm.listTasks(decodeEventFilters(requestUrl.searchParams.get('filters')));
-    await refreshSwarmTaskStatuses(tasks, swarm, containers, plugins);
     sendJson(response, 200, await swarm.listTasks(decodeEventFilters(requestUrl.searchParams.get('filters'))));
     return;
   }
@@ -677,17 +516,15 @@ async function handleRequest(
   const taskLogsMatch = /^\/tasks\/(.+)\/logs$/.exec(path);
   if (request.method === 'GET' && taskLogsMatch?.[1]) {
     const reference = decodePathParameter(taskLogsMatch[1]);
-    const task = await swarm.inspectTask(reference);
-    const containerId = taskContainerIdFromApi(task);
-    await sendSwarmLogs(response, request, containers, containerId ? [containerId] : [], requestUrl.searchParams, apiVersion);
+    const { ID, Spec } = await swarm.inspectTask(reference);
+    await sendSwarmLogs(response, request, { id: [String(ID)] }, Spec, requestUrl.searchParams, apiVersion,
+      { containers, swarm, remote: swarmControl.logs });
     return;
   }
 
   const taskMatch = /^\/tasks\/(.+)$/.exec(path);
   if (request.method === 'GET' && taskMatch?.[1]) {
-    const reference = decodePathParameter(taskMatch[1]);
-    await refreshSwarmTaskStatuses([await swarm.inspectTask(reference)], swarm, containers, plugins);
-    sendJson(response, 200, await swarm.inspectTask(reference));
+    sendJson(response, 200, await swarm.inspectTask(decodePathParameter(taskMatch[1])));
     return;
   }
 
@@ -783,7 +620,7 @@ async function handleRequest(
   }
 
   if (request.method === 'GET' && path === '/system/df') {
-    sendJson(response, 200, await systemDataUsage(images, containers, requestUrl.searchParams));
+    sendJson(response, 200, await systemDiskUsage(images, containers, requestUrl.searchParams, apiVersion ?? ENGINE_API_VERSION));
     return;
   }
 
@@ -867,16 +704,14 @@ async function handleRequest(
     const body = await readJsonBody(request);
     const swarmInfo = await swarm.info();
     const swarmState = asRecord(swarmInfo.swarm).LocalNodeState;
-    const dataPathPort = typeof asRecord(swarmInfo.cluster).DataPathPort === 'number'
-      ? asRecord(swarmInfo.cluster).DataPathPort as number
-      : 4789;
+    const { dataPathPort, pools } = swarmNetworkSettings(swarmInfo.cluster);
     sendJson(response, 201, await containers.createNetwork(body,
-      swarmState === 'active' ? 'active' : swarmState === 'locked' ? 'locked' : 'inactive', dataPathPort));
+      swarmState === 'active' ? 'active' : swarmState === 'locked' ? 'locked' : 'inactive', dataPathPort, pools));
     return;
   }
 
   if (request.method === 'POST' && path === '/networks/prune') {
-    sendJson(response, 200, await containers.pruneNetworks(requestUrl.searchParams));
+    sendJson(response, 200, await containers.pruneNetworks(requestUrl.searchParams, await servicesByNetwork(swarm)));
     return;
   }
 
@@ -899,7 +734,7 @@ async function handleRequest(
       return;
     }
     if (request.method === 'DELETE') {
-      await containers.removeNetwork(reference);
+      await removeNetwork(reference, swarm, containers);
       response.statusCode = 204;
       response.end();
       return;
@@ -914,7 +749,7 @@ async function handleRequest(
       return;
     }
     if (request.method === 'DELETE') {
-      await containers.removeVolume(name, parseBooleanParameter(requestUrl.searchParams.get('force')));
+      await containers.removeVolume(name, booleanQuery(requestUrl.searchParams.get('force')));
       response.statusCode = 204;
       response.end();
       return;
@@ -937,7 +772,7 @@ async function handleRequest(
   if (request.method === 'GET' && containerInspectMatch?.[1]) {
     sendJson(response, 200, await containers.inspect(
       decodePathParameter(containerInspectMatch[1]),
-      parseBooleanParameter(requestUrl.searchParams.get('size')),
+      booleanQuery(requestUrl.searchParams.get('size')),
     ));
     return;
   }
@@ -973,34 +808,35 @@ async function handleRequest(
 
   const containerLogsMatch = /^\/containers\/(.+)\/logs$/.exec(path);
   if (request.method === 'GET' && containerLogsMatch?.[1]) {
+    parseLogOptions(requestUrl.searchParams);
     const contentType = logStreamContentType(await containers.hasTerminal(decodePathParameter(containerLogsMatch[1])), apiVersion);
-    const follow = parseBooleanParameter(requestUrl.searchParams.get('follow'));
-    if (follow) {
-      await containers.validateLogs(decodePathParameter(containerLogsMatch[1]), requestUrl.searchParams);
-      const controller = new AbortController();
-      const abort = (): void => {if (!response.writableEnded) {controller.abort(new Error('Log stream connection closed'));}};
-      request.once('aborted', abort);
-      response.once('close', abort);
+    await containers.validateLogs(decodePathParameter(containerLogsMatch[1]), requestUrl.searchParams);
+    const controller = new AbortController();
+    const abort = (): void => {if (!response.writableEnded) {controller.abort(new Error('Log stream connection closed'));}};
+    request.once('aborted', abort);
+    response.once('close', abort);
+    const output = containers.streamLogs(decodePathParameter(containerLogsMatch[1]), requestUrl.searchParams, controller.signal);
+    const begin = (): void => {
       response.statusCode = 200;
       response.setHeader('Content-Type', contentType);
       response.setHeader('Connection', 'close');
       response.flushHeaders();
-      try {
-        for await (const chunk of containers.streamLogs(decodePathParameter(containerLogsMatch[1]), requestUrl.searchParams, controller.signal)) {
-          if (controller.signal.aborted || response.destroyed) {break;}
-          if (!response.write(chunk)) {await waitForStreamDrain(response, controller.signal);}
-        }
-      } finally {
-        request.off('aborted', abort);
-        response.off('close', abort);
-        if (!response.writableEnded && !response.destroyed) {response.end();}
+    };
+    try {
+      if (booleanQuery(requestUrl.searchParams.get('follow'))) {begin();}
+      // A log that cannot be read gives an error as the answer.
+      for (let next = await output.next(); !next.done; next = await output.next()) {
+        if (!response.headersSent) {begin();}
+        if (controller.signal.aborted || response.destroyed) {break;}
+        if (!response.write(next.value)) {await waitForStreamDrain(response, controller.signal);}
       }
-      return;
+      if (!response.headersSent) {begin();}
+    } finally {
+      await output.return();
+      request.off('aborted', abort);
+      response.off('close', abort);
+      if (response.headersSent && !response.writableEnded && !response.destroyed) {response.end();}
     }
-    const content = await containers.logs(decodePathParameter(containerLogsMatch[1]), requestUrl.searchParams);
-    response.statusCode = 200;
-    response.setHeader('Content-Type', contentType);
-    response.end(content);
     return;
   }
 
@@ -1023,8 +859,8 @@ async function handleRequest(
   const containerStatsMatch = /^\/containers\/(.+)\/stats$/.exec(path);
   if (request.method === 'GET' && containerStatsMatch?.[1]) {
     const container = await containers.containers.get(decodePathParameter(containerStatsMatch[1]));
-    const stream = parseBooleanParameter(requestUrl.searchParams.get('stream') ?? 'true');
-    const oneShot = parseBooleanParameter(requestUrl.searchParams.get('one-shot'));
+    const stream = booleanQuery(requestUrl.searchParams.get('stream') ?? 'true');
+    const oneShot = booleanQuery(requestUrl.searchParams.get('one-shot'));
     if (!container.state.running || container.state.restarting) {
       sendJson(response, 200, { id: container.id, name: '/' + container.name, os_type: 'linux' });
       return;
@@ -1083,8 +919,10 @@ async function handleRequest(
         containerPath,
         request,
         containers.containers.dataRoot,
-        parseBooleanParameter(requestUrl.searchParams.get('copyUIDGID')),
-        parseBooleanParameter(requestUrl.searchParams.get('noOverwriteDirNonDir')),
+        {
+          copyUidGid: booleanQuery(requestUrl.searchParams.get('copyUIDGID')),
+          noOverwriteDirNonDir: booleanQuery(requestUrl.searchParams.get('noOverwriteDirNonDir')),
+        },
       );
       response.statusCode = 200;
       response.end();
@@ -1169,8 +1007,8 @@ async function handleRequest(
 
   const containerDeleteMatch = /^\/containers\/(.+)$/.exec(path);
   if (request.method === 'DELETE' && containerDeleteMatch?.[1]) {
-    const force = parseBooleanParameter(requestUrl.searchParams.get('force'));
-    const removeVolumes = parseBooleanParameter(requestUrl.searchParams.get('v'));
+    const force = booleanQuery(requestUrl.searchParams.get('force'));
+    const removeVolumes = booleanQuery(requestUrl.searchParams.get('v'));
     await containers.remove(decodePathParameter(containerDeleteMatch[1]), force, removeVolumes);
     response.statusCode = 204;
     response.end();
@@ -1182,7 +1020,7 @@ async function handleRequest(
     if (!reference) {throw new RequestApiError(400, 'container is required');}
     const config = await readOptionalJsonBody(request);
     if (!isJsonObject(config)) {throw new RequestApiError(400, 'Container configuration must be a JSON object');}
-    const pause = requestUrl.searchParams.has('pause') ? parseBooleanParameter(requestUrl.searchParams.get('pause')) : true;
+    const pause = requestUrl.searchParams.has('pause') ? booleanQuery(requestUrl.searchParams.get('pause')) : true;
     sendJson(response, 201, await containers.commitImage(reference, {
       ...(requestUrl.searchParams.has('repo') ? { repository: requestUrl.searchParams.get('repo')! } : {}),
       ...(requestUrl.searchParams.has('tag') ? { tag: requestUrl.searchParams.get('tag')! } : {}),
@@ -1195,37 +1033,27 @@ async function handleRequest(
   }
 
   if (request.method === 'GET' && path === '/images/json') {
-    const sharedSize = parseBooleanParameter(requestUrl.searchParams.get('shared-size'));
-    const showDigests = parseBooleanParameter(requestUrl.searchParams.get('digests'));
-    const showManifests = parseBooleanParameter(requestUrl.searchParams.get('manifests'));
-    const includeIdentity = parseBooleanParameter(requestUrl.searchParams.get('identity'));
+    const sharedSize = booleanQuery(requestUrl.searchParams.get('shared-size'));
+    const version = apiVersion ?? ENGINE_API_VERSION;
+    const showManifests = booleanQuery(requestUrl.searchParams.get('manifests'));
+    const includeIdentity = booleanQuery(requestUrl.searchParams.get('identity'));
     if (includeIdentity && !showManifests) {throw new RequestApiError(400, 'identity requires manifests=true');}
-    const [metadata, containerCounts] = await Promise.all([
+    const [metadata, containersByImage] = await Promise.all([
       images.listMetadata({ sharedSize, includeManifests: showManifests }),
-      containers.containers.imageUsageCounts(),
+      containers.containers.idsByImage(),
     ]);
     const recordsById = new Map(metadata.records.map((record) => [record.id, record]));
-    const descriptors = new Map<string, Promise<Record<string, unknown>>>();
-    const output: Array<Record<string, unknown>> = [];
-    for (const summary of filterImageSummaries(metadata.summaries, requestUrl.searchParams)) {
+    const listed = filterImageSummaries(metadata.summaries, requestUrl.searchParams)
+      .map((summary) => ({ ...summary, Containers: containersByImage.get(summary.Id)?.length ?? 0 }));
+    const output = await Promise.all(mergePlatforms(listed, metadata).map(async (summary) => {
       const record = recordsById.get(summary.Id);
-      const entry: Record<string, unknown> = {
-        ...summary,
-        RepoDigests: showDigests ? summary.RepoDigests : [],
-        Containers: containerCounts.get(summary.Id) ?? 0,
-      };
       const indexDigest = metadata.indexDigests.get(summary.Id);
-      if (indexDigest) {
-        let descriptor = descriptors.get(indexDigest);
-        if (!descriptor) {
-          descriptor = imageIndexDescriptor(images, indexDigest);
-          descriptors.set(indexDigest, descriptor);
-        }
-        entry.Descriptor = await descriptor;
-      }
-      if (showManifests && record) {entry.Manifests = await imageManifestSummaries(images, record);}
-      output.push(entry);
-    }
+      return listedImage({
+        ...summary,
+        ...(indexDigest ? { Descriptor: await imageIndexDescriptor(images, indexDigest) } : {}),
+        ...(showManifests && record ? { Manifests: await imageManifestSummaries(images, record, containersByImage) } : {}),
+      }, version);
+    }));
     sendJson(response, 200, output);
     return;
   }
@@ -1290,7 +1118,7 @@ async function handleRequest(
   }
 
   if (request.method === 'POST' && path === '/images/load') {
-    parseBooleanParameter(requestUrl.searchParams.get('quiet'));
+    booleanQuery(requestUrl.searchParams.get('quiet'));
     const loaded = await loadImageArchive(images, request, requestUrl.searchParams.getAll('platform'));
     const seenTargets = new Set<string>();
     for (const image of loaded) {
@@ -1336,7 +1164,7 @@ async function handleRequest(
 
   const imageInspectMatch = /^\/images\/(.+)\/json$/.exec(path);
   if (request.method === 'GET' && imageInspectMatch?.[1]) {
-    const manifests = parseBooleanParameter(requestUrl.searchParams.get('manifests'));
+    const manifests = booleanQuery(requestUrl.searchParams.get('manifests'));
     const platformValue = requestUrl.searchParams.get('platform');
     if (manifests && platformValue !== null) {throw new RequestApiError(400, 'manifests and platform cannot be used together');}
     const requested = await images.find(decodePathParameter(imageInspectMatch[1]));
@@ -1349,8 +1177,8 @@ async function handleRequest(
       result.RepoDigests = index?.repoDigests ?? [];
     }
     if (image.indexDigest) {result.Descriptor = await imageIndexDescriptor(images, image.indexDigest);}
-    if (manifests) {result.Manifests = await imageManifestSummaries(images, image);}
-    sendJson(response, 200, result);
+    if (manifests) {result.Manifests = await imageManifestSummaries(images, image, await containers.containers.idsByImage());}
+    sendJson(response, 200, inspectedImage(result, apiVersion ?? ENGINE_API_VERSION));
     return;
   }
 
@@ -1361,7 +1189,7 @@ async function handleRequest(
     sendJson(response, 200, await getImageAttestations(images, decodePathParameter(imageAttestationsMatch[1]), {
       ...(platforms[0] !== undefined ? { platform: platforms[0] } : {}),
       types: requestUrl.searchParams.getAll('type'),
-      includeStatement: parseBooleanParameter(requestUrl.searchParams.get('statement')),
+      includeStatement: booleanQuery(requestUrl.searchParams.get('statement')),
     }));
     return;
   }
@@ -1392,8 +1220,8 @@ async function handleRequest(
   if (request.method === 'DELETE' && imageDeleteMatch?.[1]) {
     const reference = decodePathParameter(imageDeleteMatch[1]);
     const image = await images.find(reference);
-    const force = parseBooleanParameter(requestUrl.searchParams.get('force'));
-    const noPrune = parseBooleanParameter(requestUrl.searchParams.get('noprune'));
+    const force = booleanQuery(requestUrl.searchParams.get('force'));
+    const noPrune = booleanQuery(requestUrl.searchParams.get('noprune'));
     const candidates = await images.removalCandidates(reference, image);
     const parents = new Map<string, string>();
     if (!noPrune) {
@@ -1440,6 +1268,9 @@ async function streamEvents(
 ): Promise<void> {
   const since = query.has('since') ? parseEventTimestamp(query.get('since')!, 'since') : undefined;
   const until = query.has('until') ? parseEventTimestamp(query.get('until')!, 'until') : undefined;
+  if (since !== undefined && until !== undefined && since > until) {
+    throw new RequestApiError(400, '`since` time (' + Math.floor(since / 1e9) + ') cannot be after `until` time (' + Math.floor(until / 1e9) + ')');
+  }
   const filters = decodeEventFilters(query.get('filters'));
   const queue: EngineEvent[] = [];
   let wake: (() => void) | undefined;
@@ -1448,6 +1279,7 @@ async function streamEvents(
     .map((event) => eventForApiVersion(event, apiVersion))
     .filter((event) => eventMatches(event, filters));
   const unsubscribe = events.subscribe((rawEvent) => {
+    if (rawEvent.internal) {return;}
     const event = eventForApiVersion(rawEvent, apiVersion);
     if ((since === undefined || event.timeNano >= since) && (until === undefined || event.timeNano <= until) && eventMatches(event, filters)) {
       queue.push(event);
@@ -1496,1080 +1328,28 @@ function eventForApiVersion(event: EngineEvent, apiVersion: string): EngineEvent
   return { ...event, Actor: { ...event.Actor, Attributes: attributes } };
 }
 
-async function startSwarmTasks(
-  tasks: readonly Record<string, unknown>[],
-  swarm: SwarmEngine,
-  images: ImageStore,
-  containers: ContainerEngine,
-  config: EngineConfig,
-  registryAuthHeader: string | undefined,
-  plugins: PluginEngine,
-): Promise<string[]> {
-  const warnings: string[] = [];
-  const localNodeId = String(asRecord((await swarm.info()).swarm).NodeID ?? '');
-  for (const task of tasks) {
-    const taskId = typeof task.ID === 'string' ? task.ID : '';
-    const nodeId = typeof task.NodeID === 'string' ? task.NodeID : '';
-    if (!taskId || !nodeId || nodeId !== localNodeId) {continue;}
-    try {
-      const taskService = await swarm.inspectService(String(task.ServiceID ?? ''));
-      const serviceSpec = asRecord(taskService.Spec);
-      const result = await executeSwarmTask(task, serviceSpec, {
-        swarm,
-        images,
-        containers,
-        plugins,
-        config,
-        ...(registryAuthHeader !== undefined ? { registryAuthHeader } : {}),
-        claimTask: () => swarm.claimTask(taskId),
-        updateTaskRuntime: async (id, value) => {
-          await swarm.updateTaskRuntime(id, value);
-          await syncSwarmTaskNetworkReservations(await containers.listNetworks(new URLSearchParams()), swarm, containers);
-        },
-      });
-      warnings.push(...result.warnings);
-    } catch (error) {
-      const message = errorMessage(error);
-      warnings.push('task ' + (typeof task.Name === 'string' ? task.Name : taskId) + ': ' + message);
-    }
-  }
-  return warnings;
-}
-
-type SwarmTaskRuntimeUpdate = Parameters<SwarmEngine['updateTaskRuntime']>[1];
-type SwarmTaskResource = Readonly<{
-  data: Buffer;
-  name?: string;
-  templating?: unknown;
-  driver?: unknown;
-}>;
-type SwarmTaskResourceData = ReadonlyMap<string, SwarmTaskResource>;
-type SwarmTaskExecutionContext = Readonly<{
-  swarm: SwarmEngine;
-  images: ImageStore;
-  containers: ContainerEngine;
-  plugins: PluginEngine;
-  config: EngineConfig;
-  registryAuthHeader?: string;
-  claimTask: () => Promise<boolean>;
-  updateTaskRuntime: (taskId: string, value: SwarmTaskRuntimeUpdate) => Promise<void>;
-  resourceData?: SwarmTaskResourceData;
-  recoverExisting?: boolean;
-  assignmentNetworks?: readonly Record<string, unknown>[];
-}>;
-
-async function executeSwarmTask(
-  task: Record<string, unknown>,
-  serviceSpec: Record<string, unknown>,
-  context: SwarmTaskExecutionContext,
-): Promise<Readonly<{ warnings: readonly string[]; containerId?: string }>> {
-  const warnings: string[] = [];
-  const taskId = typeof task.ID === 'string' ? task.ID : '';
-  const nodeId = typeof task.NodeID === 'string' ? task.NodeID : '';
-  if (!taskId || !nodeId) {return { warnings };}
-  let containerId: string | undefined;
-  let taskFileDirectory: string | undefined;
-  try {
-    const taskSpec = asRecord(task.Spec);
-    if (taskSpec.Runtime === 'plugin') {
-      if (!await context.claimTask()) {return { warnings };}
-      if (context.recoverExisting) {
-        await context.updateTaskRuntime(taskId, { state: 'preparing', message: 'plugin task is preparing' });
-      }
-      await context.updateTaskRuntime(taskId, { state: 'starting', message: 'preparing plugin' });
-      const plugin = await context.plugins.prepareSwarmTask(taskId, String(task.ServiceID ?? ''), asRecord(taskSpec.PluginSpec));
-      const pluginState = plugin.Enabled ? 'enabled' : 'disabled';
-      await context.updateTaskRuntime(taskId, { state: 'running', message: 'plugin is ' + pluginState });
-      context.containers.events.emit('task', 'start', taskId, {
-        name: typeof task.Name === 'string' ? task.Name : taskId,
-        service: String(task.ServiceID ?? ''),
-        plugin: plugin.Id,
-      });
-      return { warnings };
-    }
-    if (context.recoverExisting) {
-      const existing = await findSwarmTaskContainer(taskId, context.containers);
-      if (existing) {
-        containerId = existing;
-        const inspect = await context.containers.inspect(existing);
-        const state = asRecord(inspect.State);
-        if (state.Running === true) {
-          const assignedReservations = isJsonObject(task.NetworkReservations)
-            ? parseSwarmTaskNetworkReservations(task.NetworkReservations)
-            : {};
-          const networkAttachments = context.assignmentNetworks
-            ? swarmTaskNetworkAttachments(context.assignmentNetworks, asRecord(inspect.NetworkSettings), assignedReservations)
-            : [];
-          await context.updateTaskRuntime(taskId, {
-            state: 'running', message: 'started', containerId: existing,
-            ...(typeof state.Pid === 'number' ? { pid: state.Pid } : {}),
-            ...(networkAttachments.length > 0 ? { networksAttachments: networkAttachments } : {}),
-          });
-          return { warnings, containerId: existing };
-        }
-        const exitCode = typeof state.ExitCode === 'number' ? state.ExitCode : 1;
-        const mode = asRecord(serviceSpec.Mode);
-        const isJob = Object.hasOwn(mode, 'ReplicatedJob') || Object.hasOwn(mode, 'GlobalJob');
-        const taskState = isJob && exitCode === 0 ? 'complete' : 'failed';
-        await context.updateTaskRuntime(taskId, {
-          state: taskState,
-          message: taskState === 'complete' ? 'task completed' : 'container exited',
-          ...(taskState === 'complete' ? { desiredState: 'complete' } : {}),
-          containerId: existing,
-          exitCode,
-          ...(typeof state.Pid === 'number' ? { pid: state.Pid } : {}),
-        });
-        return { warnings, containerId: existing };
-      }
-    }
-    if (!await context.claimTask()) {return { warnings };}
-    if (context.recoverExisting) {
-      await context.updateTaskRuntime(taskId, { state: 'preparing', message: 'task is preparing' });
-    }
-    const rawContainerSpec = asRecord(taskSpec.ContainerSpec);
-    const templateContext = swarmTemplateContext(task, serviceSpec, await context.swarm.localNodeDescription());
-    const containerSpec = expandSwarmContainerSpec(rawContainerSpec, templateContext);
-    const imageReference = typeof containerSpec.Image === 'string' ? containerSpec.Image : '';
-    if (!imageReference) {throw new RequestApiError(400, 'Task ContainerSpec requires an image');}
-    const endpointSpec = asRecord(serviceSpec.EndpointSpec);
-    const serviceName = typeof serviceSpec.Name === 'string' ? serviceSpec.Name : '';
-    const taskNetworking = await resolveSwarmTaskNetworking(taskSpec, serviceSpec, serviceName, context.containers, context.swarm);
-    const networkReservations = isJsonObject(task.NetworkReservations)
-      ? parseSwarmTaskNetworkReservations(task.NetworkReservations)
-      : await reserveSwarmTaskNetworkAddresses(taskId, taskNetworking.networks, context.swarm, context.containers);
-    await syncSwarmTaskNetworkReservations(taskNetworking.networks, context.swarm, context.containers);
-    const networkingConfig = swarmTaskNetworkingConfig(taskNetworking, networkReservations);
-    const networkMode = taskNetworking.networkMode;
-    const unsupported = serviceTaskUnsupportedReason(taskSpec, containerSpec, serviceSpec, endpointSpec, networkMode);
-    if (unsupported) {throw new ImageEngineError(501, unsupported);}
-
-    try {await context.images.find(imageReference);}
-    catch (error) {
-      if (statusCodeForError(error) !== 404) {throw error;}
-      const parsed = parseImageReference(imageReference);
-      const pullReference = parsed.digest || parsed.tag ? imageReference : imageReference + ':latest';
-      const auth = decodeRegistryAuthHeader(context.registryAuthHeader, parsed.registry);
-      await pullImage(context.images, pullReference, {
-        insecureRegistries: context.config.insecureRegistries,
-        ...(auth ? { auth } : {}),
-      });
-    }
-
-    const labels = asRecord(containerSpec.Labels);
-    const containerLabels: Record<string, string> = Object.fromEntries(
-      Object.entries(labels).filter((entry): entry is [string, string] => typeof entry[1] === 'string'),
-    );
-    const taskName = typeof task.Name === 'string' ? task.Name : taskId;
-    Object.assign(containerLabels, {
-      'com.docker.swarm.service.id': String(task.ServiceID ?? ''),
-      'com.docker.swarm.service.name': serviceName,
-      'com.docker.swarm.task.id': taskId,
-      'com.docker.swarm.task.name': taskName,
-      'com.docker.swarm.node.id': nodeId,
-    });
-    const hostConfig = swarmTaskHostConfig(taskSpec, containerSpec, endpointSpec, networkMode ?? 'bridge');
-    const taskFiles = await prepareSwarmTaskFiles(
-      containerSpec,
-      rawContainerSpec,
-      context.swarm,
-      context.containers.containers.dataRoot,
-      templateContext,
-      context.resourceData,
-    );
-    if (taskFiles) {
-      taskFileDirectory = taskFiles.directory;
-      hostConfig.value.Mounts = [
-        ...(Array.isArray(hostConfig.value.Mounts) ? hostConfig.value.Mounts : []),
-        ...taskFiles.mounts,
-      ];
-    }
-    const created = await context.containers.create({
-      Image: imageReference,
-      ...(Array.isArray(containerSpec.Command) ? { Entrypoint: stringArrayField(containerSpec.Command) } : {}),
-      ...(Array.isArray(containerSpec.Args) ? { Cmd: stringArrayField(containerSpec.Args) } : {}),
-      Env: stringArrayField(containerSpec.Env),
-      ...(typeof containerSpec.Dir === 'string' && containerSpec.Dir ? { WorkingDir: containerSpec.Dir } : {}),
-      ...(typeof containerSpec.User === 'string' && containerSpec.User ? { User: containerSpec.User } : {}),
-      ...(typeof containerSpec.Hostname === 'string' && containerSpec.Hostname ? { Hostname: containerSpec.Hostname } : {}),
-      Tty: containerSpec.TTY === true,
-      OpenStdin: containerSpec.OpenStdin === true,
-      ...(typeof containerSpec.StopSignal === 'string' ? { StopSignal: containerSpec.StopSignal } : {}),
-      ...(typeof containerSpec.StopGracePeriod === 'number'
-        ? { StopTimeout: Math.ceil(containerSpec.StopGracePeriod / 1_000_000_000) } : {}),
-      ...(containerSpec.Healthcheck !== undefined ? { Healthcheck: containerSpec.Healthcheck } : {}),
-      Labels: containerLabels,
-      ...(Object.keys(hostConfig.exposedPorts).length > 0 ? { ExposedPorts: hostConfig.exposedPorts } : {}),
-      HostConfig: hostConfig.value,
-      ...(networkingConfig ? { NetworkingConfig: networkingConfig } : {}),
-    }, taskName.replace(/[^A-Za-z0-9_.-]/g, '-'), undefined, {
-      allowNonAttachableSwarmNetworks: true,
-      swarmTaskNetworkReservations: networkReservations,
-      ...(taskFiles ? {
-        swarmFileDirectory: taskFiles.directory,
-        swarmFileMounts: taskFiles.ownership,
-      } : {}),
-    });
-    taskFileDirectory = undefined;
-    containerId = created.Id;
-    if (networkMode === 'host' && Array.isArray(endpointSpec.Ports) && endpointSpec.Ports.length > 0) {
-      const warning = 'Published ports are discarded when using host network mode';
-      if (!warnings.includes(warning)) {warnings.push(warning);}
-    }
-    await context.updateTaskRuntime(taskId, { state: 'starting', message: 'container created', containerId });
-    await context.containers.start(containerId);
-    const inspect = await context.containers.inspect(containerId);
-    const containerState = asRecord(inspect.State);
-    const networkSettings = asRecord(inspect.NetworkSettings);
-    const portStatus = swarmTaskPortStatus(endpointSpec, networkSettings, networkMode);
-    const networkAttachments = swarmTaskNetworkAttachments(taskNetworking.networks, networkSettings, networkReservations);
-    await context.updateTaskRuntime(taskId, {
-      state: 'running', message: 'started', containerId,
-      ...(typeof containerState.Pid === 'number' ? { pid: containerState.Pid } : {}),
-      ...(portStatus ? { portStatus } : {}),
-      ...(networkAttachments.length > 0 ? { networksAttachments: networkAttachments } : {}),
-    });
-    context.containers.events.emit('task', 'start', taskId, { name: taskName, service: String(task.ServiceID ?? ''), container: containerId });
-    warnings.push(...created.Warnings);
-    return { warnings, containerId };
-  } catch (error) {
-    const message = errorMessage(error);
-    await context.updateTaskRuntime(taskId, {
-      state: containerId ? 'failed' : 'rejected',
-      message: containerId ? 'container failed to start' : 'task was rejected',
-      ...(containerId ? { containerId } : {}),
-      error: message,
-    });
-    context.containers.events.emit('task', 'die', taskId, { name: String(task.Name ?? taskId), error: message });
-    warnings.push('task ' + (typeof task.Name === 'string' ? task.Name : taskId) + ': ' + message);
-    return { warnings, ...(containerId ? { containerId } : {}) };
-  } finally {
-    if (taskFileDirectory) {await rm(taskFileDirectory, { recursive: true, force: true }).catch(() => undefined);}
-  }
-}
-
-export async function startAssignedSwarmTask(
-  envelope: WorkerTaskEnvelope,
-  swarm: SwarmEngine,
-  images: ImageStore,
-  containers: ContainerEngine,
-  plugins: PluginEngine,
-  config: EngineConfig,
-  report: (taskId: string, status: WorkerTaskStatus) => Promise<void>,
-): Promise<string | undefined> {
-  const localNodeId = String(asRecord((await swarm.info()).swarm).NodeID ?? '');
-  for (const network of envelope.networks ?? []) {
-    await containers.importSwarmNetwork(network, envelope.dataPathPort ?? 4789, localNodeId);
-  }
-  const resourceData = new Map<string, SwarmTaskResource>();
-  for (const resource of envelope.resources) {
-    if (typeof resource.kind === 'string' && typeof resource.reference === 'string' && typeof resource.data === 'string') {
-      resourceData.set(resource.kind + ':' + resource.reference, {
-        data: Buffer.from(resource.data, 'base64'),
-        ...(typeof resource.name === 'string' ? { name: resource.name } : {}),
-        ...(resource.templating !== undefined ? { templating: resource.templating } : {}),
-        ...(resource.driver !== undefined ? { driver: resource.driver } : {}),
-      });
-    }
-  }
-  const taskId = typeof envelope.task.ID === 'string' ? envelope.task.ID : '';
-  const result = await executeSwarmTask(envelope.task, asRecord(envelope.service.Spec), {
-    swarm, images, containers, plugins, config, claimTask: async () => true, resourceData, recoverExisting: true,
-    ...(envelope.networks ? { assignmentNetworks: envelope.networks } : {}),
-    updateTaskRuntime: async (id, value) => {
-      try {
-        await report(id, {
-          state: value.state,
-          message: value.message,
-          ...(value.containerId ? { containerId: value.containerId } : {}),
-          ...(value.pid !== undefined ? { pid: value.pid } : {}),
-          ...(value.exitCode !== undefined ? { exitCode: value.exitCode } : {}),
-          ...(value.error ? { error: value.error } : {}),
-          ...(value.portStatus ? { portStatus: value.portStatus } : {}),
-          ...(value.networksAttachments !== undefined ? { networksAttachments: value.networksAttachments } : {}),
-        });
-      } catch (error) {
-        console.error('Swarm worker task status update failed:', id, error instanceof Error ? error.message : String(error));
-      }
-    },
-  });
-  return result.containerId ?? (taskId ? await findSwarmTaskContainer(taskId, containers) : undefined);
-}
-
-export async function stopAssignedSwarmTask(
-  taskId: string,
-  containerId: string | undefined,
-  containers: ContainerEngine,
-  plugins: PluginEngine,
-): Promise<void> {
-  await plugins.releaseSwarmTask(taskId);
-  const target = containerId ?? await findSwarmTaskContainer(taskId, containers);
-  if (!target) {return;}
-  await containers.stop(target).catch((error: unknown) => {if (statusCodeForError(error) !== 404) {throw error;}});
-  await containers.remove(target, true, true).catch((error: unknown) => {if (statusCodeForError(error) !== 404) {throw error;}});
-}
-
-export async function removeStaleAssignedSwarmTasks(
-  assignedTaskIds: readonly string[],
-  swarm: SwarmEngine,
-  containers: ContainerEngine,
-  plugins: PluginEngine,
-): Promise<void> {
-  const localNodeId = String(asRecord((await swarm.info()).swarm).NodeID ?? '');
-  const assigned = new Set(assignedTaskIds);
-  const summaries = await containers.list(new URLSearchParams('all=1'));
-  for (const summary of summaries) {
-    const labels = asRecord(summary.Labels);
-    const taskId = labels['com.docker.swarm.task.id'];
-    if (labels['com.docker.swarm.node.id'] !== localNodeId || typeof taskId !== 'string' || assigned.has(taskId)) {continue;}
-    await stopAssignedSwarmTask(taskId, typeof summary.Id === 'string' ? summary.Id : undefined, containers, plugins);
-  }
-  await plugins.releaseStaleSwarmTasks(assignedTaskIds);
-}
-
-export async function refreshAssignedSwarmTask(
-  envelope: WorkerTaskEnvelope,
-  containerId: string | undefined,
-  swarm: SwarmEngine,
-  containers: ContainerEngine,
-  plugins: PluginEngine,
-  report: (taskId: string, status: WorkerTaskStatus) => Promise<void>,
-): Promise<void> {
-  const localNodeId = String(asRecord((await swarm.info()).swarm).NodeID ?? '');
-  for (const network of envelope.networks ?? []) {
-    await containers.importSwarmNetwork(network, envelope.dataPathPort ?? 4789, localNodeId);
-  }
-  const taskId = typeof envelope.task.ID === 'string' ? envelope.task.ID : '';
-  const taskSpec = asRecord(envelope.task.Spec);
-  if (taskId && taskSpec.Runtime === 'plugin') {
-    const pluginSpec = asRecord(taskSpec.PluginSpec);
-    const serviceId = String(envelope.task.ServiceID ?? '');
-    if (await plugins.swarmTaskMatches(taskId, serviceId, pluginSpec.Disabled === true)) {return;}
-    await plugins.releaseSwarmTask(taskId);
-    await report(taskId, { state: 'failed', message: 'plugin no longer matches its service specification' });
-    return;
-  }
-  const id = containerId ?? (taskId ? await findSwarmTaskContainer(taskId, containers) : undefined);
-  if (!taskId || !id) {return;}
-  try {
-    const inspect = await containers.inspect(id);
-    const state = asRecord(inspect.State);
-    if (state.Running === true) {return;}
-    const exitCode = typeof state.ExitCode === 'number' ? state.ExitCode : 1;
-    const mode = asRecord(asRecord(envelope.service.Spec).Mode);
-    const isJob = Object.hasOwn(mode, 'ReplicatedJob') || Object.hasOwn(mode, 'GlobalJob');
-    const taskState = isJob && exitCode === 0 ? 'complete' : 'failed';
-    await report(taskId, {
-      state: taskState,
-      message: taskState === 'complete' ? 'task completed' : 'container exited',
-      containerId: id,
-      exitCode,
-      ...(typeof state.Pid === 'number' ? { pid: state.Pid } : {}),
-      ...(typeof state.Error === 'string' && state.Error ? { error: state.Error } : {}),
-    });
-  } catch (error) {
-    if (statusCodeForError(error) !== 404) {throw error;}
-    await report(taskId, { state: 'failed', message: 'task container is no longer available', containerId: id });
-  }
-}
-
-async function findSwarmTaskContainer(taskId: string, containers: ContainerEngine): Promise<string | undefined> {
-  const summaries = await containers.list(new URLSearchParams('all=1'));
-  const match = summaries.find((summary) => asRecord(summary.Labels)['com.docker.swarm.task.id'] === taskId);
-  return typeof match?.Id === 'string' ? match.Id : undefined;
-}
-
-type SwarmTaskFileMount = Readonly<{
-  source: string;
-  kind: 'secret' | 'config';
-  mode: number;
-  uid?: string;
-  gid?: string;
-}>;
-type PreparedSwarmTaskFiles = Readonly<{
-  directory: string;
-  mounts: readonly Record<string, unknown>[];
-  ownership: readonly SwarmTaskFileMount[];
-}>;
-
-async function prepareSwarmTaskFiles(
-  containerSpec: Record<string, unknown>,
-  rawContainerSpec: Record<string, unknown>,
-  swarm: SwarmEngine,
-  dataRoot: string,
-  templateContext: SwarmTemplateContext,
-  resourceData?: SwarmTaskResourceData,
-): Promise<PreparedSwarmTaskFiles | undefined> {
-  const files: Readonly<{
-    kind: 'secret' | 'config';
-    reference: string;
-    destination: string;
-    data: Buffer;
-    templateTarget?: string;
-    templating?: unknown;
-    mode: number;
-    uid?: string;
-    gid?: string;
-  }>[] = [];
-  const templateResources: {
-    kind: 'secret' | 'config';
-    reference: string;
-    data: Buffer;
-    templateTarget?: string;
-    templating?: unknown;
-  }[] = [];
-  const destinations = new Set<string>();
-
-  for (const [kind, references, idField, nameField] of [
-    ['secret', containerSpec.Secrets, 'SecretID', 'SecretName'],
-    ['config', containerSpec.Configs, 'ConfigID', 'ConfigName'],
-  ] as const) {
-    if (references === undefined) {continue;}
-    if (!Array.isArray(references)) {throw new ImageEngineError(400, 'ContainerSpec.' + (kind === 'secret' ? 'Secrets' : 'Configs') + ' must be an array');}
-    for (const value of references) {
-      if (!isJsonObject(value)) {throw new ImageEngineError(400, 'Swarm ' + kind + ' reference must be an object');}
-      if (kind === 'config' && value.Runtime !== undefined && value.Runtime !== null) {
-        throw new ImageEngineError(501, 'Swarm runtime config delivery is not available in the local task runtime');
-      }
-      const resourceReference = typeof value[idField] === 'string' && value[idField]
-        ? value[idField] as string
-        : typeof value[nameField] === 'string' && value[nameField] ? value[nameField] as string : '';
-      if (!resourceReference) {throw new ImageEngineError(400, 'Swarm ' + kind + ' reference requires ' + idField + ' or ' + nameField);}
-      const file = value.File === undefined || value.File === null ? {} : value.File;
-      if (!isJsonObject(file)) {throw new ImageEngineError(400, 'Swarm ' + kind + ' File must be an object');}
-      const assignedResource = resourceData?.get(kind + ':' + resourceReference);
-      const resource = assignedResource ? undefined
-        : kind === 'secret' ? await swarm.inspectSecret(resourceReference) : await swarm.inspectConfig(resourceReference);
-      const resourceSpec = assignedResource
-        ? { Name: assignedResource.name, Templating: assignedResource.templating, Driver: assignedResource.driver }
-        : asRecord(resource?.Spec);
-      const resourceName = typeof value[nameField] === 'string' && value[nameField]
-        ? value[nameField] as string
-        : typeof resourceSpec.Name === 'string' ? resourceSpec.Name : resourceReference;
-      const fileName = file.Name === undefined || file.Name === null ? '' : file.Name;
-      if (typeof fileName !== 'string') {throw new ImageEngineError(400, 'Swarm ' + kind + ' File.Name must be a string');}
-      const destination = swarmFileDestination(kind, fileName || resourceName);
-      if ([...destinations].some((previous) => destination === previous
-        || destination.startsWith(previous + '/') || previous.startsWith(destination + '/'))) {
-        throw new ImageEngineError(400, 'Swarm secret and config targets must be distinct files: ' + destination);
-      }
-      destinations.add(destination);
-      const rawMode = file.Mode;
-      const mode = rawMode === undefined || rawMode === null ? 0o444 : rawMode;
-      if (typeof mode !== 'number' || !Number.isSafeInteger(mode) || mode < 0 || mode > 0o7777) {
-        throw new ImageEngineError(400, 'Swarm ' + kind + ' File.Mode must be a file permission mode from 0 to 07777');
-      }
-      const uid = optionalSwarmFileIdentity(file.UID, kind, 'UID');
-      const gid = optionalSwarmFileIdentity(file.GID, kind, 'GID');
-      const data = assignedResource?.data ?? (kind === 'secret'
-        ? await swarm.secretData(resourceReference)
-        : await swarm.configData(resourceReference));
-      const templateTarget = typeof file.Name === 'string' ? file.Name : undefined;
-      const templating = resourceSpec.Templating;
-      templateResources.push({ kind, reference: resourceReference, data, ...(templateTarget !== undefined ? { templateTarget } : {}), ...(templating !== undefined ? { templating } : {}) });
-      files.push({
-        kind,
-        reference: resourceReference,
-        destination,
-        data,
-        ...(templateTarget !== undefined ? { templateTarget } : {}),
-        ...(templating !== undefined ? { templating } : {}),
-        mode,
-        ...(uid !== undefined ? { uid } : {}),
-        ...(gid !== undefined ? { gid } : {}),
-      });
-    }
-  }
-  if (files.length === 0) {return undefined;}
-
-  const resourcesByTarget = new Map<string, (typeof templateResources)[number]>();
-  for (const resource of templateResources) {
-    if (resource.templateTarget !== undefined) {
-      const key = resource.kind + ':' + resource.templateTarget;
-      if (!resourcesByTarget.has(key)) {resourcesByTarget.set(key, resource);}
-    }
-  }
-  const renderedResources = new Map<string, Buffer>();
-  const resourcesBeingRendered = new Set<string>();
-  const renderResource = (resource: (typeof templateResources)[number]): Buffer => {
-    const key = resource.kind + ':' + resource.reference;
-    const cached = renderedResources.get(key);
-    if (cached) {return cached;}
-    if (resourcesBeingRendered.has(key)) {throw new Error('cyclic Swarm resource template reference: ' + key);}
-    resourcesBeingRendered.add(key);
-    try {
-      const driverName = typeof asRecord(resource.templating).Name === 'string'
-        ? asRecord(resource.templating).Name as string : '';
-      let result = resource.data;
-      if (driverName) {
-        if (driverName !== 'golang') {throw new Error('unsupported Swarm template driver: ' + driverName);}
-        const functions: SwarmPayloadTemplateFunctions = {
-          env: (name) => swarmTemplateEnvironment(rawContainerSpec.Env, name),
-          secret: (target) => {
-            const dependency = resourcesByTarget.get('secret:' + target);
-            if (!dependency) {throw new Error('secret target ' + target + ' not found');}
-            return renderResource(dependency).toString('utf8');
-          },
-          config: (target) => {
-            const dependency = resourcesByTarget.get('config:' + target);
-            if (!dependency) {throw new Error('config target ' + target + ' not found');}
-            return renderResource(dependency).toString('utf8');
-          },
-        };
-        result = Buffer.from(expandSwarmTemplate(resource.data.toString('utf8'), templateContext, functions), 'utf8');
-      }
-      renderedResources.set(key, result);
-      return result;
-    } finally {
-      resourcesBeingRendered.delete(key);
-    }
-  };
-  for (let index = 0; index < files.length; index += 1) {
-    const file = files[index]!;
-    const resource = templateResources[index]!;
-    files[index] = { ...file, data: renderResource(resource) };
-  }
-
-  if (process.platform !== 'linux') {throw new ImageEngineError(501, 'Swarm secret and config files require Linux tmpfs support');}
-  let filesystem;
-  try {filesystem = await statfs('/dev/shm');}
-  catch (error) {throw new ImageEngineError(501, 'Swarm secret and config files require a mounted host tmpfs at /dev/shm', { cause: error });}
-  if (filesystem.type !== 0x01021994) {
-    throw new ImageEngineError(501, 'Swarm secret and config files require a mounted host tmpfs at /dev/shm');
-  }
-  const requiredBytes = files.reduce((total, file) => total + file.data.length, 0);
-  if (requiredBytes > filesystem.bavail * filesystem.bsize) {
-    throw new ImageEngineError(500, 'The host tmpfs does not have enough free space for Swarm secret and config files');
-  }
-  const directory = await mkdtemp(swarmFileDirectoryPrefix(dataRoot));
-  const mounts: Record<string, unknown>[] = [];
-  const ownership: SwarmTaskFileMount[] = [];
-  try {
-    for (let index = 0; index < files.length; index += 1) {
-      const file = files[index]!;
-      const source = join(directory, 'file-' + index);
-      await writeFile(source, file.data, { flag: 'wx', mode: 0o600 });
-      mounts.push({ Type: 'bind', Source: source, Target: file.destination, ReadOnly: true });
-      ownership.push({ source, kind: file.kind, mode: file.mode, ...(file.uid !== undefined ? { uid: file.uid } : {}), ...(file.gid !== undefined ? { gid: file.gid } : {}) });
-    }
-    return { directory, mounts, ownership };
-  } catch (error) {
-    await rm(directory, { recursive: true, force: true }).catch(() => undefined);
-    throw error;
-  }
-}
-
-function swarmTemplateEnvironment(value: unknown, name: string): string {
-  if (!Array.isArray(value)) {return '';}
-  for (const entry of value) {
-    if (typeof entry !== 'string') {continue;}
-    const separator = entry.indexOf('=');
-    if (separator >= 0 && entry.slice(0, separator) === name) {return entry.slice(separator + 1);}
-  }
-  return '';
-}
-
-function swarmFileDestination(kind: 'secret' | 'config', name: string): string {
-  if (!name || name.includes('\0') || name.endsWith('/')) {
-    throw new ImageEngineError(400, 'Swarm ' + kind + ' target must name an absolute file path');
-  }
-  const parts = name.split('/');
-  if (parts.includes('..') || parts.includes('.')) {throw new ImageEngineError(400, 'Swarm ' + kind + ' target cannot contain dot path components');}
-  const destination = name.startsWith('/') ? posix.normalize(name)
-    : kind === 'secret' ? posix.normalize(posix.join('/run/secrets', name)) : posix.normalize(posix.join('/', name));
-  if (destination === '/' || !destination.startsWith('/')) {
-    throw new ImageEngineError(400, 'Swarm ' + kind + ' target must name an absolute file path');
-  }
-  return destination;
-}
-
-function optionalSwarmFileIdentity(value: unknown, kind: 'secret' | 'config', field: 'UID' | 'GID'): string | undefined {
-  if (value === undefined || value === null || value === '') {return undefined;}
-  if (typeof value !== 'string' || value.includes('\0')) {
-    throw new ImageEngineError(400, 'Swarm ' + kind + ' File.' + field + ' must be a numeric ID or name');
-  }
-  return value;
-}
-
-function serviceTaskUnsupportedReason(
-  taskSpec: Record<string, unknown>,
-  containerSpec: Record<string, unknown>,
-  serviceSpec: Record<string, unknown>,
-  endpointSpec: Record<string, unknown>,
-  networkMode: 'bridge' | 'host',
-): string | undefined {
-  const networks = swarmTaskNetworks(taskSpec, serviceSpec);
-  const hostNetwork = networks[0];
-  if (networkMode === 'host' && hostNetwork) {
-    if (Array.isArray(hostNetwork.Aliases) && hostNetwork.Aliases.length > 0) {
-      return 'Swarm host network aliases are not available on this node';
-    }
-    if (hostNetwork.DriverOpts !== undefined
-      && (!isJsonObject(hostNetwork.DriverOpts) || Object.keys(hostNetwork.DriverOpts).length > 0)) {
-      return 'Swarm host network driver options are not available on this node';
-    }
-  }
-  return undefined;
-}
-
-function swarmTaskNetworks(
-  taskSpec: Record<string, unknown>,
-  serviceSpec: Record<string, unknown>,
-): readonly Record<string, unknown>[] {
-  const taskNetworks = swarmTaskNetworkArray(taskSpec.Networks, 'TaskTemplate.Networks');
-  const serviceNetworks = swarmTaskNetworkArray(serviceSpec.Networks, 'Networks');
-  const selected = taskNetworks.length > 0 ? taskNetworks : serviceNetworks;
-  return selected.map((network, index) => {
-    if (!isJsonObject(network)) {throw new ImageEngineError(400, 'Swarm network attachment ' + index + ' must be an object');}
-    if (typeof network.Target !== 'string' || network.Target.trim() === '') {
-      throw new ImageEngineError(400, 'Swarm network attachment ' + index + ' requires a Target');
-    }
-    return network;
-  });
-}
-
-function swarmTaskNetworkArray(value: unknown, field: string): readonly unknown[] {
-  if (value === undefined) {return [];}
-  if (!Array.isArray(value)) {throw new ImageEngineError(400, 'Swarm ' + field + ' must be an array');}
-  return value;
-}
-
-async function resolveSwarmTaskNetworking(
-  taskSpec: Record<string, unknown>,
-  serviceSpec: Record<string, unknown>,
-  serviceName: string,
-  containers: ContainerEngine,
-  swarm: SwarmEngine,
-): Promise<Readonly<{
-  networkMode: 'bridge' | 'host';
-  networkingConfig?: Record<string, unknown>;
-  networks: readonly Record<string, unknown>[];
-}>> {
-  const networks = swarmTaskNetworks(taskSpec, serviceSpec);
-  if (networks.length === 0) {
-    if ((process.getuid?.() ?? 0) === 0) {await ensureSwarmIngressNetwork(containers, swarm);}
-    try {
-      const ingress = await containers.inspectNetwork('ingress');
-      if (ingress.Driver === 'overlay' && ingress.Scope === 'swarm' && ingress.Ingress === true) {
-        return {
-          networkMode: 'bridge',
-          networkingConfig: { EndpointsConfig: { ingress: { Aliases: serviceName ? [serviceName] : [] } } },
-          networks: [ingress],
-        };
-      }
-    } catch (error) {
-      if (statusCodeForError(error) !== 404) {throw error;}
-    }
-    return { networkMode: 'bridge', networks: [await containers.inspectNetwork('bridge')] };
-  }
-  if (networks.length === 1 && networks[0]?.Target === 'host') {return { networkMode: 'host', networks: [] };}
-
-  const endpointsConfig: Record<string, unknown> = {};
-  const networkIds = new Set<string>();
-  const resolvedNetworks: Record<string, unknown>[] = [];
-  for (const attachment of networks) {
-    const target = String(attachment.Target);
-    if (target === 'host') {throw new ImageEngineError(501, 'Host networking cannot be combined with other Swarm networks');}
-    const network = await containers.inspectNetwork(target);
-    const networkName = typeof network.Name === 'string' ? network.Name : '';
-    const networkId = typeof network.Id === 'string' ? network.Id : '';
-    if (network.Scope !== 'swarm') {
-      throw new ImageEngineError(501, 'Swarm service network ' + (networkName || target) + ' must have swarm scope');
-    }
-    if (network.Driver !== 'bridge' && network.Driver !== 'overlay') {
-      throw new ImageEngineError(501, 'Swarm network ' + (networkName || target) + ' uses an unavailable network driver');
-    }
-    if (attachment.DriverOpts !== undefined
-      && (!isJsonObject(attachment.DriverOpts) || Object.keys(attachment.DriverOpts).length > 0)) {
-      throw new ImageEngineError(501, 'Swarm network endpoint driver options are not available on this node');
-    }
-    if (!networkName || !networkId) {throw new ImageEngineError(500, 'Swarm network inspection returned an incomplete network');}
-    if (networkIds.has(networkId)) {throw new ImageEngineError(400, 'A Swarm service cannot attach to the same network more than once');}
-    networkIds.add(networkId);
-    resolvedNetworks.push(network);
-    const attachmentAliases = attachment.Aliases === undefined ? [] : attachment.Aliases;
-    if (!Array.isArray(attachmentAliases) || !attachmentAliases.every((alias) => typeof alias === 'string')) {
-      throw new ImageEngineError(400, 'Swarm network attachment Aliases must be an array of strings');
-    }
-    const aliases = [...new Set([serviceName, ...attachmentAliases].filter(Boolean))];
-    endpointsConfig[networkName] = { Aliases: aliases };
-  }
-  return {
-    networkMode: 'bridge',
-    networkingConfig: { EndpointsConfig: endpointsConfig },
-    networks: resolvedNetworks,
-  };
-}
-
-type SwarmTaskNetworkAddressReservation = Readonly<{
-  IPv4Address?: string;
-  IPv6Address?: string;
-  IPv4Addresses?: readonly string[];
-  IPv6Addresses?: readonly string[];
-}>;
-
-function parseSwarmTaskNetworkReservations(value: Readonly<Record<string, unknown>>): Record<string, SwarmTaskNetworkAddressReservation> {
-  const result: Record<string, SwarmTaskNetworkAddressReservation> = {};
-  for (const [networkId, rawReservation] of Object.entries(value)) {
-    const reservation = asRecord(rawReservation);
-    const addresses: { IPv4Address?: string; IPv6Address?: string; IPv4Addresses?: readonly string[]; IPv6Addresses?: readonly string[] } = {};
-    if (typeof reservation.IPv4Address === 'string') {addresses.IPv4Address = reservation.IPv4Address;}
-    if (typeof reservation.IPv6Address === 'string') {addresses.IPv6Address = reservation.IPv6Address;}
-    if (Array.isArray(reservation.IPv4Addresses) && reservation.IPv4Addresses.every((address) => typeof address === 'string' && isIP(address) === 4)) {
-      addresses.IPv4Addresses = reservation.IPv4Addresses as string[];
-    }
-    if (Array.isArray(reservation.IPv6Addresses) && reservation.IPv6Addresses.every((address) => typeof address === 'string' && isIP(address) === 6)) {
-      addresses.IPv6Addresses = reservation.IPv6Addresses as string[];
-    }
-    if (Object.keys(addresses).length > 0) {result[networkId] = addresses;}
-  }
-  return result;
-}
-
-async function reserveSwarmTaskNetworkAddresses(
-  taskId: string,
-  networks: readonly Record<string, unknown>[],
-  swarm: SwarmEngine,
-  containers: ContainerEngine,
-): Promise<Record<string, SwarmTaskNetworkAddressReservation>> {
-  const occupied: Record<string, readonly string[]> = {};
-  for (const network of networks) {
-    if (network.Scope !== 'swarm' || (network.Driver !== 'bridge' && network.Driver !== 'overlay')) {continue;}
-    const networkId = typeof network.Id === 'string' ? network.Id : typeof network.ID === 'string' ? network.ID : '';
-    if (networkId) {occupied[networkId] = await containers.networkOccupiedAddresses(networkId);}
-  }
-  return await swarm.reserveTaskNetworkAddresses(taskId, networks, occupied);
-}
-
-async function reserveSwarmServiceNetworkVirtualIPs(
-  serviceId: string,
-  networks: readonly Record<string, unknown>[],
-  swarm: SwarmEngine,
-  containers: ContainerEngine,
-): Promise<void> {
-  const occupied: Record<string, readonly string[]> = {};
-  for (const network of networks) {
-    if (network.Scope !== 'swarm' || (network.Driver !== 'bridge' && network.Driver !== 'overlay')) {continue;}
-    const networkId = typeof network.Id === 'string' ? network.Id : typeof network.ID === 'string' ? network.ID : '';
-    if (networkId) {occupied[networkId] = await containers.networkOccupiedAddresses(networkId);}
-  }
-  await swarm.reserveServiceNetworkVirtualIPs(serviceId, networks, occupied);
-}
-
-async function syncSwarmTaskNetworkReservations(
-  networks: readonly Record<string, unknown>[],
-  swarm: SwarmEngine,
-  containers: ContainerEngine,
-): Promise<void> {
-  if (asRecord((await swarm.info()).swarm).ControlAvailable !== true) {return;}
-  const reservations = await swarm.dispatcherNetworkReservations();
-  await containers.updateSwarmNetworkDnsRecords(await swarm.dispatcherNetworkDnsRecords());
-  const routingTargets = await swarm.dispatcherNetworkRoutingTargets();
-  const allNetworks = await containers.listNetworks(new URLSearchParams());
-  const networksById = new Map<string, Record<string, unknown>>();
-  for (const network of [...allNetworks, ...networks]) {
-    const networkId = typeof network.Id === 'string' ? network.Id : typeof network.ID === 'string' ? network.ID : '';
-    if (networkId) {networksById.set(networkId, network);}
-  }
-  for (const [networkId, network] of networksById) {
-    if (networkId && network.Scope === 'swarm') {
-      await containers.updateSwarmNetworkReservations(networkId, reservations[networkId] ?? []);
-      await containers.updateSwarmNetworkRoutingTargets(networkId, routingTargets[networkId] ?? []);
-    }
-  }
-  await containers.refreshSwarmNetworkRoutes();
-}
-
-function swarmTaskNetworkingConfig(
-  taskNetworking: Readonly<{
-    networkingConfig?: Record<string, unknown>;
-    networks: readonly Record<string, unknown>[];
-  }>,
-  reservations: Readonly<Record<string, SwarmTaskNetworkAddressReservation>>,
-): Record<string, unknown> | undefined {
-  if (!taskNetworking.networkingConfig) {return undefined;}
-  const endpointsConfig = { ...asRecord(taskNetworking.networkingConfig.EndpointsConfig) };
-  for (const network of taskNetworking.networks) {
-    const networkId = typeof network.Id === 'string' ? network.Id : typeof network.ID === 'string' ? network.ID : '';
-    const networkName = typeof network.Name === 'string' ? network.Name : '';
-    const reservation = reservations[networkId];
-    if (!networkName || !reservation) {continue;}
-    const endpoint = asRecord(endpointsConfig[networkName]);
-    const ipamConfig = { ...asRecord(endpoint.IPAMConfig) };
-    if (reservation.IPv4Address) {ipamConfig.IPv4Address = reservation.IPv4Address;}
-    if (reservation.IPv6Address) {ipamConfig.IPv6Address = reservation.IPv6Address;}
-    endpointsConfig[networkName] = { ...endpoint, IPAMConfig: ipamConfig };
-  }
-  return { ...taskNetworking.networkingConfig, EndpointsConfig: endpointsConfig };
-}
-
-function swarmTaskHostConfig(
-  taskSpec: Record<string, unknown>,
-  containerSpec: Record<string, unknown>,
-  endpointSpec: Record<string, unknown>,
-  networkMode: 'bridge' | 'host',
-): Readonly<{ value: Record<string, unknown>; exposedPorts: Record<string, Record<string, never>> }> {
-  const hostConfig: Record<string, unknown> = { RestartPolicy: { Name: 'no' } };
-  const logDriver = asRecord(taskSpec.LogDriver);
-  if (typeof logDriver.Name === 'string' && logDriver.Name) {
-    hostConfig.LogConfig = { Type: logDriver.Name, Config: logDriver.Options ?? {} };
-  }
-  if (networkMode === 'host') {hostConfig.NetworkMode = 'host';}
-  const limits = asRecord(asRecord(taskSpec.Resources).Limits);
-  if (typeof limits.MemoryBytes === 'number') {hostConfig.Memory = limits.MemoryBytes;}
-  if (typeof limits.NanoCPUs === 'number') {hostConfig.NanoCpus = limits.NanoCPUs;}
-  if (typeof limits.Pids === 'number') {hostConfig.PidsLimit = limits.Pids;}
-  const swapBytes = asRecord(taskSpec.Resources).SwapBytes;
-  if (typeof swapBytes === 'number') {hostConfig.MemorySwap = swapBytes;}
-  if (typeof asRecord(taskSpec.Resources).MemorySwappiness === 'number') {
-    hostConfig.MemorySwappiness = asRecord(taskSpec.Resources).MemorySwappiness;
-  }
-  if (Array.isArray(containerSpec.Mounts)) {hostConfig.Mounts = containerSpec.Mounts;}
-  for (const [source, target] of [
-    ['Groups', 'GroupAdd'], ['Hosts', 'ExtraHosts'], ['CapabilityAdd', 'CapAdd'], ['CapabilityDrop', 'CapDrop'],
-  ] as const) {
-    if (containerSpec[source] !== undefined) {hostConfig[target] = containerSpec[source];}
-  }
-  if (isJsonObject(containerSpec.DNSConfig)) {
-    hostConfig.DNS = containerSpec.DNSConfig.Nameservers ?? [];
-    hostConfig.DNSSearch = containerSpec.DNSConfig.Search ?? [];
-    hostConfig.DNSOptions = containerSpec.DNSConfig.Options ?? [];
-  }
-  if (containerSpec.Sysctls !== undefined) {hostConfig.Sysctls = containerSpec.Sysctls;}
-  if (containerSpec.Ulimits !== undefined) {hostConfig.Ulimits = containerSpec.Ulimits;}
-  if (containerSpec.Init !== undefined) {hostConfig.Init = containerSpec.Init;}
-  if (containerSpec.ReadOnly === true) {hostConfig.ReadonlyRootfs = true;}
-  if (typeof containerSpec.OomScoreAdj === 'number') {hostConfig.OomScoreAdj = containerSpec.OomScoreAdj;}
-  const exposedPorts: Record<string, Record<string, never>> = {};
-  const portBindings: Record<string, readonly Record<string, string>[]> = {};
-  if (networkMode !== 'host' && Array.isArray(endpointSpec.Ports)) {
-    for (const port of endpointSpec.Ports) {
-      if (!isJsonObject(port) || typeof port.TargetPort !== 'number') {continue;}
-      const protocol = typeof port.Protocol === 'string' ? port.Protocol : 'tcp';
-      const key = port.TargetPort + '/' + protocol;
-      exposedPorts[key] = {};
-      if ((port.PublishMode ?? 'ingress') === 'host') {
-        const bindings = portBindings[key] ?? [];
-        portBindings[key] = [...bindings, {
-          HostIp: '0.0.0.0',
-          HostPort: typeof port.PublishedPort === 'number' ? String(port.PublishedPort) : '0',
-        }];
-      }
-    }
-  }
-  if (Object.keys(portBindings).length > 0) {hostConfig.PortBindings = portBindings;}
-  return { value: hostConfig, exposedPorts };
-}
-
-function swarmTaskPortStatus(
-  endpointSpec: Record<string, unknown>,
-  networkSettings: Record<string, unknown>,
-  networkMode: 'bridge' | 'host',
-): Record<string, unknown> | undefined {
-  if (networkMode === 'host' || !Array.isArray(endpointSpec.Ports)) {return undefined;}
-  const publishedPorts = asRecord(networkSettings.Ports);
-  const ports: Record<string, unknown>[] = [];
-  for (const value of endpointSpec.Ports) {
-    if (!isJsonObject(value) || typeof value.TargetPort !== 'number' || (value.PublishMode ?? 'ingress') !== 'host') {continue;}
-    const protocol = typeof value.Protocol === 'string' ? value.Protocol : 'tcp';
-    const bindings = publishedPorts[value.TargetPort + '/' + protocol];
-    if (!Array.isArray(bindings)) {continue;}
-    for (const binding of bindings) {
-      if (!isJsonObject(binding) || typeof binding.HostPort !== 'string') {continue;}
-      const publishedPort = Number(binding.HostPort);
-      if (!Number.isSafeInteger(publishedPort) || publishedPort < 1 || publishedPort > 65535) {continue;}
-      ports.push({
-        ...(typeof value.Name === 'string' ? { Name: value.Name } : {}),
-        Protocol: protocol,
-        TargetPort: value.TargetPort,
-        PublishedPort: publishedPort,
-        PublishMode: 'host',
-      });
-    }
-  }
-  return ports.length > 0 ? { Ports: ports } : undefined;
-}
-
-function swarmTaskNetworkAttachments(
-  networks: readonly Record<string, unknown>[],
-  networkSettings: Record<string, unknown>,
-  reservations: Readonly<Record<string, SwarmTaskNetworkAddressReservation>> = {},
-): Record<string, unknown>[] {
-  const networksById = new Map(networks.flatMap((network) => typeof network.Id === 'string'
-    ? [[network.Id, network] as const]
-    : []));
-  const endpoints = asRecord(networkSettings.Networks);
-  const result: Record<string, unknown>[] = [];
-  for (const [name, value] of Object.entries(endpoints)) {
-    if (!isJsonObject(value) || typeof value.NetworkID !== 'string') {continue;}
-    const network = networksById.get(value.NetworkID);
-    if (!network) {continue;}
-    const addresses: string[] = [];
-    if (typeof value.IPAddress === 'string' && value.IPAddress && typeof value.IPPrefixLen === 'number') {
-      addresses.push(value.IPAddress + '/' + value.IPPrefixLen);
-    }
-    if (typeof value.GlobalIPv6Address === 'string' && value.GlobalIPv6Address
-      && typeof value.GlobalIPv6PrefixLen === 'number') {
-      addresses.push(value.GlobalIPv6Address + '/' + value.GlobalIPv6PrefixLen);
-    }
-    const reservation = reservations[value.NetworkID];
-    const ipamConfigs = asRecord(network.IPAM).Config;
-    const ipv4Prefixes = Array.isArray(ipamConfigs)
-      ? ipamConfigs.filter(isJsonObject).filter((config) => typeof config.Subnet === 'string' && isIP(config.Subnet.split('/')[0] ?? '') === 4)
-        .map((config) => Number(String(config.Subnet).split('/')[1]))
-      : [];
-    const ipv6Prefixes = Array.isArray(ipamConfigs)
-      ? ipamConfigs.filter(isJsonObject).filter((config) => typeof config.Subnet === 'string' && isIP(config.Subnet.split('/')[0] ?? '') === 6)
-        .map((config) => Number(String(config.Subnet).split('/')[1]))
-      : [];
-    for (const [index, address] of (reservation?.IPv4Addresses ?? (reservation?.IPv4Address ? [reservation.IPv4Address] : [])).entries()) {
-      const prefix = ipv4Prefixes[index];
-      if (typeof prefix === 'number' && Number.isInteger(prefix)) {addresses.push(address + '/' + prefix);}
-    }
-    for (const [index, address] of (reservation?.IPv6Addresses ?? (reservation?.IPv6Address ? [reservation.IPv6Address] : [])).entries()) {
-      const prefix = ipv6Prefixes[index];
-      if (typeof prefix === 'number' && Number.isInteger(prefix)) {addresses.push(address + '/' + prefix);}
-    }
-    result.push({ Network: swarmNetworkObject(network, name), Addresses: [...new Set(addresses)] });
-  }
-  return result;
-}
-
-function swarmNetworkObject(network: Record<string, unknown>, fallbackName: string): Record<string, unknown> {
-  const ipam = asRecord(network.IPAM);
-  const driverName = typeof network.Driver === 'string' ? network.Driver : '';
-  const options = asRecord(network.Options);
-  const labels = asRecord(network.Labels);
-  const ipamOptions = {
-    Driver: { Name: typeof ipam.Driver === 'string' ? ipam.Driver : 'default', Options: asRecord(ipam.Options) },
-    Configs: Array.isArray(ipam.Config) ? ipam.Config.filter(isJsonObject) : [],
-  };
-  const name = typeof network.Name === 'string' ? network.Name : fallbackName;
-  return {
-    ID: network.Id,
-    ...(typeof network.Created === 'string' ? { CreatedAt: network.Created, UpdatedAt: network.Created } : {}),
-    Spec: {
-      Annotations: { Name: name, Labels: labels },
-      DriverConfiguration: { Name: driverName, Options: options },
-      IPAMOptions: ipamOptions,
-      Internal: network.Internal === true,
-      Attachable: network.Attachable === true,
-      Ingress: network.Ingress === true,
-    },
-    DriverState: { Name: driverName, Options: options },
-    IPAMOptions: ipamOptions,
-  };
-}
-
-async function removeSwarmContainers(containers: ContainerEngine, containerIds: readonly string[]): Promise<void> {
-  for (const id of new Set(containerIds)) {
-    await containers.stop(id).catch((error: unknown) => {
-      if (statusCodeForError(error) !== 404) {throw error;}
-    });
-    await containers.remove(id, true, true).catch((error: unknown) => {
-      if (statusCodeForError(error) !== 404) {throw error;}
-    });
-  }
-}
-
-async function releaseSwarmPluginTasks(tasks: readonly Record<string, unknown>[], plugins: PluginEngine): Promise<void> {
-  for (const task of tasks) {
-    if (asRecord(task.Spec).Runtime !== 'plugin' || typeof task.ID !== 'string') {continue;}
-    await plugins.releaseSwarmTask(task.ID);
-  }
-}
-
-async function refreshSwarmTaskStatuses(
-  tasks: readonly Record<string, unknown>[],
-  swarm: SwarmEngine,
-  containers: ContainerEngine,
-  plugins: PluginEngine,
-): Promise<void> {
-  const localNodeId = String(asRecord((await swarm.info()).swarm).NodeID ?? '');
-  for (const task of tasks) {
-    if (String(task.NodeID ?? '') !== localNodeId) {continue;}
-    const status = asRecord(task.Status);
-    if (status.State !== 'running' || task.DesiredState !== 'running') {continue;}
-    const taskSpec = asRecord(task.Spec);
-    const taskId = typeof task.ID === 'string' ? task.ID : '';
-    if (taskSpec.Runtime === 'plugin' && taskId) {
-      const pluginSpec = asRecord(taskSpec.PluginSpec);
-      if (await plugins.swarmTaskMatches(taskId, String(task.ServiceID ?? ''), pluginSpec.Disabled === true)) {continue;}
-      await plugins.releaseSwarmTask(taskId);
-      await swarm.updateTaskRuntime(taskId, { state: 'failed', message: 'plugin no longer matches its service specification' });
-      continue;
-    }
-    const containerId = taskContainerIdFromApi(task);
-    if (!containerId || !taskId) {continue;}
-    try {
-      const inspect = await containers.inspect(containerId);
-      const containerState = asRecord(inspect.State);
-      if (containerState.Running === true) {continue;}
-      const exitCode = typeof containerState.ExitCode === 'number' ? containerState.ExitCode : 1;
-      const service = await swarm.inspectService(String(task.ServiceID ?? '')).catch(() => undefined);
-      const mode = asRecord(asRecord(asRecord(service?.Spec).Mode));
-      const isJob = Object.hasOwn(mode, 'ReplicatedJob') || Object.hasOwn(mode, 'GlobalJob');
-      const taskState = isJob && exitCode === 0 ? 'complete' : 'failed';
-      await swarm.updateTaskRuntime(taskId, {
-        state: taskState,
-        message: taskState === 'complete' ? 'task completed' : 'container exited',
-        ...(taskState === 'complete' ? { desiredState: 'complete' } : {}),
-        containerId,
-        exitCode,
-        ...(typeof containerState.Pid === 'number' ? { pid: containerState.Pid } : {}),
-        ...(typeof containerState.Error === 'string' && containerState.Error ? { error: containerState.Error } : {}),
-      });
-    } catch (error) {
-      if (statusCodeForError(error) === 404) {
-        await swarm.updateTaskRuntime(taskId, { state: 'failed', message: 'task container is no longer available', containerId });
-      } else {throw error;}
-    }
-  }
-  await syncSwarmTaskNetworkReservations(await containers.listNetworks(new URLSearchParams()), swarm, containers);
-}
-
-function taskContainerIdFromApi(task: Record<string, unknown>): string | undefined {
-  const containerStatus = asRecord(asRecord(task.Status).ContainerStatus);
-  return typeof containerStatus.ContainerID === 'string' ? containerStatus.ContainerID : undefined;
-}
-
 async function sendSwarmLogs(
   response: ServerResponse,
   request: IncomingMessage,
-  containers: ContainerEngine,
-  containerIds: readonly string[],
+  tasks: Readonly<Record<string, readonly string[]>>,
+  template: unknown,
   query: URLSearchParams,
   apiVersion: string | undefined,
+  context: SwarmLogContext,
 ): Promise<void> {
-  const ids = [...new Set(containerIds)];
-  // Every task of a service shares one configuration, so the first available container decides the format.
-  let terminal = false;
-  for (const id of ids) {
-    try {terminal = await containers.hasTerminal(id); break;}
-    catch (error) {if (statusCodeForError(error) !== 404) {throw error;}}
-  }
-  const contentType = logStreamContentType(terminal, apiVersion);
-  const follow = parseBooleanParameter(query.get('follow'));
-  if (!follow) {
-    const chunks: Buffer[] = [];
-    for (const id of ids) {
-      try {chunks.push(await containers.logs(id, query));}
-      catch (error) {if (statusCodeForError(error) !== 404) {throw error;}}
-    }
-    response.statusCode = 200;
-    response.setHeader('Content-Type', contentType);
-    response.end(Buffer.concat(chunks));
-    return;
-  }
+  parseLogOptions(query);
+  if (!/^(?:|all|\d+)$/.test(query.get('tail') ?? '')) {throw new RequestApiError(400, 'tail value must be a positive integer or "all"');}
+  const terminal = asRecord(asRecord(template).ContainerSpec).TTY === true;
   const controller = new AbortController();
-  const abort = (): void => {if (!response.writableEnded) {controller.abort(new Error('Swarm log stream closed'));}};
+  const abort = (): void => {if (!response.writableEnded) {controller.abort();}};
   request.once('aborted', abort);
   response.once('close', abort);
   response.statusCode = 200;
-  response.setHeader('Content-Type', contentType);
-  response.setHeader('Connection', 'close');
+  response.setHeader('Content-Type', logStreamContentType(terminal, apiVersion));
+  if (booleanQuery(query.get('follow'))) {response.setHeader('Connection', 'close');}
   response.flushHeaders();
   try {
-    for await (const chunk of mergeSwarmLogStreams(ids, containers, query, controller.signal)) {
+    for await (const chunk of swarmTaskLogs(tasks, query, terminal, context, controller.signal)) {
       if (controller.signal.aborted || response.destroyed) {break;}
       if (!response.write(chunk)) {await waitForStreamDrain(response, controller.signal);}
     }
@@ -2577,30 +1357,6 @@ async function sendSwarmLogs(
     request.off('aborted', abort);
     response.off('close', abort);
     if (!response.writableEnded && !response.destroyed) {response.end();}
-  }
-}
-
-async function* mergeSwarmLogStreams(
-  ids: readonly string[],
-  containers: ContainerEngine,
-  query: URLSearchParams,
-  signal: AbortSignal,
-): AsyncGenerator<Buffer, void, void> {
-  const iterators = ids.map((id) => containers.streamLogs(id, query, signal)[Symbol.asyncIterator]());
-  const pending = new Map<number, Promise<Readonly<{ index: number; result: IteratorResult<Buffer> }>>>();
-  iterators.forEach((iterator, index) => {
-    pending.set(index, iterator.next().then((result) => ({ index, result })));
-  });
-  try {
-    while (pending.size > 0 && !signal.aborted) {
-      const { index, result } = await Promise.race(pending.values());
-      pending.delete(index);
-      if (result.done) {continue;}
-      yield result.value;
-      pending.set(index, iterators[index]!.next().then((next) => ({ index, result: next })));
-    }
-  } finally {
-    await Promise.all(iterators.map(async (iterator) => iterator.return?.()));
   }
 }
 
@@ -2634,7 +1390,7 @@ function decodeEventFilters(value: string | null): Readonly<Record<string, reado
 
 function parseBuildCachePruneOptions(query: URLSearchParams): BuildCachePruneOptions {
   const rawFilters = decodeEventFilters(query.get('filters'));
-  const supportedFilters = new Set(['until', 'id', 'parent', 'type', 'description', 'inuse', 'shared', 'private']);
+  const supportedFilters = new Set(['until', 'id', 'parent', 'type', 'description', 'inuse', 'shared', 'private', 'label', 'label!']);
   const filters: Record<string, readonly string[]> = {};
   const until: number[] = [];
   for (const [name, values] of Object.entries(rawFilters)) {
@@ -2654,7 +1410,7 @@ function parseBuildCachePruneOptions(query: URLSearchParams): BuildCachePruneOpt
       ? values.map((value) => value.toLowerCase())
       : values;
   }
-  const all = query.has('all') ? parseBooleanParameter(query.get('all')) : undefined;
+  const all = query.has('all') ? booleanQuery(query.get('all')) : undefined;
   const reservedSpace = parseByteSizeParameter(query.get('reserved-space'), 'reserved-space');
   const maxUsedSpace = parseByteSizeParameter(query.get('max-used-space'), 'max-used-space');
   const minFreeSpace = parseByteSizeParameter(query.get('min-free-space'), 'min-free-space');
@@ -2704,104 +1460,6 @@ function parseEventTimestamp(value: string, name: string): number {
   catch {throw new RequestApiError(400, name + ' must be a timestamp or duration');}
 }
 
-async function systemDataUsage(images: ImageStore, containers: ContainerEngine, query: URLSearchParams): Promise<Record<string, unknown>> {
-  const requestedTypes = query.getAll('type');
-  const supportedTypes = new Set(['container', 'image', 'volume', 'build-cache']);
-  if (requestedTypes.some((type) => !supportedTypes.has(type))) {throw new RequestApiError(400, 'type must be container, image, volume, or build-cache');}
-  const selected = (type: string): boolean => requestedTypes.length === 0 || requestedTypes.includes(type);
-  const verbose = parseBooleanParameter(query.get('verbose'));
-  const [imageSummaries, storedContainers, containerSummaries, volumeResult] = await Promise.all([
-    selected('image') ? images.summary() : Promise.resolve([]),
-    selected('image') || selected('container') || selected('volume') ? containers.containers.list() : Promise.resolve([]),
-    selected('container') ? containers.list(new URLSearchParams('all=1')) : Promise.resolve([]),
-    selected('volume') ? containers.listVolumes() : Promise.resolve({ Volumes: [] }),
-  ]);
-  const imageContainerCounts = new Map<string, number>();
-  const volumeContainerCounts = new Map<string, number>();
-  for (const container of storedContainers) {
-    imageContainerCounts.set(container.imageId, (imageContainerCounts.get(container.imageId) ?? 0) + 1);
-    for (const mount of container.mounts) {
-      if (mount.type === 'volume') {volumeContainerCounts.set(mount.name, (volumeContainerCounts.get(mount.name) ?? 0) + 1);}
-    }
-  }
-  const imageItems = imageSummaries.map((image) => ({ ...image, Containers: imageContainerCounts.get(image.Id) ?? 0 }));
-  const imageUsage: Record<string, unknown> = {
-    ActiveCount: imageItems.filter((image) => image.Containers > 0).length,
-    TotalCount: imageItems.length,
-    Reclaimable: imageItems.filter((image) => image.Containers === 0).reduce((total, image) => total + image.Size, 0),
-    TotalSize: imageItems.reduce((total, image) => total + image.Size, 0),
-    ...(verbose ? { Items: imageItems } : {}),
-  };
-  const containerItems = containerSummaries.map((item) => item as Record<string, unknown>);
-  const activeContainerCount = storedContainers.filter((container) => container.state.running).length;
-  const containerSize = containerItems.reduce((total, item) => total + numberField(item, 'SizeRw'), 0);
-  const reclaimableContainerSize = containerItems.filter((item) => item.State !== 'running' && item.State !== 'paused')
-    .reduce((total, item) => total + numberField(item, 'SizeRw'), 0);
-  const containerUsage: Record<string, unknown> = {
-    ActiveCount: activeContainerCount,
-    TotalCount: storedContainers.length,
-    Reclaimable: reclaimableContainerSize,
-    TotalSize: containerSize,
-    ...(verbose ? { Items: containerItems } : {}),
-  };
-  const volumeItems = await Promise.all((volumeResult.Volumes ?? []).map(async (raw) => {
-    const volume = raw as Record<string, unknown>;
-    const name = typeof volume.Name === 'string' ? volume.Name : '';
-    const size = typeof volume.Mountpoint === 'string' ? await directorySize(volume.Mountpoint) : -1;
-    const refCount = volumeContainerCounts.get(name) ?? 0;
-    return { ...volume, UsageData: { Size: size, RefCount: refCount } };
-  }));
-  const knownVolumeSizes = volumeItems.filter((volume) => numberField(asRecord(volume.UsageData), 'Size') >= 0);
-  const volumeUsage: Record<string, unknown> = {
-    ActiveCount: volumeItems.filter((volume) => numberField(asRecord(volume.UsageData), 'RefCount') > 0).length,
-    TotalCount: volumeItems.length,
-    Reclaimable: knownVolumeSizes.filter((volume) => numberField(asRecord(volume.UsageData), 'RefCount') === 0)
-      .reduce((total, volume) => total + numberField(asRecord(volume.UsageData), 'Size'), 0),
-    TotalSize: knownVolumeSizes.reduce((total, volume) => total + numberField(asRecord(volume.UsageData), 'Size'), 0),
-    ...(verbose ? { Items: volumeItems } : {}),
-  };
-  const result: Record<string, unknown> = {};
-  if (selected('image')) {result.ImageUsage = imageUsage;}
-  if (selected('container')) {result.ContainerUsage = containerUsage;}
-  if (selected('volume')) {result.VolumeUsage = volumeUsage;}
-  if (selected('build-cache')) {
-    const usage = await buildCacheUsage(images.dataRoot);
-    const summary = Object.fromEntries(Object.entries(usage).filter(([key]) => key !== 'Items'));
-    result.BuildCacheUsage = verbose ? usage : summary;
-  }
-  return result;
-}
-
-async function directorySize(path: string): Promise<number> {
-  try {
-    const info = await lstat(path);
-    if (info.isSymbolicLink()) {return 0;}
-    if (info.isFile()) {return info.size;}
-    if (!info.isDirectory()) {return 0;}
-    const entries = await readdir(path, { withFileTypes: true });
-    const sizes = await Promise.all(entries.map((entry) => directorySize(join(path, entry.name))));
-    return sizes.reduce((total, size) => total + size, 0);
-  } catch {
-    return -1;
-  }
-}
-
-function asRecord(value: unknown): Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : {};
-}
-
-function stringArrayField(value: unknown): string[] {
-  if (value === undefined) {return [];}
-  if (!Array.isArray(value) || !value.every((item) => typeof item === 'string')) {
-    throw new RequestApiError(400, 'Expected an array of strings');
-  }
-  return [...value];
-}
-
-function numberField(value: Record<string, unknown>, key: string): number {
-  return typeof value[key] === 'number' && Number.isFinite(value[key]) ? value[key] as number : 0;
-}
-
 function resolveApiPath(pathname: string): Readonly<{ path: string; apiVersion?: string }> {
   const match = versionedPathPattern.exec(pathname);
   if (!match) {
@@ -2837,131 +1495,17 @@ function logStreamContentType(terminal: boolean, apiVersion: string | undefined)
     ? 'application/vnd.docker.raw-stream' : 'application/vnd.docker.multiplexed-stream';
 }
 
-function versionInfo(config: EngineConfig): Record<string, unknown> {
-  const runtimeVersion = 'TypeScript / Node.js ' + process.versions.node;
-  return {
-    Platform: { Name: 'Docker TypeScript Engine' },
-    Components: [
-      {
-        Name: 'Engine',
-        Version: config.serverVersion,
-        Details: {
-          ApiVersion: ENGINE_API_VERSION,
-          Arch: dockerArchitecture(),
-          BuildTime: config.buildTime,
-          Experimental: 'false',
-          GitCommit: config.gitCommit,
-          GoVersion: runtimeVersion,
-          KernelVersion: release(),
-          MinAPIVersion: MIN_ENGINE_API_VERSION,
-          Os: platform(),
-        },
-      },
-    ],
-    Version: config.serverVersion,
-    ApiVersion: ENGINE_API_VERSION,
-    MinAPIVersion: MIN_ENGINE_API_VERSION,
-    GitCommit: config.gitCommit,
-    GoVersion: runtimeVersion,
-    Os: platform(),
-    Arch: dockerArchitecture(),
-    KernelVersion: release(),
-    Experimental: false,
-    BuildTime: config.buildTime,
-  };
-}
-
-function engineInfo(
-  config: EngineConfig,
-  state: EngineState,
-  images: number,
-  containers: readonly Record<string, unknown>[],
-  swarm: Record<string, unknown>,
-  cluster: Record<string, unknown> | null,
-  plugins: Record<string, readonly string[]>,
-  systemInfo: Readonly<Record<string, unknown>>,
-  cdiSpecDirs?: readonly string[],
-  discoveredDevices?: readonly Readonly<{ Source: 'cdi'; ID: string }>[],
-): Record<string, unknown> {
-  const now = new Date().toISOString();
-  const runningContainers = containers.filter((container) => container.State === 'running').length;
-  const pausedContainers = containers.filter((container) => container.State === 'paused').length;
-  return {
-    ID: state.id,
-    Containers: containers.length,
-    ContainersRunning: runningContainers,
-    ContainersPaused: pausedContainers,
-    ContainersStopped: containers.length - runningContainers - pausedContainers,
-    Images: images,
-    Driver: config.containerd ? 'native' : 'vfs',
-    DriverStatus: config.containerd ? [['driver-type', 'io.containerd.snapshotter.v1'], ['snapshotter', 'native']] : [],
-    DockerRootDir: state.dataRoot,
-    Plugins: plugins,
-    ...systemInfo,
-    SystemTime: now,
-    LoggingDriver: config.logConfig?.Type || 'json-file',
-    KernelVersion: release(),
-    OperatingSystem: platform(),
-    OSType: platform() === 'linux' ? 'linux' : platform(),
-    Architecture: dockerArchitecture(),
-    IndexServerAddress: 'https://index.docker.io/v1/',
-    NCPU: availableParallelism(),
-    MemTotal: totalmem(),
-    Name: hostname(),
-    Labels: [],
-    ExperimentalBuild: false,
-    ServerVersion: config.serverVersion,
-    Runtimes: { runc: { path: 'runc' } },
-    DefaultRuntime: 'runc',
-    Swarm: { ...swarm, ...(cluster ? { Cluster: cluster } : {}) },
-    LiveRestoreEnabled: false,
-    Isolation: '',
-    InitBinary: 'docker-init',
-    ...(cdiSpecDirs !== undefined ? { CDISpecDirs: cdiSpecDirs } : {}),
-    ...(discoveredDevices !== undefined ? { DiscoveredDevices: discoveredDevices } : {}),
-  };
-}
-
 function setEngineHeaders(response: ServerResponse, apiVersion?: string): void {
   response.setHeader('Api-Version', apiVersion ?? ENGINE_API_VERSION);
   response.setHeader('Docker-Experimental', 'false');
-  response.setHeader('Ostype', platform() === 'linux' ? 'linux' : platform());
+  response.setHeader('Ostype', platform());
   response.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
-}
-
-function dockerArchitecture(): string {
-  const architecture = arch();
-  const aliases: Record<string, string> = {
-    x64: 'amd64',
-    ia32: '386',
-    arm: 'arm',
-    arm64: 'arm64',
-    ppc64: 'ppc64le',
-  };
-  return aliases[architecture] ?? architecture;
 }
 
 function sendJson(response: ServerResponse, statusCode: number, value: unknown): void {
   response.statusCode = statusCode;
   response.setHeader('Content-Type', 'application/json');
   response.end(JSON.stringify(value));
-}
-
-function errorMessage(error: unknown): string {
-  if (error instanceof RequestApiError) {
-    return error.message;
-  }
-  return error instanceof Error ? error.message : String(error);
-}
-
-function statusCodeForError(error: unknown): number {
-  if (error instanceof RequestApiError || error instanceof ImageEngineError) {
-    return error.statusCode;
-  }
-  if (error instanceof InvalidImageReferenceError) {
-    return 400;
-  }
-  return 500;
 }
 
 function decodePathParameter(value: string): string {
@@ -2978,7 +1522,7 @@ function filterImageSummaries(
 ): readonly ImageSummary[] {
   const filters = decodeImageFilters(query.get('filters'), ['before', 'dangling', 'label', 'label!', 'reference', 'since', 'until']);
   let result = [...summaries];
-  if (!parseBooleanParameter(query.get('all'))) {
+  if (!booleanQuery(query.get('all'))) {
     const parentIds = new Set(summaries.map((image) => image.ParentId).filter(Boolean));
     // Only untagged parents are intermediate build results. A tagged image stays visible when it has children.
     result = result.filter((image) => !parentIds.has(image.Id) || image.RepoTags.length > 0 || image.RepoDigests.length > 0);
@@ -3027,182 +1571,6 @@ function filterImageSummaries(
     result = result.filter((image) => (image.Created - anchor.Created) * direction < 0);
   }
   return result;
-}
-
-async function imageIndexDescriptor(images: ImageStore, digest: string): Promise<Record<string, unknown>> {
-  const bytes = await images.readBlob(digest, MAX_IMAGE_INDEX_BYTES);
-  let value: unknown;
-  try {value = JSON.parse(bytes.toString('utf8')) as unknown;}
-  catch {throw new ImageEngineError(500, 'Stored image index is not valid JSON');}
-  const mediaType = isJsonObject(value) && typeof value.mediaType === 'string'
-    ? value.mediaType
-    : 'application/vnd.oci.image.index.v1+json';
-  return { mediaType, digest, size: bytes.byteLength };
-}
-
-function selectImageInspectVariant(variants: readonly StoredImage[], platformValue: string | null): StoredImage {
-  let target: OciPlatform;
-  if (platformValue === null) {
-    target = { os: platform(), architecture: normalizeImageArchitecture(dockerArchitecture()) };
-  } else {
-    let value: unknown;
-    try {value = JSON.parse(platformValue) as unknown;}
-    catch {throw new RequestApiError(400, 'platform must be a JSON-encoded OCI platform');}
-    if (!isJsonObject(value) || typeof value.os !== 'string' || !value.os.trim()
-      || typeof value.architecture !== 'string' || !value.architecture.trim()
-      || (value.variant !== undefined && typeof value.variant !== 'string')) {
-      throw new RequestApiError(400, 'platform requires os and architecture');
-    }
-    target = {
-      os: value.os.toLowerCase(),
-      architecture: normalizeImageArchitecture(value.architecture.toLowerCase()),
-      ...(typeof value.variant === 'string' && value.variant ? { variant: value.variant } : {}),
-    };
-  }
-  const matches = variants.filter((image) => image.platform.os === target.os
-    && image.platform.architecture === target.architecture
-    && (target.variant === undefined || image.platform.variant === target.variant));
-  const selected = matches.find((image) => !image.platform.variant) ?? matches[0];
-  if (selected) {return selected;}
-  if (platformValue === null && variants.length > 0) {return variants[0]!;}
-  throw new ImageEngineError(404, 'No image manifest found for platform ' + target.os + '/' + target.architecture + (target.variant ? '/' + target.variant : ''));
-}
-
-function normalizeImageArchitecture(value: string): string {
-  return ({ x64: 'amd64', x86_64: 'amd64', aarch64: 'arm64', i386: '386', i686: '386' } as Record<string, string>)[value] ?? value;
-}
-
-async function imageManifestSummaries(images: ImageStore, image: StoredImage): Promise<readonly Record<string, unknown>[]> {
-  let descriptors: OciDescriptor[];
-  if (image.indexDigest) {
-    const bytes = await images.readBlob(image.indexDigest, MAX_IMAGE_INDEX_BYTES);
-    let index: unknown;
-    try {index = JSON.parse(bytes.toString('utf8')) as unknown;}
-    catch {throw new ImageEngineError(500, 'Stored image index is not valid JSON');}
-    if (!isJsonObject(index) || !Array.isArray(index.manifests)) {throw new ImageEngineError(500, 'Stored image index has no manifest list');}
-    descriptors = index.manifests.map(parseImageSummaryDescriptor);
-    if (!descriptors.some((descriptor) => descriptor.digest === image.manifestDigest)) {
-      const manifestBytes = await images.readBlob(image.manifestDigest, MAX_IMAGE_MANIFEST_BYTES);
-      descriptors.unshift({
-        mediaType: image.manifest.mediaType ?? 'application/vnd.oci.image.manifest.v1+json',
-        digest: image.manifestDigest,
-        size: manifestBytes.byteLength,
-        platform: image.platform,
-      });
-    }
-  } else {
-    const manifestBytes = await images.readBlob(image.manifestDigest, MAX_IMAGE_MANIFEST_BYTES);
-    descriptors = [{
-      mediaType: image.manifest.mediaType ?? 'application/vnd.oci.image.manifest.v1+json',
-      digest: image.manifestDigest,
-      size: manifestBytes.byteLength,
-      platform: image.platform,
-    }];
-  }
-  return Promise.all(descriptors.map(async (descriptor) => imageManifestSummary(images, descriptor, image.platform)));
-}
-
-async function imageManifestSummary(
-  images: ImageStore,
-  descriptor: OciDescriptor,
-  fallbackPlatform: StoredImage['platform'],
-): Promise<Record<string, unknown>> {
-  const kind = descriptor.annotations?.['vnd.docker.reference.type'] === 'attestation-manifest'
-    || descriptor.artifactType === 'application/vnd.in-toto+json'
-    ? 'attestation'
-    : ['application/vnd.oci.image.manifest.v1+json', 'application/vnd.docker.distribution.manifest.v2+json'].includes(descriptor.mediaType)
-      ? 'image' : 'unknown';
-  let available = await images.hasBlob(descriptor.digest, descriptor.size);
-  let content = available ? descriptor.size : 0;
-  if (available && kind !== 'unknown') {
-    const bytes = await images.readBlob(descriptor.digest, MAX_IMAGE_MANIFEST_BYTES);
-    let manifest: unknown;
-    try {manifest = JSON.parse(bytes.toString('utf8')) as unknown;}
-    catch {throw new ImageEngineError(500, 'Stored image manifest is not valid JSON');}
-    if (!isJsonObject(manifest) || !isJsonObject(manifest.config) || !Array.isArray(manifest.layers)) {
-      throw new ImageEngineError(500, 'Stored image manifest has an invalid shape');
-    }
-    const children = [parseImageSummaryDescriptor(manifest.config), ...manifest.layers.map(parseImageSummaryDescriptor)];
-    for (const child of children) {
-      if (child.data !== undefined) {continue;}
-      if (await images.hasBlob(child.digest, child.size)) {content += child.size;}
-      else {available = false;}
-    }
-  }
-  return {
-    ID: descriptor.digest,
-    Descriptor: apiImageDescriptor(descriptor),
-    Available: available,
-    Size: { Content: content, Total: content },
-    Kind: kind,
-    ...(kind === 'attestation' ? { AttestationData: { For: descriptor.annotations?.['vnd.docker.reference.digest'] ?? '' } } : {}),
-    ...(kind === 'image' ? {
-      ImageData: {
-        Platform: apiImagePlatform(descriptor.platform ?? fallbackPlatform),
-        Containers: [],
-        Size: { Unpacked: 0 },
-      },
-    } : {}),
-  };
-}
-
-function apiImagePlatform(platform: StoredImage['platform']): Record<string, unknown> {
-  return {
-    os: platform.os,
-    architecture: platform.architecture,
-    ...(platform.variant ? { variant: platform.variant } : {}),
-    ...(platform.osVersion ? { 'os.version': platform.osVersion } : {}),
-    ...(platform.osFeatures ? { 'os.features': platform.osFeatures } : {}),
-  };
-}
-
-function parseImageSummaryDescriptor(value: unknown): OciDescriptor {
-  if (!isJsonObject(value) || typeof value.mediaType !== 'string' || typeof value.digest !== 'string'
-    || typeof value.size !== 'number' || !Number.isSafeInteger(value.size) || value.size < 0) {
-    throw new ImageEngineError(500, 'Stored image index contains an invalid OCI descriptor');
-  }
-  const annotations = isJsonObject(value.annotations)
-    ? Object.fromEntries(Object.entries(value.annotations).filter((entry): entry is [string, string] => typeof entry[1] === 'string'))
-    : undefined;
-  const platform = isJsonObject(value.platform) && typeof value.platform.os === 'string' && typeof value.platform.architecture === 'string'
-    ? {
-      os: value.platform.os,
-      architecture: value.platform.architecture,
-      ...(typeof value.platform.variant === 'string' ? { variant: value.platform.variant } : {}),
-      ...(typeof value.platform['os.version'] === 'string' ? { osVersion: value.platform['os.version'] } : {}),
-      ...(Array.isArray(value.platform['os.features']) && value.platform['os.features'].every((feature) => typeof feature === 'string')
-        ? { osFeatures: value.platform['os.features'] as string[] } : {}),
-    }
-    : undefined;
-  return {
-    mediaType: value.mediaType,
-    digest: normalizeDigest(value.digest),
-    size: value.size,
-    ...(Array.isArray(value.urls) && value.urls.every((url) => typeof url === 'string') ? { urls: value.urls as string[] } : {}),
-    ...(typeof value.data === 'string' ? { data: value.data } : {}),
-    ...(platform ? { platform } : {}),
-    ...(typeof value.artifactType === 'string' ? { artifactType: value.artifactType } : {}),
-    ...(annotations && Object.keys(annotations).length > 0 ? { annotations } : {}),
-  };
-}
-
-function apiImageDescriptor(descriptor: OciDescriptor): Record<string, unknown> {
-  return {
-    mediaType: descriptor.mediaType,
-    digest: descriptor.digest,
-    size: descriptor.size,
-    ...(descriptor.urls ? { urls: descriptor.urls } : {}),
-    ...(descriptor.data !== undefined ? { data: descriptor.data } : {}),
-    ...(descriptor.platform ? { platform: {
-      os: descriptor.platform.os,
-      architecture: descriptor.platform.architecture,
-      ...(descriptor.platform.variant ? { variant: descriptor.platform.variant } : {}),
-      ...(descriptor.platform.osVersion ? { 'os.version': descriptor.platform.osVersion } : {}),
-      ...(descriptor.platform.osFeatures ? { 'os.features': descriptor.platform.osFeatures } : {}),
-    } } : {}),
-    ...(descriptor.artifactType ? { artifactType: descriptor.artifactType } : {}),
-    ...(descriptor.annotations ? { annotations: descriptor.annotations } : {}),
-  };
 }
 
 type ImageListFilters = Readonly<Record<string, readonly string[]>>;
@@ -3383,7 +1751,7 @@ async function handleImageBuild(
   const buildArgs = parseStringMap(requestUrl.searchParams.get('buildargs'), 'buildargs', true);
   const labels = parseStringMap(requestUrl.searchParams.get('labels'), 'labels', false);
   const cacheFrom = parseStringArrayParameter(requestUrl.searchParams.get('cachefrom'), 'cachefrom');
-  const quiet = parseBooleanParameter(requestUrl.searchParams.get('q'));
+  const quiet = booleanQuery(requestUrl.searchParams.get('q'));
   const registryConfig = parseRegistryConfig(headerValue(request.headers['x-registry-config']));
   const controller = new AbortController();
   const abortOnDisconnect = (): void => {
@@ -3433,11 +1801,11 @@ async function handleImageBuild(
       ...(requestUrl.searchParams.get('session') ? {
         buildSession: buildSessions.secretProvider(requestUrl.searchParams.get('session')!),
       } : {}),
-      pull: parseBooleanParameter(requestUrl.searchParams.get('pull')),
-      noCache: parseBooleanParameter(requestUrl.searchParams.get('nocache')),
+      pull: booleanQuery(requestUrl.searchParams.get('pull')),
+      noCache: booleanQuery(requestUrl.searchParams.get('nocache')),
       cacheFrom,
-      removeIntermediateContainers: parseBooleanParameter(requestUrl.searchParams.get('rm') ?? 'true'),
-      forceRemoveIntermediateContainers: parseBooleanParameter(requestUrl.searchParams.get('forcerm')),
+      removeIntermediateContainers: booleanQuery(requestUrl.searchParams.get('rm') ?? 'true'),
+      forceRemoveIntermediateContainers: booleanQuery(requestUrl.searchParams.get('forcerm')),
       ...(Object.keys(registryConfig).length > 0 ? { auth: registryConfig } : {}),
       signal: controller.signal,
       onProgress: writeProgress,
@@ -3744,7 +2112,8 @@ async function handleImageGet(
   platform: string | undefined,
 ): Promise<void> {
   const archive = await prepareImageArchive(images, names, platform);
-  const tar = spawn('tar', ['--create', '--hard-dereference', '--file=-', '--directory=' + archive.directory, '.'], { stdio: ['ignore', 'pipe', 'pipe'] });
+  const tar = spawn('tar', ['--create', '--hard-dereference', '--file=-', '--owner=0', '--group=0', '--numeric-owner',
+    '--directory=' + archive.directory, '--', ...archive.entries], { stdio: ['ignore', 'pipe', 'pipe'] });
   const stderr: Buffer[] = [];
   let stderrSize = 0;
   tar.stderr?.on('data', (chunk: Buffer) => {
@@ -3825,7 +2194,7 @@ async function pruneContainers(
   query: URLSearchParams,
 ): Promise<Readonly<{ ContainersDeleted: readonly string[]; SpaceReclaimed: number }>> {
   const filters = decodeImageFilters(query.get('filters'), ['label', 'label!', 'until']);
-  const all = await containers.list(new URLSearchParams('all=1&size=1'));
+  const all = await containers.list(new URLSearchParams('all=1'));
   const candidates = all.filter((item) => item.State === 'created' || item.State === 'exited' || item.State === 'dead');
   const until = filters.until?.map(parseUntilFilter);
   const deleted: string[] = [];
@@ -3838,6 +2207,8 @@ async function pruneContainers(
     const labels = typeof item.Labels === 'object' && item.Labels !== null && !Array.isArray(item.Labels)
       ? item.Labels as Record<string, unknown> : {};
     if (!matchesLabelFilters(labels, filters)) {continue;}
+    // The size is only a report. A container with damaged files must still be removable.
+    const size = await containers.inspect(id, true).then(({ SizeRw }) => typeof SizeRw === 'number' ? SizeRw : 0, () => 0);
     // A container that started or disappeared since the listing must not stop the others from being pruned.
     try {await containers.remove(id);}
     catch (error) {
@@ -3845,7 +2216,7 @@ async function pruneContainers(
       throw error;
     }
     deleted.push(id);
-    if (typeof item.SizeRw === 'number') {reclaimed += item.SizeRw;}
+    reclaimed += size;
   }
   return { ContainersDeleted: deleted, SpaceReclaimed: reclaimed };
 }
@@ -3939,18 +2310,3 @@ function parseConsoleDimension(value: string | null, name: string): number {
   return parsed;
 }
 
-function parseBooleanParameter(value: string | null): boolean {
-  if (value === null || value === '0' || value.toLowerCase() === 'false') {return false;}
-  if (value === '1' || value.toLowerCase() === 'true') {return true;}
-  throw new RequestApiError(400, 'Boolean query parameter must be true or false');
-}
-
-class RequestApiError extends Error {
-  readonly statusCode: number;
-
-  constructor(statusCode: number, message: string) {
-    super(message);
-    this.name = 'RequestApiError';
-    this.statusCode = statusCode;
-  }
-}

@@ -68,9 +68,8 @@ test('Container runtime callbacks emit lifecycle events and remove eligible cont
   assert.deepEqual(removed, [[current.id, true, true]]);
   assert.deepEqual(engine.events.since(0).map(({ Action }) => Action), ['die']);
 
-  await engine.runtime.onContainerStart(current.id, true);
-  await engine.runtime.onContainerStart(current.id, false);
-  assert.deepEqual(engine.events.since(0).map(({ Action }) => Action), ['die', 'restart', 'start', 'start']);
+  await engine.runtime.onContainerStart(current.id);
+  assert.deepEqual(engine.events.since(0).map(({ Action }) => Action), ['die', 'start']);
 });
 
 test('Container runtime callback errors are logged while cleanup continues', async (t) => {
@@ -158,8 +157,8 @@ test('Container link refresh writes linked addresses and explicit IPv6 hosts', a
 
   await engine.refreshLinkedHostFiles(target.id);
   const hosts = await readFile(join(source.rootfsPath, 'etc', 'hosts'), 'utf8');
-  assert.match(hosts, /172\.17\.0\.8 db target database/);
-  assert.match(hosts, /2001:db8::8 db target database/);
-  assert.match(hosts, /2001:db8::9 web/);
-  assert.match(hosts, /2001:db8::9 extra\.example\.test/);
+  assert.match(hosts, /^172\.17\.0\.8\tdb target database$/m);
+  assert.match(hosts, /^2001:db8::8\tdb target database$/m);
+  assert.match(hosts, /^2001:db8::9\tweb$/m);
+  assert.match(hosts, /^2001:db8::9\textra\.example\.test$/m);
 });

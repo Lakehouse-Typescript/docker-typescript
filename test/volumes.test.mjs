@@ -3,6 +3,7 @@ import { lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { validateMounts } from '../dist/containers/mount-options.js';
 import { VolumeManager } from '../dist/containers/volumes.js';
 
 async function fixture(t) {
@@ -16,8 +17,10 @@ async function fixture(t) {
   const volumes = new VolumeManager(containers);
   await volumes.initialize();
   const resolveImage = async (image, subpath) => ({ path: join(root, subpath || '.'), imageId: image + '-id' });
-  const attach = (host = {}, image = {}, config = {}) => volumes.attach('container', rootfs, host,
-    { os: 'linux', architecture: 'amd64', config: image }, config, resolveImage);
+  const attach = async (host = {}, image = {}, config = {}) => {
+    validateMounts(host);
+    return volumes.attach('container', rootfs, host, { os: 'linux', architecture: 'amd64', config: image }, config, resolveImage);
+  };
   return { root, rootfs, sources, volumes, attach };
 }
 
@@ -66,15 +69,15 @@ test('Volume options and mount specifications are validated', async (t) => {
     { Mounts: [{ Type: 'image', Target: '/x' }] }, { Mounts: [{ Type: 'unknown', Target: '/x' }] },
     { Tmpfs: { relative: 'rw' } }, { VolumesFrom: ['source:bad'] }, { VolumesFrom: 1 },
   ]) {await assert.rejects(attach(host), undefined, JSON.stringify(host));}
-  await assert.rejects(attach({}, { Volumes: { relative: {} } }), { statusCode: 502 });
-  await assert.rejects(attach({}, {}, { Volumes: { relative: {} } }), { statusCode: 400 });
+  const relative = await attach({}, { Volumes: { 'image/data/': {} } }, { Volumes: { own: {} } });
+  assert.deepEqual(relative.map(({ destination }) => destination), ['/image/data', '/own']);
 });
 
 test('Bind modes and tmpfs options are applied or rejected', async (t) => {
   const { root, attach } = await fixture(t);
   const hostPath = join(root, 'host');
   await mkdir(hostPath);
-  for (const mode of ['readonly', 'ro,rw', 'ro,', 'nocopy', 'shared,private']) {
+  for (const mode of ['readonly', 'ro,rw', 'ro,', 'shared,private']) {
     await assert.rejects(attach({ Binds: [hostPath + ':/host:' + mode] }), { statusCode: 400, message: 'invalid mode: ' + mode });
   }
   for (const destination of ['/', '//', '/a/..']) {

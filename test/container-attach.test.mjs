@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { appendFile, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
@@ -14,8 +14,12 @@ test('attach before restarting an exited container streams the next run', { time
   t.after(async () => {controller.abort(); await rm(root, { recursive: true, force: true });});
   const container = { id: 'container', config: {}, stdoutPath: join(root, 'stdout'), stderrPath: join(root, 'stderr'),
     state: { status: 'exited', running: false, startedAt: 'first' } };
-  await writeFile(container.stdoutPath, 'old output');
-  await writeFile(container.stderrPath, '');
+  const run = async (output) => {
+    const writer = await ContainerLogWriter.open(container.stdoutPath, container.stderrPath);
+    writer.stdout.write(output);
+    await writer.close();
+  };
+  await run('old output');
   const store = { get: async () => container };
   const runtime = { refreshState: async () => container };
   const session = await prepareContainerAttach(store, runtime, container.id, new URLSearchParams('stream=1&stdout=1'));
@@ -25,7 +29,7 @@ test('attach before restarting an exited container streams the next run', { time
     .then(() => {finished = true;});
   await delay(100);
   assert.equal(finished, false);
-  await appendFile(container.stdoutPath, 'new output');
+  await run('new output');
   container.state = { status: 'exited', running: false, startedAt: 'second' };
   await streaming;
   const bytes = Buffer.concat(chunks);
@@ -59,11 +63,12 @@ test('attach preserves stdout and stderr journal order during replay and streami
   const streaming = collect(live);
   await write(writer.stderr, 'error');
   await write(writer.stdout, 'output');
-  await write(writer.stderr, 'last');
+  await write(writer.stderr, 'last\n');
+  await write(writer.stderr, 'end\n');
   await writer.close();
   container.state = { status: 'exited', running: false, startedAt: 'first' };
-  const expected = [[2, 'error'], [1, 'output'], [2, 'last']];
+  const expected = [[2, 'error'], [1, 'output'], [2, 'last\n'], [2, 'end\n']];
   assert.deepEqual(await streaming, expected);
   const replay = await prepareContainerAttach(store, runtime, container.id, new URLSearchParams('logs=1&stdout=1&stderr=1'));
-  assert.deepEqual(await collect(replay), expected);
+  assert.deepEqual(await collect(replay), [[2, 'errorlast\nend\n'], [1, 'output']]);
 });

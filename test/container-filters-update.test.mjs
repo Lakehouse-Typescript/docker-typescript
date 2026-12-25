@@ -80,7 +80,8 @@ test('Container listing combines lifecycle, network, port, health and image filt
   assert.deepEqual(await list({ exited: ['0'] }), []);
   assert.deepEqual(await list({ name: ['^/(alpha|beta)$'] }), ['alpha', 'beta']);
   assert.deepEqual(await list({ name: ['^alph$'] }), []);
-  await assert.rejects(engine.list(new URLSearchParams('all=invalid')), { statusCode: 400 });
+  assert.equal((await engine.list(new URLSearchParams('all=yes'))).length, 3);
+  assert.equal((await engine.list(new URLSearchParams('all=no'))).length, (await engine.list(new URLSearchParams())).length);
   await assert.rejects(engine.list(new URLSearchParams('filters=%7B')), { statusCode: 400 });
 });
 
@@ -120,7 +121,7 @@ test('Container updates apply resources atomically and validate restart policies
     const resources = JSON.parse(await readFile(args[3], 'utf8'));
     updates.push(resources);
   };
-  assert.deepEqual(await engine.update('alpha', { NanoCpus: 1500000000, CpuPeriod: 100000, Memory: 8388608,
+  assert.deepEqual(await engine.update('alpha', { NanoCpus: 1500000000, CpuPeriod: 100000, Memory: 8388608, MemorySwap: 33554432,
     CpusetCpus: '0-1', PidsLimit: 10, OomKillDisable: false,
     RestartPolicy: { Name: 'on-failure', MaximumRetryCount: 3 } }), { Warnings: [] });
   assert.equal(updates[0].cpu.quota, 150000);
@@ -131,7 +132,7 @@ test('Container updates apply resources atomically and validate restart policies
   assert.ok(events.since(0).some((event) => event.Action === 'update'));
   await engine.update('beta', { NanoCpus: 0, RestartPolicy: { Name: 'always' } });
   assert.equal(updates.length, 1);
-  assert.equal((await store.get('beta')).hostConfig.CpuQuota, 0);
+  assert.equal((await store.get('beta')).hostConfig.CpuQuota, undefined);
   for (const body of [null, { Memory: -1 }, { Memory: 1.5 }, { Memory: 1048576 }, { MemorySwappiness: 101 },
     { MemorySwappiness: -2 }, { MemorySwap: -2 }, { CpuQuota: -2 }, { CpuRealtimeRuntime: -2 },
     { PidsLimit: -2 }, { BlkioWeight: 2 }, { BlkioWeight: 1001 }, { BlkioLeafWeight: 2 },
@@ -175,9 +176,9 @@ test('Container updates accept supported resource sentinels and nullable device 
   assert.equal(updated.hostConfig.CpuQuota, 25_000);
   assert.equal(updated.hostConfig.CpuRealtimeRuntime, -1);
   assert.equal(updated.hostConfig.PidsLimit, -1);
-  assert.equal(updated.hostConfig.BlkioWeight, 0);
+  assert.equal(updated.hostConfig.BlkioWeight, undefined);
   assert.equal(updated.hostConfig.BlkioLeafWeight, 1000);
-  assert.deepEqual(updated.hostConfig.BlkioWeightDevice, []);
+  assert.equal(updated.hostConfig.BlkioWeightDevice, undefined);
   assert.equal(updated.hostConfig.OomKillDisable, true);
   assert.ok(applied[0].fields.includes('CpuQuota'));
 
@@ -187,6 +188,40 @@ test('Container updates accept supported resource sentinels and nullable device 
   assert.equal(applied.length, calls);
   await engine.update('gamma', {});
   assert.equal(applied.length, calls);
+});
+
+test('Container updates keep all settings that the client sends as zero values', async (t) => {
+  const { store, engine } = await fixture(t);
+  engine.runtime.updateResources = async () => undefined;
+  const settings = { Memory: 67_108_864, MemorySwap: 134_217_728, CpuShares: 512, CpusetCpus: '0', PidsLimit: 50,
+    BlkioDeviceReadBps: [{ Path: '/dev/null', Rate: 1024 }], RestartPolicy: { Name: 'always', MaximumRetryCount: 0 } };
+  const configure = (values) => store.update('alpha', (current) => ({ ...current, hostConfig: { ...settings, ...values } }));
+  // The Docker CLI sends this body for `docker update --cpus 1.5`.
+  const cliBody = (values) => ({ CpuShares: 0, Memory: 0, NanoCpus: 0, CgroupParent: '', BlkioWeight: 0, BlkioWeightDevice: null,
+    BlkioDeviceReadBps: null, BlkioDeviceWriteBps: null, BlkioDeviceReadIOps: null, BlkioDeviceWriteIOps: null, CpuPeriod: 0,
+    CpuQuota: 0, CpuRealtimePeriod: 0, CpuRealtimeRuntime: 0, CpusetCpus: '', CpusetMems: '', Devices: null, DeviceCgroupRules: null,
+    DeviceRequests: null, MemoryReservation: 0, MemorySwap: 0, MemorySwappiness: null, OomKillDisable: null, PidsLimit: null,
+    Ulimits: null, CpuCount: 0, CpuPercent: 0, IOMaximumIOps: 0, IOMaximumBandwidth: 0,
+    RestartPolicy: { Name: '', MaximumRetryCount: 0 }, ...values });
+  await configure({});
+  await engine.update('alpha', cliBody({ NanoCpus: 1_500_000_000 }));
+  assert.deepEqual((await store.get('alpha')).hostConfig, { ...settings, NanoCpus: 1_500_000_000, CpuPeriod: 100_000, CpuQuota: 150_000 });
+  await engine.update('alpha', cliBody({ PidsLimit: 0 }));
+  assert.equal((await store.get('alpha')).hostConfig.PidsLimit, 0);
+
+  for (const [values, body, message] of [
+    [{}, { Memory: 268_435_456 }, /already set memoryswap limit/],
+    [{ MemorySwap: -1 }, { Memory: 33_554_432 }, /already set memoryswap limit/],
+    [{ NanoCpus: 1e9 }, { CpuQuota: 20_000 }, /CPU Quota cannot be updated as NanoCPUs has already been set/],
+    [{ NanoCpus: 1e9 }, { CpuPeriod: 20_000 }, /CPU Period cannot be updated as NanoCPUs has already been set/],
+    [{ CpuQuota: 50_000 }, { NanoCpus: 1e9 }, /Nano CPUs cannot be updated as CPU Quota has already been set/],
+    [{ AutoRemove: true }, { RestartPolicy: { Name: 'always' } }, /AutoRemove is enabled/],
+  ]) {
+    await configure(values);
+    await assert.rejects(engine.update('alpha', cliBody(body)), { statusCode: 409, message }, JSON.stringify(body));
+  }
+  await engine.update('alpha', cliBody({ RestartPolicy: { Name: 'no', MaximumRetryCount: 0 } }));
+  await assert.rejects(engine.update('alpha', cliBody({ NanoCpus: 1e15 })), { statusCode: 400, message: /range of CPUs/ });
 });
 
 test('Unsupported memory updates preserve existing limits and apply other resources', async (t) => {
@@ -200,7 +235,8 @@ test('Unsupported memory updates preserve existing limits and apply other resour
   const read = t.mock.method(fs, 'readFile', async (path, ...args) => {
     if (path === '/proc/self/mountinfo') {return '1 0 0:1 / /sys/fs/cgroup rw - cgroup2 cgroup rw\n';}
     if (path === '/proc/self/cgroup') {return '0::/restricted\n';}
-    if (path === '/sys/fs/cgroup/restricted/cgroup.controllers') {return 'cpu pids';}
+    // With systemd the limits of the user apply, else those of the daemon.
+    if (/^\/sys\/fs\/cgroup\/(?:restricted|user\.slice\/.*)\/cgroup\.controllers$/.test(path)) {return 'cpu pids';}
     return originalRead(path, ...args);
   });
   const uid = t.mock.method(process, 'getuid', () => 1000);

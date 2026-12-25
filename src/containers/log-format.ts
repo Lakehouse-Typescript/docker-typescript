@@ -6,6 +6,7 @@ import { RE2 } from 're2-wasm';
 import { ImageEngineError } from '../images/errors.js';
 import { type LogConfig } from './log-config.js';
 import { type LogPaths } from './log-storage.js';
+import { formatShortLogTime, logTimeNanoseconds } from './log-time.js';
 import { type ContainerLogStream } from './log-writer.js';
 import { type StoredContainer } from './types.js';
 
@@ -50,14 +51,17 @@ export function logAttributes(options: Readonly<Record<string, string>>, contain
   return attributes;
 }
 
-export type PartialLog = Readonly<{ id: string; ordinal: number; last: boolean }>;
+/** What a log keeps as one entry at most. A longer line has several entries. */
+export const MAX_LOG_ENTRY = 16 * 1024;
+
+export type PartialLog = Readonly<{ id: string; ordinal: number; last: boolean; time: number }>;
 
 function completeLogLines(data: Buffer): number | undefined {
   if (data.length > 1024 * 1024 || data.at(-1) !== 0x0a) {return undefined;}
   let count = 0;
   for (let start = 0; start < data.length;) {
     const end = data.indexOf(0x0a, start) + 1;
-    if (end <= start || end - start > 16 * 1024) {return undefined;}
+    if (end <= start || end - start > MAX_LOG_ENTRY) {return undefined;}
     count++;
     start = end;
   }
@@ -68,7 +72,7 @@ export function encodeJsonLogBatch(stream: ContainerLogStream, data: Buffer, tim
   attributes: Readonly<Record<string, string>>): Buffer | undefined {
   if (completeLogLines(data) === undefined || !isUtf8(data)) {return undefined;}
   const text = data.toString('utf8');
-  const suffix = ',"stream":"' + (stream === 1 ? 'stdout' : 'stderr') + '","time":"' + new Date(time).toISOString() + '"'
+  const suffix = ',"stream":"' + (stream === 1 ? 'stdout' : 'stderr') + '","time":"' + formatShortLogTime(time) + '"'
     + (Object.keys(attributes).length ? ',"attrs":' + JSON.stringify(attributes) : '') + '}\n';
   // For plain lines only the terminating newline needs JSON escaping.
   if (!/[\x00-\x09\x0b-\x1f"\\]/u.test(text)) {
@@ -89,7 +93,7 @@ export function encodeLocalLogBatch(stream: ContainerLogStream, data: Buffer, ti
   const count = completeLogLines(data);
   if (count === undefined) {return undefined;}
   const prefix = Buffer.concat([bytesField(1, Buffer.from(stream === 1 ? 'stdout' : 'stderr')),
-    varintField(2, BigInt(time) * 1_000_000n)]);
+    varintField(2, logTimeNanoseconds(time))]);
   const suffix = Buffer.concat(Object.entries(attributes).sort(([a], [b]) => a.localeCompare(b))
     .map(([key, value]) => bytesField(6, Buffer.concat([bytesField(1, Buffer.from(key)), bytesField(2, Buffer.from(value))]))));
   const output = Buffer.allocUnsafe(data.length + count * (prefix.length + suffix.length + 14));
@@ -123,7 +127,9 @@ export function encodeDriverLog(
   if (config.type === 'json-file') {
     const log = data.toString('utf8');
     return Buffer.from(JSON.stringify({ log, ...(!Buffer.from(log).equals(data) ? { logBytes: data.toString('base64') } : {}),
-      stream: source, time: new Date(time).toISOString(),
+      stream: source, time: formatShortLogTime(time),
+      // Docker does not have this field. It tells a reader that starts here that this is not a whole line.
+      ...(partial && partial.ordinal > 1 ? { continues: true } : {}),
       ...(Object.keys(attributes).length ? { attrs: attributes } : {}) }) + '\n');
   }
   const payload = encodeLogPayload(stream, data, time, attributes, partial);
@@ -143,7 +149,7 @@ function encodeLogPayload(stream: ContainerLogStream, data: Buffer, time: number
   attributes: Readonly<Record<string, string>>, partial?: PartialLog): Buffer {
   const source = stream === 1 ? 'stdout' : 'stderr';
   const line = data.at(-1) === 0x0a ? data.subarray(0, -1) : data;
-  const fields: Buffer[] = [bytesField(1, Buffer.from(source)), varintField(2, BigInt(time) * 1_000_000n), bytesField(3, line)];
+  const fields: Buffer[] = [bytesField(1, Buffer.from(source)), varintField(2, logTimeNanoseconds(time)), bytesField(3, line)];
   if (partial) {
     const metadata = Buffer.concat([
       ...(partial.last ? [varintField(1, 1n)] : []), bytesField(2, Buffer.from(partial.id)),

@@ -9,7 +9,7 @@ import { decode, decodeMultiStream, encode, ExtData } from '@msgpack/msgpack';
 import { FluentTransport, encodeFluentMessage, parseFluentConfig } from '../dist/containers/fluentd.js';
 import { parseLogConfig } from '../dist/containers/log-config.js';
 import { ContainerLogWriter } from '../dist/containers/log-writer.js';
-import { readLogBatch } from '../dist/containers/log-storage.js';
+import { readLogBatch } from './fixtures/log-batch.mjs';
 
 async function fixture(t, config) {
   const root = await mkdtemp(join(tmpdir(), 'docker-ts-fluent-'));

@@ -1,15 +1,16 @@
 import { spawn } from 'node:child_process';
 import { createHash, randomInt } from 'node:crypto';
-import { mkdtemp, open, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, open, readFile, readlink, rename, rm, writeFile } from 'node:fs/promises';
 import { createConnection, isIP } from 'node:net';
 import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { defaultGatewayAttachment, networkAttachments, overlayVxlanInterfaceName, type ContainerNetwork, type ContainerNetworkEndpoint } from './types.js';
-import { hasEmbeddedDns, requestNetworkDns, startContainerNetworkDns, stopContainerNetworkDns } from './network-dns.js';
+import { hasEmbeddedDns, startContainerNetworkDns, stopContainerNetworkDns } from './network-dns.js';
 import { callPluginSocket } from '../plugins/client.js';
 import { networkNamespaceArgs } from './namespace-command.js';
 
+type RootlessNamespaceReference = NonNullable<ContainerNetwork['rootlessNamespace']>;
 type HookState = Readonly<{ id: string; pid: number; bundle: string }>;
 type NetworkPlan = ContainerNetwork & Readonly<{
   containerId: string;
@@ -28,46 +29,19 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         fcntl.ioctl(sock, 0x8914, struct.pack('16sH22x', b'lo', flags | 1))
 `;
 
-async function enableLoopback(pid?: number): Promise<void> {
-  const python = process.env.PYTHON ?? 'python3';
-  const args = ['-c', enableLoopbackProgram];
-  if (pid === undefined) {
-    await run(python, args);
-  } else {
-    await run('nsenter', ['--target', String(pid), '--net', python, ...args]);
-  }
+async function enableLoopback(pid: number): Promise<void> {
+  await run('nsenter', ['--target', String(pid), '--net', process.env.PYTHON ?? 'python3', '-c', enableLoopbackProgram]);
 }
 
 export async function configureContainerNetwork(state: HookState, plan: NetworkPlan): Promise<void> {
-  if (plan.rootlessNamespace) {
-    if (plan.mode === 'none') {
-      await enableLoopback();
-      return;
-    }
-    await run('ip', ['link', 'set', 'lo', 'up']);
-    if (plan.mode !== 'bridge') {return;}
-    const endpoints = networkAttachments(plan, plan.containerId);
-    const defaultIPv4 = defaultGatewayAttachment(endpoints, 4);
-    const defaultIPv6 = defaultGatewayAttachment(endpoints, 6);
-    for (const endpoint of endpoints) {
-      await configureRootlessContainerEndpoint(
-        plan.containerId, endpoint, plan.rootlessNamespace.pid,
-        endpoint.endpointId === defaultIPv4?.endpointId, endpoint.endpointId === defaultIPv6?.endpointId,
-      );
-    }
-    if (endpoints[0] && Object.keys(endpoints[0].ports).length > 0) {
-      await configureSharedPortBindings(endpoints[0], plan.rootlessNamespace, plan.slirpPidPath);
-    }
-    if (hasEmbeddedDns(plan, plan.containerId)) {await requestNetworkDns(dnsPidPath(plan));}
-    return;
-  }
+  const namespace = plan.rootlessNamespace;
   if (plan.mode === 'none') {
     await stopContainerNetworkDns(dnsPidPath(plan));
     await enableLoopback(state.pid);
     return;
   }
   if (plan.mode !== 'bridge') {return;}
-  if (plan.rootless && !plan.rootlessNamespace) {
+  if (plan.rootless && !namespace) {
     if ((plan.secondaryEndpoints?.length ?? 0) > 0) {throw new Error('Rootless networking supports one network endpoint');}
     await stopContainerNetworkDns(dnsPidPath(plan));
     await startSlirp(state.pid, plan);
@@ -84,55 +58,18 @@ export async function configureContainerNetwork(state: HookState, plan: NetworkP
     if (endpoint.driver && endpoint.driver !== 'bridge' && endpoint.driver !== 'overlay') {
       updatedEndpoints.push(await configurePluginEndpoint(state.pid, endpoint, defaultIPv4Route, defaultIPv6Route));
     } else {
-      await configureBridgeEndpoint(plan.containerId, state.pid, endpoint, defaultIPv4Route, defaultIPv6Route);
+      await configureBridgeEndpoint(plan.containerId, state.pid, endpoint, defaultIPv4Route, defaultIPv6Route, namespace);
       updatedEndpoints.push(endpoint);
     }
   }
   await persistPluginEndpoints(state.bundle, plan, updatedEndpoints);
+  if (namespace && endpoints[0] && Object.keys(endpoints[0].ports).length > 0) {
+    await configureSharedPortBindings(endpoints[0], namespace, plan.slirpPidPath);
+  }
   if (hasEmbeddedDns(plan, plan.containerId)) {
     await startContainerNetworkDns(state.pid, dnsStatePath(plan), dnsPidPath(plan));
   } else {
     await stopContainerNetworkDns(dnsPidPath(plan));
-  }
-}
-
-async function configureRootlessContainerEndpoint(
-  containerId: string,
-  endpoint: ContainerNetworkEndpoint,
-  namespacePid: number,
-  defaultIPv4: boolean,
-  defaultIPv6: boolean,
-): Promise<void> {
-  await ensureRootlessBridge(endpoint, namespacePid);
-  const hostName = hostVethName(containerId, endpoint.interfaceName);
-  const peerName = peerVethName(containerId, endpoint.interfaceName);
-  await run('ip', ['link', 'add', peerName, 'type', 'veth', 'peer', 'name', hostName]);
-  try {
-    await run('ip', ['link', 'set', hostName, 'netns', String(namespacePid)]);
-    await runInRootlessNamespace(namespacePid, 'ip', ['link', 'set', hostName, 'master', endpoint.bridgeName]);
-    await runInRootlessNamespace(namespacePid, 'ip', ['link', 'set', hostName, 'up']);
-    await run('ip', ['link', 'set', peerName, 'name', endpoint.interfaceName]);
-    const addresses = endpoint.ipamAddresses ?? [
-      ...(endpoint.ipAddress ? [{ family: 4 as const, address: endpoint.ipAddress, prefixLength: endpoint.prefixLength }] : []),
-      ...(endpoint.ipv6Address ? [{ family: 6 as const, address: endpoint.ipv6Address, prefixLength: endpoint.ipv6PrefixLength ?? 64 }] : []),
-    ];
-    for (const address of addresses) {
-      await run('ip', [...(address.family === 6 ? ['-6'] : []), 'address', 'add',
-        address.address + '/' + address.prefixLength, 'dev', endpoint.interfaceName,
-        ...(address.family === 6 ? ['nodad'] : [])]);
-    }
-    await run('ip', ['link', 'set', endpoint.interfaceName, 'address', endpoint.macAddress]);
-    await run('ip', ['link', 'set', endpoint.interfaceName, 'up']);
-    if (defaultIPv4 && endpoint.gateway) {
-      await run('ip', ['route', 'replace', 'default', 'via', endpoint.gateway, 'dev', endpoint.interfaceName]);
-    }
-    if (defaultIPv6 && endpoint.ipv6Gateway) {
-      await run('ip', ['-6', 'route', 'replace', 'default', 'via', endpoint.ipv6Gateway, 'dev', endpoint.interfaceName]);
-    }
-  } catch (error) {
-    await run('ip', ['link', 'del', peerName], true);
-    await runInRootlessNamespace(namespacePid, 'ip', ['link', 'del', hostName], true);
-    throw error;
   }
 }
 
@@ -173,7 +110,6 @@ export async function connectContainerEndpoint(
   if (namespace && slirpPidPath && Object.keys(endpoint.ports).length > 0) {
     await configureSharedPortBindings(endpoint, namespace, slirpPidPath);
   }
-  await run('nsenter', ['--target', String(pid), '--net', 'ip', 'link', 'set', 'lo', 'up']);
   return endpoint;
 }
 
@@ -235,39 +171,37 @@ async function configureBridgeEndpoint(
   defaultIPv6Route = defaultIPv4Route,
   namespace?: ContainerNetwork['rootlessNamespace'],
 ): Promise<void> {
-  if (namespace) {await ensureRootlessBridge(endpoint, namespace.pid);}
+  if (namespace) {await ensureRootlessBridge(endpoint, namespace);}
   else {await ensureBridge(endpoint);}
-  const hostCommand = (command: string, args: readonly string[]): Promise<unknown> => namespace
-    ? runInRootlessNamespace(namespace.pid, command, args) : run(command, args);
   const hostName = hostVethName(containerId, endpoint.interfaceName);
   const peerName = peerVethName(containerId, endpoint.interfaceName);
-  await hostCommand('ip', ['link', 'add', hostName, 'type', 'veth', 'peer', 'name', peerName]);
   try {
-    await hostCommand('ip', ['link', 'set', hostName, 'master', endpoint.bridgeName]);
-    await hostCommand('ip', ['link', 'set', hostName, 'up']);
-    await hostCommand('ip', ['link', 'set', peerName, 'netns', String(pid)]);
+    await runIpBatch(namespace?.pid, [
+      ['link', 'add', hostName, 'type', 'veth', 'peer', 'name', peerName],
+      ['link', 'set', hostName, 'master', endpoint.bridgeName],
+      ['link', 'set', hostName, 'up'],
+      ['link', 'set', peerName, 'netns', String(pid)],
+    ]);
   } catch (error) {
     if (namespace) {await runInRootlessNamespace(namespace.pid, 'ip', ['link', 'del', hostName], true);}
     else {await run('ip', ['link', 'del', hostName], true);}
     throw error;
   }
-  await run('nsenter', ['--target', String(pid), '--net', 'ip', 'link', 'set', peerName, 'name', endpoint.interfaceName]);
   const ipamAddresses = endpoint.ipamAddresses ?? [
     ...(endpoint.ipAddress ? [{ family: 4 as const, address: endpoint.ipAddress, prefixLength: endpoint.prefixLength }] : []),
     ...(endpoint.ipv6Address ? [{ family: 6 as const, address: endpoint.ipv6Address, prefixLength: endpoint.ipv6PrefixLength ?? 0 }] : []),
   ];
-  for (const assigned of ipamAddresses) {
-    const args = assigned.family === 4 ? ['addr'] : ['-6', 'addr'];
-    await run('nsenter', ['--target', String(pid), '--net', 'ip', ...args, 'add', assigned.address + '/' + assigned.prefixLength, 'dev', endpoint.interfaceName]);
-  }
-  await run('nsenter', ['--target', String(pid), '--net', 'ip', 'link', 'set', endpoint.interfaceName, 'address', endpoint.macAddress]);
-  await run('nsenter', ['--target', String(pid), '--net', 'ip', 'link', 'set', endpoint.interfaceName, 'up']);
-  if (defaultIPv4Route && endpoint.gateway) {
-    await run('nsenter', ['--target', String(pid), '--net', 'ip', 'route', 'replace', 'default', 'via', endpoint.gateway, 'dev', endpoint.interfaceName]);
-  }
-  if (defaultIPv6Route && endpoint.ipv6Gateway) {
-    await run('nsenter', ['--target', String(pid), '--net', 'ip', '-6', 'route', 'replace', 'default', 'via', endpoint.ipv6Gateway, 'dev', endpoint.interfaceName]);
-  }
+  const device = endpoint.interfaceName;
+  await runIpBatch(pid, [
+    ['link', 'set', peerName, 'name', device],
+    ...ipamAddresses.map(({ family, address, prefixLength }) => ['address', 'add', address + '/' + prefixLength,
+      ...(family === 6 ? [] : prefixLength < 31 ? ['broadcast', '+'] : []), 'dev', device, ...(family === 6 ? ['nodad'] : [])]),
+    ['link', 'set', device, 'address', endpoint.macAddress],
+    ['link', 'set', device, 'up'],
+    ['link', 'set', 'lo', 'up'],
+    ...(defaultIPv4Route && endpoint.gateway ? [['route', 'replace', 'default', 'via', endpoint.gateway, 'dev', device]] : []),
+    ...(defaultIPv6Route && endpoint.ipv6Gateway ? [['route', 'replace', '::/0', 'via', endpoint.ipv6Gateway, 'dev', device]] : []),
+  ]);
   if (!namespace) {await configurePortBindings(endpoint);}
 }
 
@@ -422,10 +356,14 @@ function isIpAddress(value: string): boolean {
   return isIP(value) !== 0;
 }
 
+/** Marks the bridges that the daemon made. A network can also use one that the user made, which must outlive it. */
+export const BRIDGE_MARK = 'docker-typescript';
+
 async function ensureBridge(plan: ContainerNetworkEndpoint): Promise<void> {
   const exists = await run('ip', ['link', 'show', 'dev', plan.bridgeName], true);
   if (exists.code !== 0) {
     await run('ip', ['link', 'add', plan.bridgeName, 'type', 'bridge']);
+    await run('ip', ['link', 'set', 'dev', plan.bridgeName, 'alias', BRIDGE_MARK]);
   }
   if (plan.vxlanId !== undefined) {
     const vxlanName = overlayVxlanInterfaceName(plan.networkId);
@@ -486,10 +424,33 @@ function runInRootlessNamespace(pid: number, command: string, args: readonly str
   return run('nsenter', ['--target', String(pid), '--net', command, ...args], allowFailure);
 }
 
-async function ensureRootlessBridge(endpoint: ContainerNetworkEndpoint, pid: number): Promise<void> {
+/** Deletes a network interface if it still exists. The kernel already removes it together with the namespace of its container. */
+export async function removeInterface(name: string, namespacePid?: number): Promise<void> {
+  if (await hasInterface(name, namespacePid) === false) {return;}
+  if (namespacePid === undefined) {await run('ip', ['link', 'del', name], true);}
+  else {await runInRootlessNamespace(namespacePid, 'ip', ['link', 'del', name], true);}
+}
+
+/** Returns undefined if the namespace cannot be inspected. */
+async function hasInterface(name: string, namespacePid?: number): Promise<boolean | undefined> {
+  const devices = await readFile('/proc/' + (namespacePid ?? 'self') + '/net/dev', 'utf8').catch(() => undefined);
+  return devices?.split('\n').some((line) => line.trimStart().startsWith(name + ':'));
+}
+
+function rootlessBridgeMarker(directory: string, bridge: string): string {
+  return join(directory, 'bridge-' + createHash('sha256').update(bridge).digest('hex').slice(0, 16) + '.json');
+}
+
+async function ensureRootlessBridge(endpoint: ContainerNetworkEndpoint, namespace: RootlessNamespaceReference): Promise<void> {
+  const { pid } = namespace;
   const execute = (command: string, args: readonly string[], allowFailure = false) =>
     runInRootlessNamespace(pid, command, args, allowFailure);
   const bridge = endpoint.bridgeName;
+  // Every container of a network needs the same bridge and rules, so a complete setup is recorded.
+  const marker = rootlessBridgeMarker(namespace.directory, bridge);
+  const setup = JSON.stringify([await readlink('/proc/' + pid + '/ns/net').catch(() => ''), bridge, endpoint.internal,
+    endpoint.ipamPools ?? [endpoint.subnet, endpoint.gateway, endpoint.prefixLength, endpoint.ipv6Subnet, endpoint.ipv6Gateway, endpoint.ipv6PrefixLength]]);
+  if (await hasInterface(bridge, pid) && await readFile(marker, 'utf8').catch(() => '') === setup) {return;}
   if ((await execute('ip', ['link', 'show', 'dev', bridge], true)).code !== 0) {
     const created = await execute('ip', ['link', 'add', bridge, 'type', 'bridge'], true);
     if (created.code !== 0 && (await execute('ip', ['link', 'show', 'dev', bridge], true)).code !== 0) {
@@ -525,9 +486,14 @@ async function ensureRootlessBridge(endpoint: ContainerNetworkEndpoint, pid: num
       }
     }
   }
+  await writeFile(marker, setup, { mode: 0o600 });
 }
 
-export async function removeRootlessBridge(endpoint: ContainerNetworkEndpoint, pid: number): Promise<void> {
+export async function removeRootlessBridge(endpoint: ContainerNetworkEndpoint, namespace: RootlessNamespaceReference): Promise<void> {
+  const { pid } = namespace;
+  await rm(rootlessBridgeMarker(namespace.directory, endpoint.bridgeName), { force: true });
+  // Without the bridge, no container has used this network.
+  if (await hasInterface(endpoint.bridgeName, pid) === false) {return;}
   const execute = (command: string, args: readonly string[]) => runInRootlessNamespace(pid, command, args, true);
   const pools = endpoint.ipamPools ?? [
     ...(endpoint.subnet ? [{ family: 4, subnet: endpoint.subnet }] : []),
@@ -582,7 +548,7 @@ export async function rootlessProxyTargets(slirpPidPath: string): Promise<readon
 
 async function configureSharedPortBindings(
   endpoint: ContainerNetworkEndpoint,
-  namespace: NonNullable<ContainerNetwork['rootlessNamespace']>,
+  namespace: RootlessNamespaceReference,
   slirpPidPath: string,
 ): Promise<void> {
   const socket = (await readFile(join(namespace.directory, 'slirp.pid.socket-path'), 'utf8')).trim();
@@ -653,7 +619,7 @@ async function configureSharedPortBindings(
 
 export async function removeSharedPortBindings(
   endpoint: ContainerNetworkEndpoint,
-  namespace: NonNullable<ContainerNetwork['rootlessNamespace']>,
+  namespace: RootlessNamespaceReference,
   slirpPidPath: string,
 ): Promise<void> {
   const forwards = await readSharedForwards(slirpPidPath);
@@ -683,8 +649,9 @@ export async function removeSharedPortBindings(
   else {await rm(sharedForwardPath(slirpPidPath), { force: true });}
 }
 
-export async function ensureSwarmNetworkBridge(plan: ContainerNetworkEndpoint): Promise<void> {
-  await ensureBridge(plan);
+export async function ensureSwarmNetworkBridge(plan: ContainerNetworkEndpoint, namespace?: RootlessNamespaceReference): Promise<void> {
+  if (namespace) {await ensureRootlessBridge(plan, namespace);}
+  else {await ensureBridge(plan);}
 }
 
 async function configurePortBindings(plan: ContainerNetworkEndpoint): Promise<void> {
@@ -897,7 +864,18 @@ async function processExists(pid: number): Promise<boolean> {
   catch (error) {if (isProcessGone(error)) {return false;} throw error;}
 }
 
-export function slirpApi(path: string, value: Readonly<Record<string, unknown>>): Promise<unknown> {
+/** Sends a request to slirp4netns. It takes one at a time and refuses a connection while it works on another. */
+export async function slirpApi(path: string, value: Readonly<Record<string, unknown>>): Promise<unknown> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {return await slirpRequest(path, value);}
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EAGAIN' || attempt >= 200) {throw error;}
+      await delay(10);
+    }
+  }
+}
+
+function slirpRequest(path: string, value: Readonly<Record<string, unknown>>): Promise<unknown> {
   return new Promise((resolveResponse, reject) => {
     const socket = createConnection(path);
     const chunks: Buffer[] = [];
@@ -926,17 +904,29 @@ function isIPv6Address(value: string): boolean {
   return value.includes(':');
 }
 
-async function run(command: string, args: readonly string[], allowFailure = false): Promise<Readonly<{ code: number; stdout: string; stderr: string }>> {
+/** Runs several ip commands in the network namespace of a process. One process for all of them starts a container faster. */
+async function runIpBatch(pid: number | undefined, commands: readonly (readonly string[])[]): Promise<void> {
+  const invalid = commands.flat().find((word) => !/^[\w.:/+@-]+$/.test(word));
+  if (invalid !== undefined) {throw new Error('Invalid network setting: ' + invalid);}
+  const input = commands.map((words) => words.join(' ') + '\n').join('');
+  if (pid === undefined) {await run('ip', ['-batch', '-'], false, input);}
+  else {await run('nsenter', ['--target', String(pid), '--net', 'ip', '-batch', '-'], false, input);}
+}
+
+async function run(command: string, args: readonly string[], allowFailure = false, input?: string): Promise<Readonly<{ code: number; stdout: string; stderr: string }>> {
   if (command === 'nsenter' && args.includes('--target') && args.includes('--net')) {
     args = await networkNamespaceArgs(args);
   }
   return new Promise((resolveResult, reject) => {
-    const child = spawn(command, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(command, args, { stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'] });
     const stdout: Buffer[] = [];
     const stderr: Buffer[] = [];
     child.stdout?.on('data', (chunk: Buffer) => stdout.push(Buffer.from(chunk)));
     child.stderr?.on('data', (chunk: Buffer) => stderr.push(Buffer.from(chunk)));
     child.once('error', reject);
+    // The exit code reports a command that ended before it read its input.
+    child.stdin?.on('error', () => undefined);
+    child.stdin?.end(input);
     child.once('close', (code) => {
       const result = {
         code: code ?? 1,
@@ -954,7 +944,11 @@ export { run as runNetworkCommand };
 async function readStateAndConfigure(): Promise<void> {
   const input: Buffer[] = [];
   for await (const chunk of process.stdin) {input.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));}
-  const state = JSON.parse(Buffer.concat(input).toString('utf8')) as HookState;
+  await configureBundleNetwork(JSON.parse(Buffer.concat(input).toString('utf8')) as HookState);
+}
+
+/** Configures the network of a starting container from the plan in its bundle. */
+export async function configureBundleNetwork(state: HookState): Promise<void> {
   const plan = JSON.parse(await readFile(join(state.bundle, 'network-plan.json'), 'utf8')) as NetworkPlan;
   await configureContainerNetwork(state, plan);
 }

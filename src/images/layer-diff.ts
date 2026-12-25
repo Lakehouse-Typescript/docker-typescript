@@ -5,6 +5,7 @@ import { lstat, mkdir, mkdtemp, readlink, readdir, rm, utimes, writeFile } from 
 import { dirname, join, posix } from 'node:path';
 import type { ImageStore } from './store.js';
 import { changedExtendedAttributes } from '../containers/xattrs.js';
+import { type FilesystemChanges } from './filesystem-index.js';
 import { withTarRootOwnership } from './tar-ownership.js';
 import { ownedTar, readOwnership, removeOwnershipFile, setOwnership, writeOwnership } from './root-ownership.js';
 
@@ -25,8 +26,11 @@ function kind(info: Stats): string {
   return 'other';
 }
 
+/** Node.js cannot set a time to the nanosecond. */
+function sameTime(a: number, b: number): boolean {return Math.abs(a - b) < 0.001;}
+
 function sameMetadata(a: Stats, b: Stats): boolean {
-  return a.mode === b.mode && a.uid === b.uid && a.gid === b.gid && a.mtimeMs === b.mtimeMs && a.rdev === b.rdev;
+  return a.mode === b.mode && a.uid === b.uid && a.gid === b.gid && sameTime(a.mtimeMs, b.mtimeMs) && a.rdev === b.rdev;
 }
 
 async function fileDigest(path: string, signal?: AbortSignal): Promise<string> {
@@ -166,6 +170,13 @@ export async function saveFilesystemDiff(images: ImageStore, lower: string, uppe
     removed.add(path);
     await includeTree(path);
   }
+  return saveFilesystemChanges(images, upper, { changed, removed }, signal);
+}
+
+/** Writes an OCI changeset from the paths that changed in a root filesystem and those that are gone. */
+export async function saveFilesystemChanges(images: ImageStore, upper: string, changes: FilesystemChanges, signal?: AbortSignal): Promise<Layer> {
+  const changed = new Set(changes.changed);
+  const removed = new Set(changes.removed);
   for (const path of [...removed]) {
     let parent = posix.dirname(path);
     while (parent !== '.') {

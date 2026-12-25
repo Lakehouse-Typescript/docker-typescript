@@ -84,7 +84,13 @@ test('Archive export resolves repository names, IDs, digests, and platforms', as
     try {
       const manifest = JSON.parse(await readFile(join(exported.directory, 'manifest.json'), 'utf8'));
       assert.equal(manifest.length, 1);
-      assert.equal(manifest[0].Config, image.configDigest.slice(7) + '.json');
+      assert.equal(manifest[0].Config, 'blobs/sha256/' + image.configDigest.slice(7));
+      assert.deepEqual(exported.entries, ['blobs', 'index.json', 'manifest.json', 'oci-layout', 'repositories']);
+      const { manifests } = JSON.parse(await readFile(join(exported.directory, 'index.json'), 'utf8'));
+      if (names[0]?.startsWith('example:')) {
+        assert.deepEqual(manifests.map((item) => item.annotations), ['one', 'two'].map((tag) => ({
+          'io.containerd.image.name': 'docker.io/library/example:' + tag, 'org.opencontainers.image.ref.name': tag })));
+      }
       assert.equal(JSON.parse(await readFile(join(exported.directory, 'oci-layout'), 'utf8')).imageLayoutVersion, '1.0.0');
     } finally {await exported.cleanup();}
   }
@@ -357,7 +363,7 @@ test('Docker archive platform filters and incomplete archives report clear outco
     { statusCode: 404 });
   await assert.rejects(prepareImageArchive(store, [], '{"os":"linux"}'), { statusCode: 400 });
   await rm(join(layout, 'manifest.json'));
-  await assert.rejects(loadImageArchive(store, createReadStream(pack())), /requires manifest.json or an OCI layout/);
+  await assert.rejects(loadImageArchive(store, createReadStream(pack())), /unrecognized image format: the archive has neither a manifest.json nor an OCI layout/);
 });
 
 test('Docker archives report invalid manifests, configurations, and layer counts', async (t) => {
@@ -419,4 +425,51 @@ test('OCI descriptors support inline content and validate platform and digest', 
   await assert.rejects(loadImageArchive(store, createReadStream(pack())), /Invalid OCI image reference/);
   await writeIndex([{ ...manifest, data: undefined }]);
   await assert.rejects(loadImageArchive(store, createReadStream(pack())), /missing image manifest/);
+});
+
+test('Archives of multi-platform images load and export with only the downloaded platform', async (t) => {
+  const { root, store, layout, pack } = await setup(t);
+  await mkdir(join(layout, 'blobs', 'sha256'), { recursive: true });
+  const describe = async (value, mediaType, extra = {}, write = true) => {
+    const bytes = Buffer.isBuffer(value) ? value : Buffer.from(JSON.stringify(value));
+    if (write) {await writeFile(join(layout, 'blobs', 'sha256', digest(bytes).slice(7)), bytes);}
+    return { mediaType, digest: digest(bytes), size: bytes.length, ...extra };
+  };
+  const files = join(root, 'files');
+  await mkdir(files);
+  await writeFile(join(files, 'message'), 'hello');
+  const layerBytes = execFileSync('tar', ['-cf', '-', '-C', files, 'message']);
+  const variant = async (architecture, { manifest = true, content = true }) => {
+    const config = await describe({ os: 'linux', architecture, rootfs: { type: 'layers', diff_ids: [digest(layerBytes)] } }, configType, {}, content);
+    const layer = await describe(Buffer.concat([layerBytes, Buffer.alloc(content ? 0 : 512)]), 'application/vnd.oci.image.layer.v1.tar', {}, content);
+    return describe({ schemaVersion: 2, mediaType: manifestType, config, layers: [layer] }, manifestType, { platform: { os: 'linux', architecture } }, manifest);
+  };
+  const available = await variant('amd64', {});
+  const absent = [await variant('arm64', { manifest: false, content: false }), await variant('s390x', { content: false })];
+  const name = { 'io.containerd.image.name': 'docker.io/library/example:3.22', 'org.opencontainers.image.ref.name': '3.22' };
+  const writeIndex = async (manifests) => {
+    const index = await describe({ schemaVersion: 2, mediaType: indexType, manifests }, indexType);
+    await writeFile(join(layout, 'index.json'), JSON.stringify({ schemaVersion: 2, mediaType: indexType, manifests: [{ ...index, annotations: name }] }));
+    return index;
+  };
+  await writeFile(join(layout, 'oci-layout'), JSON.stringify({ imageLayoutVersion: '1.0.0' }));
+  await writeIndex(absent);
+  await assert.rejects(loadImageArchive(store, createReadStream(pack())), { statusCode: 400, message: /missing blob/ });
+
+  const index = await writeIndex([absent[0], available, absent[1]]);
+  const loaded = await loadImageArchive(store, createReadStream(pack('blobs', 'index.json', 'oci-layout')));
+  assert.deepEqual(loaded.map((image) => image.tags), [['example:3.22']]);
+  assert.equal((await store.find('example:3.22')).platform.architecture, 'amd64');
+
+  const exported = await prepareImageArchive(store, ['example:3.22']);
+  try {
+    const { manifests } = JSON.parse(await readFile(join(exported.directory, 'index.json'), 'utf8'));
+    assert.deepEqual(manifests, [{ ...index, annotations: name }]);
+    assert.deepEqual((await readdir(join(exported.directory, 'blobs', 'sha256'))).length, 4);
+    const archive = join(root, 'exported.tar');
+    execFileSync('tar', ['-cf', archive, '-C', exported.directory, ...exported.entries]);
+    const restored = new ImageStore(join(root, 'restored'));
+    await restored.initialize();
+    assert.equal((await loadImageArchive(restored, createReadStream(archive)))[0].id, loaded[0].id);
+  } finally {await exported.cleanup();}
 });

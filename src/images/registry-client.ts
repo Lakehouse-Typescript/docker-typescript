@@ -260,7 +260,7 @@ export class RegistryClient {
     try {
       response = await fetch(url, requestInit);
     } catch (error) {
-      throw new ImageEngineError(502, 'Registry request failed for ' + url.pathname + ': ' + errorMessage(error), { cause: error });
+      throw new ImageEngineError(502, requestFailure(url, init.method, error), { cause: error });
     }
 
     if (response.status !== 401) {
@@ -293,7 +293,7 @@ export class RegistryClient {
     try {
       return await fetch(url, retryInit);
     } catch (error) {
-      throw new ImageEngineError(502, 'Authenticated registry request failed for ' + url.pathname + ': ' + errorMessage(error), { cause: error });
+      throw new ImageEngineError(502, requestFailure(url, init.method, error), { cause: error });
     }
   }
 
@@ -558,6 +558,22 @@ function readNumberProperty(value: unknown, key: string): number | undefined {
   return typeof property === 'number' && Number.isFinite(property) ? property : undefined;
 }
 
+/** Names the address and the cause, which fetch hides behind "fetch failed". */
+function requestFailure(url: URL, method: string | undefined, error: unknown): string {
+  const name = (method ?? 'GET').toLowerCase();
+  return name[0]!.toUpperCase() + name.slice(1) + ' "' + url.origin + url.pathname + '": ' + errorMessage(error);
+}
+
 function errorMessage(error: unknown): string {
+  let cause = error instanceof Error ? error.cause : undefined;
+  if (cause instanceof AggregateError && cause.errors[0] instanceof Error) {cause = cause.errors[0];}
+  if (cause instanceof Error && cause.message) {
+    const { code, address, port, hostname } = cause as NodeJS.ErrnoException & { address?: string; port?: number; hostname?: string };
+    if (code === 'ECONNREFUSED' && address) {
+      return 'dial tcp ' + (address.includes(':') ? '[' + address + ']' : address) + ':' + port + ': connect: connection refused';
+    }
+    if (code === 'ENOTFOUND' && hostname) {return 'dial tcp: lookup ' + hostname + ': no such host';}
+    return cause.message;
+  }
   return error instanceof Error ? error.message : String(error);
 }

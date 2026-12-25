@@ -1,11 +1,10 @@
 import { createHash } from 'node:crypto';
-import { createReadStream } from 'node:fs';
 import { spawn } from 'node:child_process';
-import { arch as hostArchitecture, platform as hostPlatform } from 'node:os';
-import { createGunzip } from 'node:zlib';
+import { Writable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { ImageEngineError, RegistryRequestError } from './errors.js';
-import { matchesOciPlatform, normalizeOciPlatform } from './platform.js';
+import { gunzipLayer, readLayer } from './layer-stream.js';
+import { hostOciPlatform, matchesOciPlatform, normalizeOciPlatform, parseOciPlatform } from './platform.js';
 import { getRegistryOrigin, imageReferenceDigest, imageReferenceTag, normalizeDigest, parseImageReference, type ParsedImageReference } from './reference.js';
 import { RegistryClient } from './registry-client.js';
 import { ImageStore } from './store.js';
@@ -20,6 +19,8 @@ import {
   type StoredImage,
 } from './types.js';
 
+/** Docker downloads this many layers at the same time, too. */
+const CONCURRENT_LAYERS = 3;
 const MAX_CONFIG_BYTES = 16 * 1024 * 1024;
 const MAX_ATTESTATION_BYTES = 80 * 1024 * 1024;
 
@@ -30,7 +31,12 @@ export type PullImageOptions = Readonly<{
   auth?: RegistryAuth;
   signal?: AbortSignal;
   onProgress?: (event: ImagePullProgress) => void | Promise<void>;
+  /** Gets the digest that the registry has for the reference, before the layers are downloaded. */
+  onResolved?: (digest: string) => void;
+  /** Answers of registries that are used again, because a registry may count every request for a manifest as a pull. */
+  manifests?: RegistryManifests;
 }>;
+export type RegistryManifests = Map<string, Promise<RegistryManifest>>;
 
 export async function pullImage(
   store: ImageStore,
@@ -70,31 +76,64 @@ async function pullImageTransaction(
   return results;
 }
 
+/** Reads the configuration of an image in a registry, without its layers. */
+export async function fetchImageConfiguration(name: string, options: PullImageOptions = {}):
+  Promise<Readonly<{ config: OciImageConfiguration; platform: OciPlatform }>> {
+  const reference = parseImageReference(name, options.tag);
+  const client = new RegistryClient(getRegistryOrigin(reference, options.insecureRegistries ?? []), options.auth);
+  try {
+    const { manifest } = await resolveManifest(client, reference, parsePlatform(options.platform), options, async () => undefined);
+    const response = await client.fetchBlob(reference.repository, manifest.config.digest, options.signal);
+    if (manifest.config.size > MAX_CONFIG_BYTES) {throw new ImageEngineError(502, 'Registry image configuration is too large');}
+    const bytes = Buffer.from(await response.arrayBuffer());
+    if ('sha256:' + createHash('sha256').update(bytes).digest('hex') !== manifest.config.digest) {
+      throw new ImageEngineError(502, 'Registry returned an image configuration with another digest');
+    }
+    const config = parseImageConfiguration(bytes);
+    return { config, platform: { os: config.os, architecture: config.architecture, ...(config.variant ? { variant: config.variant } : {}) } };
+  } catch (error) {throw pullFailure(error, reference);}
+}
+
 /** Words the common registry refusals like Docker. Registries answer 401 for repositories that do not exist. */
 function pullFailure(error: unknown, reference: ParsedImageReference): unknown {
   if (!(error instanceof RegistryRequestError)) {return error;}
-  const reason = error.detail ? ': ' + error.detail : '';
   if (error.registryStatus === 401 || error.registryStatus === 403) {
     return new ImageEngineError(404, 'pull access denied for ' + reference.familiarName
-      + ", repository does not exist or may require 'docker login'" + reason, { cause: error });
+      + ", repository does not exist or may require 'docker login'", { cause: error });
   }
   if (error.registryStatus !== 404) {return error;}
-  const name = reference.digest ? reference.familiarName + '@' + reference.digest : imageReferenceTag(reference);
-  return new ImageEngineError(404, 'manifest for ' + name + ' not found' + reason, { cause: error });
+  const name = reference.registry + '/' + reference.repository + (reference.digest ? '@' + reference.digest : ':' + (reference.tag ?? 'latest'));
+  return new ImageEngineError(404, 'failed to resolve reference ' + JSON.stringify(name) + ': ' + name + ': not found', { cause: error });
 }
 
-async function pullSingle(
-  store: ImageStore,
-  client: RegistryClient,
-  reference: ParsedImageReference,
-  targetPlatform: OciPlatform,
-  options: PullImageOptions,
-): Promise<StoredImage> {
-  const manifestReference = reference.digest ?? reference.tag ?? 'latest';
-  await report(options, { status: 'Pulling from ' + reference.familiarName });
+type RegistryManifest = Awaited<ReturnType<RegistryClient['fetchManifest']>>;
+type ResolvedManifest = Readonly<{
+  manifest: OciManifest;
+  /** The document that the reference names: the manifest itself or an index. */
+  topResponse: RegistryManifest;
+  response: RegistryManifest;
+  platform: OciPlatform | undefined;
+  indexDigest: string | null;
+  sourceIndexes: readonly OciImageIndex[];
+  indexBlobs: readonly OciDescriptor[];
+}>;
 
-  const topResponse = await client.fetchManifest(reference.repository, manifestReference, options.signal);
-  await store.putBlobBuffer(topResponse.digest, topResponse.bytes);
+/** Follows the indexes of an image to the manifest for one platform. `onManifest` gets every document on the way. */
+async function resolveManifest(client: RegistryClient, reference: ParsedImageReference, targetPlatform: OciPlatform, options: PullImageOptions,
+  onManifest: (response: RegistryManifest, reference: string) => Promise<void>): Promise<ResolvedManifest> {
+  const manifestReference = reference.digest ?? reference.tag ?? 'latest';
+  const fetchManifest = (name: string): Promise<RegistryManifest> => {
+    const key = reference.registry + '/' + reference.repository + '@' + name;
+    let response = options.manifests?.get(key);
+    if (!response) {
+      response = client.fetchManifest(reference.repository, name, options.signal);
+      options.manifests?.set(key, response);
+      response.catch(() => options.manifests?.delete(key));
+    }
+    return response;
+  };
+  const topResponse = await fetchManifest(manifestReference);
+  await onManifest(topResponse, manifestReference);
   let selectedResponse = topResponse;
   let selectedPlatform: OciPlatform | undefined;
   let indexDigest: string | null = null;
@@ -114,11 +153,11 @@ async function pullSingle(
       if (visited.has(selected.digest)) {throw new ImageEngineError(502, 'Registry image indexes contain a reference cycle');}
       visited.add(selected.digest);
       if (selected.platform) {selectedPlatform = selected.platform;}
-      selectedResponse = await client.fetchManifest(reference.repository, selected.digest, options.signal);
+      selectedResponse = await fetchManifest(selected.digest);
       if (selectedResponse.bytes.byteLength !== selected.size) {
         throw new ImageEngineError(502, 'Registry returned a platform manifest with an unexpected size');
       }
-      await store.putBlobBuffer(selectedResponse.digest, selectedResponse.bytes);
+      await onManifest(selectedResponse, selected.digest);
       imageDocument = parseManifestOrIndex(selectedResponse.body, selectedResponse.mediaType);
     }
   }
@@ -127,7 +166,28 @@ async function pullSingle(
     throw new ImageEngineError(502, 'Registry returned an index where an image manifest was expected');
   }
 
-  const manifest = imageDocument;
+  return { manifest: imageDocument, topResponse, response: selectedResponse, platform: selectedPlatform, indexDigest, sourceIndexes, indexBlobs };
+}
+
+async function pullSingle(
+  store: ImageStore,
+  client: RegistryClient,
+  reference: ParsedImageReference,
+  targetPlatform: OciPlatform,
+  options: PullImageOptions,
+): Promise<StoredImage> {
+  const tagName = reference.tag === undefined ? undefined : imageReferenceTag(reference, reference.tag);
+  let resolved = false;
+  const { manifest, topResponse, response: selectedResponse, platform: selectedPlatform, indexDigest, sourceIndexes, indexBlobs } = await resolveManifest(
+    client, reference, targetPlatform, options, async (response, manifestReference) => {
+      if (!resolved) {
+        resolved = true;
+        options.onResolved?.(response.digest);
+        // A failure up to here is reported with its own HTTP status, because no output was sent yet.
+        await report(options, { status: 'Pulling from ' + (reference.registry === 'docker.io' ? reference.repository : reference.familiarName), id: manifestReference });
+      }
+      await store.putBlobBuffer(response.digest, response.bytes);
+    });
   const configBytes = await getBlobBytes(store, client, reference.repository, manifest.config, options);
   const imageConfig = parseImageConfiguration(configBytes);
   const configPlatform: OciPlatform = {
@@ -147,34 +207,36 @@ async function pullSingle(
     ? await pullAttestations(store, client, reference.repository, sourceIndexes, selectedResponse.digest, options)
     : { manifests: [], blobs: [] };
 
+  const current = await store.find(tagName ?? imageReferenceDigest(reference, topResponse.digest), [imagePlatform.os, imagePlatform.architecture, imagePlatform.variant].filter(Boolean).join('/')).catch(() => undefined);
+  const upToDate = current?.manifestDigest === selectedResponse.digest;
   let totalSize = manifest.config.size;
   for (const layer of manifest.layers) {
     totalSize += layer.size;
-    const id = layer.digest.slice(layer.digest.indexOf(':') + 1, layer.digest.indexOf(':') + 13);
-    await report(options, { status: 'Pulling fs layer', id });
-    if (await store.hasBlob(layer.digest, layer.size)) {
-      await report(options, { status: 'Already exists', id });
-      continue;
+    if (!upToDate) {await report(options, { status: 'Pulling fs layer', id: layerId(layer) });}
+  }
+  // An image can list the same layer more than once.
+  const waiting = [...new Map(manifest.layers.map((layer) => [layer.digest, layer])).values()];
+  const abort = new AbortController();
+  const signal = options.signal ? AbortSignal.any([options.signal, abort.signal]) : abort.signal;
+  const downloads = await Promise.allSettled(Array.from({ length: Math.min(CONCURRENT_LAYERS, waiting.length) }, async () => {
+    try {
+      for (let layer = waiting.shift(); layer; layer = waiting.shift()) {
+        await pullLayer(store, client, reference.repository, layer, { ...options, signal }, upToDate);
+        // A stored image was checked when it was pulled.
+        const { digest } = layer;
+        const expected = upToDate ? [] : new Set(diffIds.filter((_diffId, index) => manifest.layers[index]!.digest === digest));
+        for (const diffId of expected) {await verifyLayerDiffId(store, layer, diffId, signal);}
+      }
+    } catch (error) {
+      waiting.length = 0;
+      if (!abort.signal.aborted) {abort.abort(error);}
+      throw abort.signal.reason;
     }
+  }));
+  const failed = downloads.find((download) => download.status === 'rejected');
+  if (failed) {throw failed.reason;}
 
-    const response = await client.fetchBlob(reference.repository, layer.digest, options.signal);
-    await report(options, { status: 'Downloading', id });
-    const progress = createAsyncProgress(options, id, layer.size);
-    await store.putBlobResponse(layer.digest, layer.size, response, {
-      ...(options.signal ? { signal: options.signal } : {}),
-      onProgress: progress.onProgress,
-    });
-    await progress.flush();
-    await report(options, { status: 'Pull complete', id });
-  }
-
-  for (let index = 0; index < diffIds.length; index += 1) {
-    const layer = manifest.layers[index];
-    const expectedDiffId = diffIds[index];
-    if (layer && expectedDiffId) {await verifyLayerDiffId(store, layer, expectedDiffId, options.signal);}
-  }
-
-  const repoTags = reference.tag === undefined ? [] : [imageReferenceTag(reference, reference.tag)];
+  const repoTags = tagName === undefined ? [] : [tagName];
   const repoDigests = [imageReferenceDigest(reference, topResponse.digest)];
   const record: StoredImage = {
     id: manifest.config.digest,
@@ -196,7 +258,7 @@ async function pullSingle(
   };
   const saved = await store.commit(record);
   await report(options, { status: 'Digest: ' + topResponse.digest });
-  await report(options, { status: 'Status: Downloaded newer image for ' + (repoTags[0] ?? imageReferenceDigest(reference, topResponse.digest)) });
+  await report(options, { status: 'Status: ' + (upToDate ? 'Image is up to date for ' : 'Downloaded newer image for ') + (repoTags[0] ?? imageReferenceDigest(reference, topResponse.digest)) });
   return saved;
 }
 
@@ -217,6 +279,8 @@ export async function verifyLayerDiffId(
 
 export async function layerDiffId(store: ImageStore, layer: OciDescriptor, algorithm = 'sha256', signal?: AbortSignal): Promise<string> {
   const hash = createHash(algorithm);
+  let size = 0;
+  const meter = new Writable({ write: (chunk: Buffer, _encoding, done) => {hash.update(chunk); size += chunk.length; done();} });
   const path = store.blobPath(layer.digest);
   const mediaType = layer.mediaType.toLowerCase();
   try {
@@ -226,7 +290,7 @@ export async function layerDiffId(store: ImageStore, layer: OciDescriptor, algor
       decoder.stderr?.on('data', (chunk: Buffer) => errors.push(Buffer.from(chunk)));
       const decoderClosed = waitForChild(decoder);
       try {
-        await pipeline(decoder.stdout!, hash, signal ? { signal } : {});
+        await pipeline(decoder.stdout!, meter, signal ? { signal } : {});
       } catch (error) {
         decoder.kill('SIGTERM');
         await decoderClosed.catch(() => undefined);
@@ -235,13 +299,14 @@ export async function layerDiffId(store: ImageStore, layer: OciDescriptor, algor
       const exitCode = await decoderClosed;
       if (exitCode !== 0) {throw new Error(Buffer.concat(errors).toString('utf8').trim() || 'zstd could not decode the image layer');}
     } else if (mediaType.includes('gzip')) {
-      await pipeline(createReadStream(path), createGunzip(), hash, signal ? { signal } : {});
+      await pipeline(readLayer(path), gunzipLayer(), meter, signal ? { signal } : {});
     } else {
-      await pipeline(createReadStream(path), hash, signal ? { signal } : {});
+      await pipeline(readLayer(path), meter, signal ? { signal } : {});
     }
   } catch (error) {
     throw new ImageEngineError(502, 'Could not verify image layer diff ID for ' + layer.digest, { cause: error });
   }
+  store.rememberLayerSize(layer.digest, size);
   return algorithm + ':' + hash.digest('hex');
 }
 
@@ -465,23 +530,7 @@ function isImageIndexMediaType(mediaType: string): boolean {
 }
 
 export function parsePlatform(value: string | undefined): OciPlatform {
-  const defaultPlatform = {
-    os: hostPlatform() === 'linux' ? 'linux' : hostPlatform(),
-    architecture: normalizeArchitecture(hostArchitecture()),
-  };
-  if (!value) {
-    return defaultPlatform;
-  }
-  const parts = value.toLowerCase().split('/');
-  if (parts.length < 2 || parts.length > 3 || !parts[0] || !parts[1]) {
-    throw new ImageEngineError(400, 'Platform must use os/architecture[/variant] format');
-  }
-  const variant = platformVariant(parts[1], parts[2]);
-  return {
-    os: parts[0],
-    architecture: normalizeArchitecture(parts[1]),
-    ...(variant ? { variant } : {}),
-  };
+  return value ? parseOciPlatform(value) : hostOciPlatform();
 }
 
 export function assertPlatformMatches(actual: OciPlatform, expected: OciPlatform, imageName: string): void {
@@ -522,6 +571,28 @@ function platformVariant(architecture: string, variant: string | undefined): str
     return normalizeOciPlatform({ os: '', architecture: input }).variant;
   }
   return variant;
+}
+
+async function pullLayer(store: ImageStore, client: RegistryClient, repository: string, layer: OciDescriptor,
+  options: PullImageOptions, quiet: boolean): Promise<void> {
+  const id = layerId(layer);
+  if (await store.hasBlob(layer.digest, layer.size)) {
+    if (!quiet) {await report(options, { status: 'Already exists', id });}
+    return;
+  }
+  const response = await client.fetchBlob(repository, layer.digest, options.signal);
+  await report(options, { status: 'Downloading', id });
+  const progress = createAsyncProgress(options, id, layer.size);
+  await store.putBlobResponse(layer.digest, layer.size, response, {
+    ...(options.signal ? { signal: options.signal } : {}),
+    onProgress: progress.onProgress,
+  });
+  await progress.flush();
+  await report(options, { status: 'Pull complete', id });
+}
+
+function layerId(layer: OciDescriptor): string {
+  return layer.digest.slice(layer.digest.indexOf(':') + 1, layer.digest.indexOf(':') + 13);
 }
 
 async function report(options: PullImageOptions, event: ImagePullProgress): Promise<void> {

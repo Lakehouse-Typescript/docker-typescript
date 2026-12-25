@@ -1,7 +1,14 @@
 syntax = "proto3";
 package buildkit.llb;
 
-message Definition { repeated bytes def = 1; }
+message Definition { repeated bytes def = 1; map<string, OpMetadata> metadata = 2; Source source = 3; }
+message Source { map<string, Locations> locations = 1; repeated SourceInfo infos = 2; }
+message SourceInfo { string filename = 1; bytes data = 2; bytes definition = 3; string language = 4; }
+message Locations { repeated Location locations = 1; }
+message Location { int32 sourceIndex = 1; repeated Range ranges = 2; }
+message Range { Position start = 1; Position end = 2; }
+message Position { int32 line = 1; int32 character = 2; }
+message OpMetadata { map<string, string> description = 2; }
 message Input { string digest = 1; int64 index = 2; }
 message Op {
   repeated Input inputs = 1;

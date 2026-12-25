@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { NetworkManager } from '../dist/containers/network.js';
+import { removeNetwork, servicesByNetwork } from '../dist/daemon/swarm-networks.js';
 import { ContainerStore } from '../dist/containers/store.js';
 
 async function fixture(t) {
@@ -64,7 +65,9 @@ test('Swarm network creation respects scope, addressing and ingress settings', a
   assert.ok(info.Options['com.docker.network.driver.overlay.vxlanid_list']);
   await assert.rejects(networks.createNetwork({ Name: 'second', Driver: 'overlay', Ingress: true }, 'active'), { statusCode: 409 });
   process.getuid = () => 1000;
-  await assert.rejects(networks.createNetwork({ Name: 'rootless-overlay', Driver: 'overlay' }, 'active'), { statusCode: 501 });
+  await assert.rejects(networks.createNetwork({ Name: 'rootless-ingress', Driver: 'overlay', Ingress: true }, 'active'), { statusCode: 501 });
+  const rootless = await networks.createNetwork({ Name: 'rootless-overlay', Driver: 'overlay', Attachable: true }, 'active');
+  assert.equal((await networks.inspectNetwork(rootless.Id)).Scope, 'swarm');
   await assert.rejects(networks.createNetwork({ Name: 'transport', IPAM: { Config: [{ Subnet: '10.0.2.0/24' }] } }), { statusCode: 409 });
 });
 
@@ -83,4 +86,39 @@ test('Network plugin creation rolls back when persistence fails', async (t) => {
   assert.deepEqual(calls.map(([method]) => method), ['NetworkDriver.GetCapabilities', 'NetworkDriver.GwAllocCheck',
     'NetworkDriver.CreateNetwork', 'NetworkDriver.DeleteNetwork']);
   assert.equal(calls[2][1].NetworkID, calls[3][1].NetworkID);
+});
+
+test('A network of the swarm goes when no service uses it and the last tasks have left it', async () => {
+  const removed = [];
+  let state = 'active';
+  let services = [{ ID: 'web', Spec: { TaskTemplate: { Networks: [{ Target: 'net-id' }] } } }, { ID: 'old', Spec: { Networks: [{ Target: 'by-name' }] } }];
+  let stopping = 2;
+  const swarm = { async info() {return { swarm: { LocalNodeState: state, ControlAvailable: state === 'active' } };}, async listServices() {return services;} };
+  const containers = {
+    async inspectNetwork(reference) {
+      return reference === 'local' ? { Id: 'local-id', Name: 'local', Scope: 'local' }
+        : reference === 'by-name' ? { Id: 'other-id', Name: 'by-name', Scope: 'swarm' } : { Id: 'net-id', Name: 'net', Scope: 'swarm' };
+    },
+    async list(query) {
+      assert.deepEqual(JSON.parse(query.get('filters')), { network: ['net-id'], label: ['com.docker.swarm.task.id'] });
+      return stopping-- > 0 ? [{ Id: 'task' }] : [];
+    },
+    async removeNetwork(id) {removed.push(id);},
+  };
+  await assert.rejects(removeNetwork('net', swarm, containers),
+    { statusCode: 400, message: 'rpc error: code = FailedPrecondition desc = network net-id is in use by service web' });
+  await assert.rejects(removeNetwork('by-name', swarm, containers), /network other-id is in use by service old/);
+  await removeNetwork('local', swarm, containers);
+  assert.deepEqual([...await servicesByNetwork(swarm)], [['net-id', 'web'], ['by-name', 'old']]);
+  services = [];
+  await removeNetwork('net', swarm, containers);
+  assert.equal(stopping, -1);
+  // The network itself tells why it cannot go when the tasks take too long.
+  stopping = 1000;
+  await removeNetwork('net', swarm, containers, 1);
+  state = 'inactive';
+  swarm.listServices = async () => {throw new Error('not in a swarm');};
+  stopping = 0;
+  await removeNetwork('net', swarm, containers);
+  assert.deepEqual(removed, ['local-id', 'net-id', 'net-id', 'net-id']);
 });

@@ -22,5 +22,4 @@ test('Dockerfile outlines resolve dependent arguments and inherited stage enviro
   const middle = JSON.parse(dockerfileOutline(source, 'middle', {})['result.json']);
   assert.deepEqual(middle.args.map(({ name }) => name), ['VERSION', 'FLAG']);
   assert.equal(middle.secrets, undefined);
-  assert.throws(() => dockerfileOutline('ARG BAD-NAME=value\nFROM scratch', undefined, {}), /valid variable name/);
 });

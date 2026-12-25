@@ -80,7 +80,7 @@ test('Build API validates image output and resource options before reading conte
 
   const tagged = await call(socketPath, { t: 'example', nocache: '1' }, archive);
   assert.deepEqual(tagged.body.trim().split('\n').map((line) => JSON.parse(line).stream).filter(Boolean).map((line) => line.replace(/[a-f0-9]{12}/, 'ID')),
-    ['Step 1/2 : FROM scratch\n', 'Step 2/2 : LABEL example=ready\n', 'Successfully built ID\n', 'Successfully tagged example:latest\n']);
+    ['Step 1/2 : FROM scratch\n', ' ---> \n', 'Step 2/2 : LABEL example=ready\n', 'Successfully built ID\n', 'Successfully tagged example:latest\n']);
 
   const configured = await call(socketPath, { version: '2' }, archive, {
     'x-registry-config': Buffer.from(JSON.stringify({ 'registry.example.test': { auth: 'fixture' } })).toString('base64'),

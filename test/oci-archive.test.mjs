@@ -354,6 +354,7 @@ test('image push reports missing local blobs before publishing a manifest', asyn
       manifest: { mediaType: manifestType, config: { mediaType: configType, digest: hash(Buffer.from('config')), size: 6 }, layers: [] },
     };
     const missingBlobStore = {
+      async withBlobTransaction(operation) {return operation();},
       async list() {return [image];},
       async find() {return image;},
       async hasBlob() {return false;},
@@ -364,6 +365,7 @@ test('image push reports missing local blobs before publishing a manifest', asyn
     await assert.rejects(pushImageByDigest(missingBlobStore, repository, image, options), /missing verified blob/);
 
     const missingManifestStore = {
+      async withBlobTransaction(operation) {return operation();},
       async list() {return [image];},
       async find() {return image;},
       async hasBlob(digest) {return digest !== image.manifestDigest;},
@@ -395,6 +397,7 @@ test('Image pushes skip duplicate layer descriptors in tagged and digest pushes'
         layers: [{ mediaType: 'application/vnd.oci.image.layer.v1.tar', digest: sharedDigest, size: 22 }] },
     };
     const store = {
+      async withBlobTransaction(operation) {return operation();},
       async list() {return [image];},
       async find() {return image;},
       async hasBlob(digest) {return digest !== manifestDigest;},

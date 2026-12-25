@@ -7,6 +7,7 @@ export type SwarmKitServicePackage = Readonly<{
   CA: { service: ServiceDefinition };
   NodeCA: { service: ServiceDefinition };
   Dispatcher: { service: ServiceDefinition };
+  LogBroker: { service: ServiceDefinition };
 }>;
 
 export const swarmKitApi = loadPackageDefinition(loadSync(fileURLToPath(new URL('./swarmkit.proto', import.meta.url)), {

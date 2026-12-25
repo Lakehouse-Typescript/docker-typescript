@@ -7,6 +7,8 @@ export type EngineEvent = Readonly<{
   scope: 'local';
   time: number;
   timeNano: number;
+  /** Set for what happens to a container that clients do not see. */
+  internal?: true;
 }>;
 
 const EVENT_HISTORY_LIMIT = 512;
@@ -19,7 +21,7 @@ export class EngineEventBus {
     return this.listeners.size;
   }
 
-  emit(type: string, action: string, id: string, attributes: Readonly<Record<string, string>> = {}): EngineEvent {
+  emit(type: string, action: string, id: string, attributes: Readonly<Record<string, string>> = {}, internal = false): EngineEvent {
     const now = Date.now();
     const event: EngineEvent = {
       Type: type,
@@ -28,8 +30,9 @@ export class EngineEventBus {
       scope: 'local',
       time: Math.floor(now / 1_000),
       timeNano: now * 1_000_000,
+      ...(internal ? { internal } : {}),
     };
-    this.history.push(event);
+    if (!internal) {this.history.push(event);}
     if (this.history.length > EVENT_HISTORY_LIMIT) {this.history.splice(0, this.history.length - EVENT_HISTORY_LIMIT);}
     for (const listener of this.listeners) {listener(event);}
     return event;

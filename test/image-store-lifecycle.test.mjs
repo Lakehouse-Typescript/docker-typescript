@@ -58,7 +58,10 @@ test('Image blobs recover from damaged local data and verify incoming streams', 
   assert.deepEqual(await store.putBlobResponse(id, bytes.length, new Response(bytes)), { cached: true, size: bytes.length });
   assert.deepEqual(await store.readBlob(id, bytes.length), bytes);
   await assert.rejects(store.readBlob(id, bytes.length - 1), { statusCode: 502 });
+  // A wrong size in a descriptor says nothing about the stored blob, which other images can use.
   assert.equal(await store.hasBlob(id, bytes.length + 1), false);
+  assert.deepEqual(await store.readBlob(id, bytes.length), bytes);
+  await rm(store.blobPath(id));
   await assert.rejects(store.putBlobResponse(id, bytes.length, new Response(null)), /empty image layer/);
   await assert.rejects(store.putBlobResponse(id, bytes.length, new Response('different')), /declared digest/);
   await assert.rejects(store.putBlobResponse(id, bytes.length + 1, new Response(bytes)), /declared size/);

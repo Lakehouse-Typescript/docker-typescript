@@ -1,7 +1,9 @@
 import { type Readable } from 'node:stream';
 
-type HeldChunk = Readonly<{ forward: (chunk: Buffer) => void; chunk: Buffer }>;
-type HeldSource = Readonly<{ source: Readable; onData: (chunk: Buffer) => void; attach: () => void }>;
+type Forward = (chunk: Buffer) => void;
+type Attach = () => void;
+type HeldChunk = Readonly<{ forward: Forward; chunk: Buffer }>;
+type HeldSource = Readonly<{ source: Readable; onData: (chunk: Buffer) => void; attach: Attach }>;
 
 const MAX_HELD_BYTES = 1024 * 1024;
 
@@ -19,8 +21,11 @@ export class StartupOutput {
 
   constructor() {this.decided = new Promise((resolve) => {this.decide = resolve;});}
 
-  /** `forward` receives the held chunks, then `attach` connects the source to its final destination. */
-  add(source: Readable, forward: (chunk: Buffer) => void, attach: () => void): void {
+  /**
+   * `forward` receives the held chunks. Then `attach` connects the source to its final destination, and has to resume it,
+   * because a source with much output is paused here.
+   */
+  add(source: Readable, forward: Forward, attach: Attach): void {
     const onData = (chunk: Buffer): void => {
       this.chunks.push({ forward, chunk });
       this.size += chunk.length;

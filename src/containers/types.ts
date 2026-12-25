@@ -28,6 +28,8 @@ export type ContainerNetworkEndpoint = Readonly<{
   peers?: readonly SwarmNetworkPeer[];
   pluginSocketPath?: string;
   driverOptions?: JsonObject;
+  /** The addresses that the client asked for. */
+  ipamConfig?: JsonObject;
   aliases: readonly string[];
   links: readonly string[];
   gatewayPriority: number;
@@ -82,6 +84,8 @@ export type ContainerNetwork = Readonly<{
   peers?: readonly SwarmNetworkPeer[];
   pluginSocketPath?: string;
   driverOptions?: JsonObject;
+  /** The addresses that the client asked for. */
+  ipamConfig?: JsonObject;
   secondaryEndpoints?: readonly ContainerNetworkEndpoint[];
 }>;
 
@@ -103,6 +107,7 @@ export function networkAttachments(network: ContainerNetwork, containerId: strin
       ...(network.peers ? { peers: network.peers } : {}),
       ...(network.pluginSocketPath ? { pluginSocketPath: network.pluginSocketPath } : {}),
       ...(network.driverOptions ? { driverOptions: network.driverOptions } : {}),
+      ...(network.ipamConfig ? { ipamConfig: network.ipamConfig } : {}),
       aliases: network.aliases ?? [],
       links: network.links ?? [],
       networkName: network.networkName,
@@ -201,6 +206,8 @@ export type StoredContainer = Readonly<{
   id: string;
   name: string;
   createdAt: string;
+  /** Runs a command of a build. Clients do not see it, and it does not outlive the daemon. */
+  hidden?: true;
   logPluginRead?: boolean;
   imageReference: string;
   imageId: string;
