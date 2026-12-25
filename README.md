@@ -5,7 +5,7 @@ Node.js 22.15+ · [npm][lh-pkg] · [Ecosystem][lh-hub]
 A Linux container engine with a Docker Engine API written in TypeScript.
 The daemon supports API versions 1.40 through 1.57.
 
-[Quick start](#quick-start) · [Guides](#guides) · [Development](#development) ·
+[Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/docker-typescript/blob/main/FEATURES.md) · [Guides](#guides) · [Development](#development) ·
 [License](#license)
 
 ## Connect to an existing daemon
