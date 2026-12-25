@@ -59,7 +59,11 @@ test('Daemon rejects incompatible listener settings and preserves a running sock
   first = await startEngine(config);
   await assert.rejects(startEngine({ ...config, dataRoot: join(root, 'other-data') }), { code: 'EADDRINUSE' });
   assert.equal(first.server.listening, true);
-  await Promise.all([first.close(), first.close()]);
+  const closing = first[Symbol.asyncDispose]();
+  assert.equal(first.close(), closing);
+  await closing;
+  assert.equal(first.server.listening, false);
+  assert.equal(first[Symbol.asyncDispose](), closing);
   const restarted = await startEngine(config);
   await restarted.close();
 });

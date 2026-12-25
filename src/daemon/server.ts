@@ -36,6 +36,7 @@ type EngineServer = ReturnType<typeof createHttpServer> | ReturnType<typeof crea
 export type RunningEngine = Readonly<{
   server: EngineServer;
   close: () => Promise<void>;
+  [Symbol.asyncDispose](): Promise<void>;
 }>;
 
 export async function startEngine(config: EngineConfig): Promise<RunningEngine> {
@@ -61,7 +62,8 @@ export async function startEngine(config: EngineConfig): Promise<RunningEngine> 
   try {
     const engine = await startLockedEngine(config, target, tlsOptions);
     let closing: Promise<void> | undefined;
-    return { server: engine.server, close: () => closing ??= engine.close().finally(() => lock.close()) };
+    const close = () => closing ??= engine.close().finally(() => lock.close());
+    return { server: engine.server, close, [Symbol.asyncDispose]: close };
   } catch (error) {
     await lock.close();
     throw error;
@@ -226,32 +228,30 @@ async function startLockedEngine(
   const stopContainerReconciliation = containers.startReconciliation();
   let closing: Promise<void> | undefined;
 
-  return {
-    server,
-    close: () => closing ??= (async () => {
-      buildSessions.closeAll();
-      buildkit.close();
+  const close = () => closing ??= (async () => {
+    buildSessions.closeAll();
+    buildkit.close();
+    try {
+      await swarmTasks.stop();
+      await stopContainerReconciliation();
+      await swarmWorker.stop();
+    } finally {
       try {
-        await swarmTasks.stop();
-        await stopContainerReconciliation();
-        await swarmWorker.stop();
+        await drainServer(server, connections);
+        await containers.shutdown();
       } finally {
         try {
-          await drainServer(server, connections);
-          await containers.shutdown();
-        } finally {
-          try {
-            await swarmControl.stop();
-            if (target.kind === 'unix' && socketStat) {
-              await unlinkOwnedSocket(target.path, socketStat);
-            }
-          } finally {
-            try {await listenerDirectory?.close();} finally {await plugins.shutdown();}
+          await swarmControl.stop();
+          if (target.kind === 'unix' && socketStat) {
+            await unlinkOwnedSocket(target.path, socketStat);
           }
+        } finally {
+          try {await listenerDirectory?.close();} finally {await plugins.shutdown();}
         }
       }
-    })(),
-  };
+    }
+  })();
+  return { server, close, [Symbol.asyncDispose]: close };
 }
 
 function isSameOriginRequest(request: IncomingMessage): boolean {

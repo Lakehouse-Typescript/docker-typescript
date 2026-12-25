@@ -8,6 +8,20 @@ The daemon supports API versions 1.40 through 1.57.
 [Quick start](#quick-start) · [Guides](#guides) · [Development](#development) ·
 [License](#license)
 
+## Connect to an existing daemon
+
+Install `docker-typescript` and use the client entry point for a version check.
+
+```ts
+import { DockerClient } from 'docker-typescript/client';
+
+const docker = new DockerClient();
+console.log((await docker.version()).ApiVersion);
+```
+
+For an embedded daemon, `await using engine = await startEngine(config)` scopes
+the engine to its block. Explicit `engine.close()` and disposal share one shutdown promise.
+
 ## Quick start
 
 You need Linux, Node.js 22.15 or newer, the Docker CLI, and `runc`. Bridge
