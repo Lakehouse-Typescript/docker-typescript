@@ -374,23 +374,39 @@ export class ExecManager {
 
     const attachStdout = booleanValue(claimed.config, 'AttachStdout', true);
     const attachStderr = booleanValue(claimed.config, 'AttachStderr', true);
-    const writeOutput = (index: 1 | 2, chunk: Buffer): boolean => {
-      if (destination.destroyed || ('writableEnded' in destination && destination.writableEnded)) {return true;}
-      return destination.write(tty ? chunk : multiplex(index, chunk));
+    // Startup output and live streams share one destination and one drain barrier.
+    const sources: Readable[] = [];
+    const queued: Buffer[] = [];
+    let draining: Promise<void> | undefined;
+    const send = (frame: Buffer): void => {
+      if (destination.destroyed || ('writableEnded' in destination && destination.writableEnded)) {return;}
+      if (destination.write(frame)) {return;}
+      for (const source of sources) {source.pause();}
+      draining = new Promise<void>((resolve) => {
+        const ready = (): void => {
+          destination.off('drain', ready);
+          destination.off('close', closed);
+          draining = undefined;
+          while (!draining && queued.length) {send(queued.shift()!);}
+          if (!draining) {for (const source of sources) {source.resume();}}
+          resolve();
+        };
+        const closed = (): void => {queued.length = 0; ready();};
+        destination.once('drain', ready);
+        destination.once('close', closed);
+      });
+    };
+    const writeOutput = (index: 1 | 2, chunk: Buffer): void => {
+      const frame = tty ? chunk : multiplex(index, chunk);
+      if (draining) {queued.push(frame);} else {send(frame);}
     };
     const output = (stream: Readable, index: 1 | 2, enabled: boolean): void => {
       if (!enabled) {stream.resume(); return;}
+      sources.push(stream);
       stream.on('data', (chunk: Buffer) => {
-        if (writeOutput(index, Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))) {return;}
-        stream.pause();
-        const resume = (): void => {
-          destination.off('drain', resume);
-          destination.off('close', resume);
-          stream.resume();
-        };
-        destination.once('drain', resume);
-        destination.once('close', resume);
+        writeOutput(index, Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
       });
+      if (draining) {stream.pause();} else {stream.resume();}
     };
     const startupOutput = new StartupOutput();
     if (tty) {
@@ -460,6 +476,7 @@ export class ExecManager {
         });
       }
       this.emit('exec_die', claimed, failedExitCode ?? code ?? signalExitCode(signal));
+      while (draining) {await draining;}
       if (destination instanceof Object && 'end' in destination && !destination.destroyed) {destination.end();}
     }).catch(() => undefined);
 

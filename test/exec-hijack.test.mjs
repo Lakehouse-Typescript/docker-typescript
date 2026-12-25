@@ -97,6 +97,7 @@ process.stdout.write(Buffer.alloc(512 * 1024, 0x61));
       if (typeof chunk === 'string') {assert.match(chunk, /101 UPGRADED/); return true;}
       frames.push(chunk);
       if (!drained) {
+        assert.equal(frames.length, 1);
         setTimeout(() => {drained = true; this.emit('drain');}, 20);
         return false;
       }

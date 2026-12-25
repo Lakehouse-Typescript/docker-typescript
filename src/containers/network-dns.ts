@@ -230,7 +230,8 @@ export async function answerNetworkDnsRequest(statePath: string, pidPath: string
       finally {await rm(requestPath, { force: true });}
       return;
     }
-    await delay(10, undefined, { ref: false });
+    try {await delay(10, undefined, { ref: false, signal });}
+    catch (error) {if (!signal.aborted) {throw error;}}
   }
 }
 
