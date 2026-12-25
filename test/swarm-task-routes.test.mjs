@@ -111,7 +111,11 @@ test('Swarm tasks render resources and report container lifecycle', async (t) =>
 
 test('Swarm task templates handle missing environment values defensively', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'docker-ts-task-env-template-'));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const fileDirectories = [];
+  t.after(async () => {
+    await Promise.all(fileDirectories.map((path) => rm(path, { recursive: true, force: true })));
+    await rm(root, { recursive: true, force: true });
+  });
   const rendered = [];
   const containers = {
     events: new EngineEventBus(),
@@ -120,7 +124,8 @@ test('Swarm task templates handle missing environment values defensively', async
     async listNetworks() {return [];},
     async updateSwarmNetworkDnsRecords() {},
     async refreshSwarmNetworkRoutes() {},
-    async create(value) {
+    async create(value, _name, _platform, options) {
+      fileDirectories.push(options.swarmFileDirectory);
       rendered.push(await Promise.all(value.HostConfig.Mounts.map((mount) => readFile(mount.Source, 'utf8'))));
       return { Id: 'container-' + rendered.length, Warnings: [] };
     },
