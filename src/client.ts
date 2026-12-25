@@ -27,6 +27,7 @@ export interface DockerClientOptions {
   /**
    * Time in milliseconds that a request can stay idle. `wait()` and `exec.start()` last as long as
    * the container process, so for them it limits only the time to connect.
+   * The total including a stop grace period must fit in 1–2147483647 ms.
    */
   readonly timeoutMs?: number;
   /** Maximum response body size in bytes. */
@@ -180,7 +181,7 @@ export class DockerClient {
     this.#endpoint = parseEndpoint(options.host ?? 'unix:///var/run/docker.sock', options.tls !== undefined);
     this.#tls = options.tls;
     this.apiVersion = assertSupportedApiVersion(options.apiVersion ?? ENGINE_API_VERSION);
-    this.#timeoutMs = positiveInteger(options.timeoutMs ?? 30_000, 'timeoutMs');
+    this.#timeoutMs = requestTimeout(options.timeoutMs ?? 30_000);
     this.#maxResponseBytes = positiveInteger(
       options.maxResponseBytes ?? 64 * 1024 * 1024,
       'maxResponseBytes',
@@ -223,6 +224,7 @@ export class DockerClient {
     body?: unknown,
     options: RequestSettings = {},
   ): Promise<Buffer> {
+    const idleMs = requestTimeout(this.#timeoutMs + (typeof options.extraIdleMs === 'number' ? options.extraIdleMs : 0));
     const requestPath = `${options.versioned === false ? '' : `/v${this.apiVersion}`}${path}`;
     const encodedBody = body === undefined ? undefined : Buffer.from(JSON.stringify(body));
     const headers: Record<string, string> = {};
@@ -280,7 +282,6 @@ export class DockerClient {
         ? httpsRequest(requestOptions, handleResponse)
         : httpRequest(requestOptions, handleResponse);
       const unlimited = options.extraIdleMs === 'unlimited';
-      const idleMs = this.#timeoutMs + (typeof options.extraIdleMs === 'number' ? options.extraIdleMs : 0);
       const connectTimer = unlimited ? setTimeout(() => {
         request.destroy(new Error(`Docker Engine connection timed out after ${idleMs} ms`));
       }, idleMs) : undefined;
@@ -567,6 +568,13 @@ function assertIdentifier(value: string, name: string): void {
   if (typeof value !== 'string' || value.trim().length === 0) {
     throw new TypeError(`${name} must be a non-empty string`);
   }
+}
+
+function requestTimeout(value: number): number {
+  if (value > 0x7fff_ffff) {
+    throw new RangeError('timeoutMs including any stop grace period must be at most 2147483647 ms');
+  }
+  return positiveInteger(value, 'timeoutMs');
 }
 
 function positiveInteger(value: number, name: string): number {

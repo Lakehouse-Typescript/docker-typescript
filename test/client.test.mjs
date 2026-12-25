@@ -234,3 +234,10 @@ test('exec.run preserves combined TTY output and nonzero exit status', async () 
   }, 'demo', true);
   assert.deepEqual(await exec.run(), { stdout: Buffer.from('hello'), stderr: Buffer.alloc(0), exitCode: 7 });
 });
+
+test('checks the full idle deadline before sending a stop request', async () => {
+  assert.throws(() => new DockerClient({ timeoutMs: 2 ** 31 }), RangeError);
+  const docker = new DockerClient({ timeoutMs: 2 ** 31 - 1 });
+  await assert.rejects(docker.containers.get('test').stop({ timeoutSeconds: 1 }), /grace period/);
+  await assert.rejects(docker.containers.get('test').stop({ timeoutSeconds: Number.MAX_SAFE_INTEGER }), /grace period/);
+});
