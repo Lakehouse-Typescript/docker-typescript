@@ -145,7 +145,8 @@ export async function storedOutput(paths: LogPaths): Promise<EarlierOutput> {
           const { stream } = chunks[start]!;
           let next = start + 1;
           while (chunks[next]?.stream === stream) {next++;}
-          yield { stream, data: Buffer.concat(chunks.slice(start, next).map(({ content }) => content)) };
+          const data = Buffer.concat(chunks.slice(start, next).map(({ content }) => content));
+          if (data.length) {yield { stream, data };}
           start = next;
         }
       }

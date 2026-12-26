@@ -12,7 +12,7 @@ export type LogPaths = Readonly<{ stdoutPath: string; stderrPath: string }>;
 export type LogSegment = LogPaths & Readonly<{ id: number }>;
 export type LogChunk = Readonly<{
   stream: ContainerLogStream; time?: number; content: Buffer;
-  /** The record goes on with a line that an earlier one has begun. */
+  /** False starts a new driver line. Legacy byte streams have no such marker. */
   continues?: boolean;
   /** The record is the end of a line, although it does not end with a newline. The container stopped there. */
   ends?: boolean;
@@ -132,12 +132,18 @@ export class LogFiles {
     return earlier;
   }
 
-  private rewind(): void {
+  private rewind(positions?: ReadonlyMap<LogFile, number>): void {
     for (const file of this.files) {
-      file.position = 0;
+      file.position = positions?.get(file) ?? 0;
       delete file.readTo;
       if (!file.format) {delete file.offsets;}
     }
+  }
+
+  /** Replay the same tail even if rotation has added files during the first pass. */
+  savePosition(): () => void {
+    const positions = new Map(this.files.map((file) => [file, file.position]));
+    return () => this.rewind(positions);
   }
 
   /** Closes the files that have been read and that get nothing more. */

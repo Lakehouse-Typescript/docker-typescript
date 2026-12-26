@@ -123,6 +123,8 @@ async function openLogTransport(config: LogConfig, attributes: Readonly<Record<s
 const WAIT_CHECK_INTERVAL = 200;
 /** How long a failure that repeats is not reported again. */
 const REPORT_INTERVAL = 30_000;
+/** Flush large writes in batches without splitting an encoded record. */
+const WRITE_BATCH_BYTES = 1024 * 1024;
 
 /** Writes what a container prints to its log and passes it on to attached clients. A log that fails does not stop the container. */
 export class ContainerLogWriter implements OutputSource {
@@ -221,9 +223,23 @@ export class ContainerLogWriter implements OutputSource {
       final: (callback) => {
         const rest = this.unfinished.get(stream);
         this.unfinished.delete(stream);
-        void this.log(stream, rest ?? Buffer.alloc(0)).then(() => callback());
+        const logged = rest ? this.log(stream, rest) : this.finishPartial(stream);
+        void logged.then(() => callback());
       },
     });
+  }
+
+  /** An exact multiple of MAX_LOG_ENTRY has no short final record. Close it
+   * with an empty continuation in storage, without publishing any new bytes. */
+  private finishPartial(stream: ContainerLogStream): Promise<unknown> {
+    this.queue = this.queue.then(async () => {
+      const previous = this.partials.get(stream);
+      if (!previous || this.handles?.format !== 'driver') {return;}
+      const end = { ...previous, ordinal: previous.ordinal + 1 };
+      const record = encodeDriverLog(this.config, stream, Buffer.alloc(0), end.time, {}, end);
+      await writeDriverLog(this.handles, this.config.storageType!, record);
+    }).catch((error: unknown) => this.report('Container log write failed:', error));
+    return this.queue;
   }
 
   /**
@@ -297,10 +313,13 @@ export class ContainerLogWriter implements OutputSource {
   private async write(stream: ContainerLogStream, data: Buffer, time: number): Promise<void> {
     let rest = data;
     if (!this.transport) {
-      while (rest.length && this.partials.has(stream)) {
-        const [entry] = splitLogEntries(rest) as Iterable<Buffer> as [Buffer];
-        await this.writeEntries(stream, entry, time);
-        rest = rest.subarray(entry.length);
+      if (this.partials.has(stream)) {
+        // Only the first line continues the earlier write. Keep all of its
+        // records in the normal batching path with the original timestamp.
+        const newline = rest.indexOf(0x0a);
+        if (newline < 0 || newline + 1 === rest.length) {return this.writeEntries(stream, rest, time);}
+        await this.writeEntries(stream, rest.subarray(0, newline + 1), time);
+        rest = rest.subarray(newline + 1);
       }
       const batch = this.encodeBatch(stream, rest, time);
       if (batch) {
@@ -323,11 +342,13 @@ export class ContainerLogWriter implements OutputSource {
     const flush = async (): Promise<void> => {
       const { handles } = this;
       if (!handles || !encodedBytes) {return;}
-      const [lines, records, events] = [raw, encoded, index].map((parts) => Buffer.concat(parts)) as [Buffer, Buffer, Buffer];
+      const records = encoded.length === 1 ? encoded[0]! : Buffer.concat(encoded, encodedBytes);
+      const lines = handles.format === 'legacy' ? Buffer.concat(raw, rawBytes) : undefined;
+      const events = handles.format === 'legacy' ? Buffer.concat(index) : undefined;
       raw = []; encoded = []; index = []; rawBytes = 0; encodedBytes = 0;
-      if (handles.format === 'legacy') {await (stream === 1 ? handles.stdout : handles.stderr).writeFile(lines);}
+      if (lines) {await (stream === 1 ? handles.stdout : handles.stderr).writeFile(lines);}
       await writeDriverLog(handles, this.config.storageType!, records);
-      if (handles.format === 'legacy') {
+      if (events && lines) {
         await handles.events.writeFile(events);
         if (stream === 1) {handles.stdoutOffset += lines.length;} else {handles.stderrOffset += lines.length;}
       }
@@ -354,6 +375,7 @@ export class ContainerLogWriter implements OutputSource {
         raw.push(entry); rawBytes += entry.length;
         index.push(Buffer.from(JSON.stringify({ stream, time, offset, length: entry.length }) + '\n'));
       }
+      if (encodedBytes >= WRITE_BATCH_BYTES) {await flush();}
     }
     await flush();
   }
@@ -420,9 +442,13 @@ function nextLogPartial(partials: Map<ContainerLogStream, PartialLog>, stream: C
 function* splitLogEntries(data: Buffer): Generator<Buffer> {
   for (let start = 0; start < data.length;) {
     const newline = data.indexOf(0x0a, start);
-    const end = Math.min(newline < 0 ? data.length : newline + 1, start + MAX_LOG_ENTRY);
-    yield data.subarray(start, end);
-    start = end;
+    const lineEnd = newline < 0 ? data.length : newline + 1;
+    // Find each newline once, even if the line spans hundreds of entries.
+    while (start < lineEnd) {
+      const end = Math.min(lineEnd, start + MAX_LOG_ENTRY);
+      yield data.subarray(start, end);
+      start = end;
+    }
   }
 }
 

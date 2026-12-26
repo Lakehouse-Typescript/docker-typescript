@@ -3,7 +3,9 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { driverLogPath } from '../dist/containers/log-format.js';
+import { findLogFileEnd } from '../dist/containers/log-driver-reader.js';
+import { driverLogPath, encodeDriverLog, encodeLocalLogBatch } from '../dist/containers/log-format.js';
+import { listLogSegments } from '../dist/containers/log-storage.js';
 import { containerLogEventsPath, ContainerLogWriter } from '../dist/containers/log-writer.js';
 import { subscribeLiveOutput } from '../dist/containers/live-output.js';
 
@@ -16,6 +18,100 @@ async function fixture(t) {
 function write(stream, value) {
   return new Promise((resolve, reject) => stream.write(value, (error) => error ? reject(error) : resolve()));
 }
+
+const local = { Type: 'local' };
+const record = (data) => encodeDriverLog({ type: 'local' }, 1, Buffer.from(data), 1234, {});
+
+test('Reopening a local log preserves every complete frame before a damaged tail', async (t) => {
+  const paths = await fixture(t);
+  const open = () => ContainerLogWriter.open(paths.stdoutPath, paths.stderrPath, local);
+  await (await open()).close();
+  const path = driverLogPath((await listLogSegments(paths))[0], 'local');
+  const valid = encodeLocalLogBatch(1, Buffer.from('valid\n'.repeat(400)), 1234, {});
+  const wrongTrailer = record('broken\n');
+  wrongTrailer[wrongTrailer.length - 1] ^= 1;
+  const partial = record(Buffer.alloc(300)).subarray(0, 200);
+  for (const torn of [Buffer.alloc(4, 0xff), wrongTrailer, partial]) {
+    await writeFile(path, Buffer.concat([valid, torn]));
+    const writer = await open();
+    try {
+      assert.ok((await readFile(path)).equals(valid));
+      await write(writer.stdout, 'after\n');
+    } finally {await writer.close();}
+    const bytes = await readFile(path);
+    assert.ok(bytes.length > valid.length);
+    assert.ok(bytes.subarray(0, valid.length).equals(valid));
+  }
+});
+
+test('An internal local log error leaves later records intact, even with a second torn write', async (t) => {
+  const paths = await fixture(t);
+  const open = () => ContainerLogWriter.open(paths.stdoutPath, paths.stderrPath, local);
+  await (await open()).close();
+  const path = driverLogPath((await listLogSegments(paths))[0], 'local');
+  for (const tail of [Buffer.alloc(0), Buffer.from([0, 0, 0, 40, 10])]) {
+    const bytes = Buffer.concat([record('first\n'), Buffer.alloc(4, 0xff), record('last\n'), tail]);
+    await writeFile(path, bytes);
+    await assert.rejects(open(), /Invalid local log record at offset/);
+    assert.deepEqual(await readFile(path), bytes);
+  }
+});
+
+test('Local recovery checks split length fields and starts at the last known write', async () => {
+  const block = 64 * 1024;
+  const sample = record(Buffer.alloc(block));
+  for (let delta = -3; delta <= 3; delta++) {
+    const first = record(Buffer.alloc(2 * block - sample.length + delta));
+    const prefix = Buffer.concat([first, record('ok\n')]);
+    const bytes = Buffer.concat([prefix, Buffer.alloc(4, 0xff)]);
+    const handle = {
+      async stat() {return { size: bytes.length };},
+      async read(target, offset, length, position) {
+        return { bytesRead: bytes.copy(target, offset, position, position + Math.min(length, 8191)) };
+      },
+    };
+    assert.equal(await findLogFileEnd(handle, 'local'), prefix.length);
+    assert.equal(await findLogFileEnd(handle, 'local', first.length), prefix.length);
+  }
+});
+
+test('Local recovery propagates read failures instead of truncating unread data', async () => {
+  const handle = {
+    async stat() {return { size: 128 * 1024 };},
+    async read(target, offset, length, position) {
+      if (!position) {throw new Error('disk read failed');}
+      target.fill(0xff);
+      return { bytesRead: length };
+    },
+  };
+  await assert.rejects(findLogFileEnd(handle, 'local'), /disk read failed/);
+});
+
+test('A failed local write keeps complete records from the same batch', async (t) => {
+  const paths = await fixture(t);
+  const writer = await ContainerLogWriter.open(paths.stdoutPath, paths.stderrPath, local);
+  t.after(() => writer.close());
+  const driver = writer.handles.driver;
+  const original = driver.writeFile.bind(driver);
+  const errors = t.mock.method(console, 'error', () => {});
+  await write(writer.stdout, 'before\n');
+  const position = writer.handles.driverOffset;
+  const saved = record('kept\n');
+  driver.writeFile = async () => {
+    await original(Buffer.concat([saved, Buffer.alloc(4, 0xff)]));
+    throw new Error('out of space');
+  };
+  await write(writer.stdout, 'kept\nlost\n');
+  assert.match(errors.mock.calls[0].arguments.join(' '), /out of space/);
+  assert.equal(writer.handles.driverOffset, position + saved.length);
+  driver.writeFile = original;
+  await write(writer.stdout, 'after\n');
+  await writer.close();
+  const path = driverLogPath((await listLogSegments(paths))[0], 'local');
+  const bytes = await readFile(path);
+  assert.deepEqual(bytes.subarray(position, position + saved.length), saved);
+  assert.equal(bytes.length, writer.handles.driverOffset);
+});
 
 test('Driver logs rebuild from legacy streams and the ordered event journal', async (t) => {
   const paths = await fixture(t);

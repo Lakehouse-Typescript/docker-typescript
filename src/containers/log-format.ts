@@ -126,7 +126,7 @@ export function encodeDriverLog(
   const source = stream === 1 ? 'stdout' : 'stderr';
   if (config.type === 'json-file') {
     const log = data.toString('utf8');
-    return Buffer.from(JSON.stringify({ log, ...(!Buffer.from(log).equals(data) ? { logBytes: data.toString('base64') } : {}),
+    return Buffer.from(JSON.stringify({ log, ...(!isUtf8(data) ? { logBytes: data.toString('base64') } : {}),
       stream: source, time: formatShortLogTime(time),
       // Docker does not have this field. It tells a reader that starts here that this is not a whole line.
       ...(partial && partial.ordinal > 1 ? { continues: true } : {}),

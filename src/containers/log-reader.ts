@@ -7,7 +7,7 @@ import { containerLogConfig } from './log-config.js';
 import { logAttributes } from './log-format.js';
 import { type PluginReadOptions } from './log-plugin.js';
 import { LogFiles, type LogChunk } from './log-storage.js';
-import { formatLogTime, roundLogTime } from './log-time.js';
+import { formatLogTime, parseLogTime, roundLogTime } from './log-time.js';
 import { type ContainerLogStream } from './log-writer.js';
 import { type RuncRuntime } from './runtime.js';
 import { type StoredContainer } from './types.js';
@@ -28,6 +28,8 @@ type ContainerLogLine = Readonly<{
   stream: ContainerLogStream; time?: number; content: Buffer;
   /** Not the first piece of a very long line. It has no prefix. */
   continued?: boolean;
+  /** An output piece that does not finish the logical line. */
+  more?: boolean;
   /** The line was stored in several records. */
   joined?: boolean;
   /** The beginning of the line is before the place where reading began. */
@@ -82,8 +84,8 @@ function parseLogTimestamp(value: string | null, name: string): number | undefin
   if (value === null || value === '') {return undefined;}
   const invalid = (reason: string): ImageEngineError => new ImageEngineError(400, 'invalid value for ' + JSON.stringify(name) + ': invalid timestamp '
     + JSON.stringify(value) + ': ' + reason);
-  const date = /^\d{4}-\d{2}-\d{2}T/.test(value) ? Date.parse(value) : Number.NaN;
-  if (Number.isFinite(date)) {return date;}
+  const date = /^\d{4}-\d{2}-\d{2}T/.test(value) ? parseLogTime(value) : undefined;
+  if (date !== undefined) {return date;}
   const separator = value.indexOf('.');
   const seconds = separator < 0 ? value : value.slice(0, separator);
   const fraction = separator < 0 ? '' : value.slice(separator + 1);
@@ -125,7 +127,7 @@ async function* storedLogLines(container: StoredContainer, runtime: RuncRuntime,
   try {
     if (options.tail === Infinity) {
       for await (const chunks of files.batches(options.streams)) {yield filterContainerLogLines(assembler.append(chunks), options);}
-    } else {yield await readLogTail(files, options, assembler);}
+    } else {yield* readLogTail(files, options, assembler, signal);}
     if (options.follow) {yield* newLogLines(files, container, runtime, options, assembler, signal);}
   } finally {await files.close();}
 }
@@ -170,24 +172,66 @@ function keepLastLines(lines: ContainerLogLine[], tail: number): ContainerLogLin
 }
 
 /** Reads the last lines of a log, and only as much of it as that takes. */
-async function readLogTail(files: LogFiles, options: ContainerLogOptions, assembler: ContainerLogLineAssembler): Promise<readonly ContainerLogLine[]> {
+async function* readLogTail(files: LogFiles, options: ContainerLogOptions, assembler: ContainerLogLineAssembler,
+  signal: AbortSignal): AsyncGenerator<readonly ContainerLogLine[], void, void> {
   // The first record can be the end of a line, and some records may not count. So this looks for more than it needs.
   for (let records = options.tail && options.tail + 1; ; records *= 16) {
     const earlier = await files.startAtTail(records);
+    const rewind = files.savePosition();
+    const counts = { 1: 0, 2: 0 };
     let lines: ContainerLogLine[] = [];
+    const remember = (line: ContainerLogLine): void => {
+      if (!line.continued) {counts[line.stream]++;}
+      else {
+        // The last nonempty piece determines the line's place in the tail.
+        // The other stream can have emitted lines between its pieces.
+        for (let i = lines.length - 1; i >= 0; i--) {
+          if (lines[i]!.stream === line.stream) {lines.splice(i, 1); break;}
+        }
+      }
+      lines.push(line);
+    };
     let beyondStart = false;
     for await (const chunks of files.batches(options.streams)) {
+      if (signal.aborted) {return;}
       const read = assembler.append(chunks);
-      beyondStart ||= options.since !== undefined && read.some(({ time, joined }) => !joined && time !== undefined && time < options.since!);
-      for (const line of filterContainerLogLines(read, options)) {lines.push(line);}
+      beyondStart ||= options.since !== undefined && read.some(({ time, joined, cut }) => !joined && !cut && time !== undefined && time < options.since!);
+      for (const line of filterContainerLogLines(read, options)) {remember(line);}
       lines = keepLastLines(lines, options.tail);
     }
-    if (!options.follow) {lines.push(...filterContainerLogLines(assembler.flush(), options));}
-    // A line that has no end yet counts too, but it comes later.
-    const wanted = Math.max(0, options.tail - assembler.begunLines);
-    const selected = selectContainerLogTail(lines, wanted);
-    if (!earlier || !options.tail || (beyondStart || selected.length === wanted) && !selected.some(({ cut }) => cut)) {return selected;}
-    assembler.flush();
+    const missingStart = assembler.missingStart;
+    const pending = filterContainerLogLines(assembler.flush(), options);
+    for (const line of pending) {remember(line);}
+    const selected = selectContainerLogTail(lines, options.tail);
+    const incomplete = missingStart || selected.some(({ cut }) => cut) || (!beyondStart && selected.length < options.tail);
+    if (earlier && options.tail && incomplete) {continue;}
+    if (!selected.length) {return;}
+    if (!selected.some(({ continued, more }) => continued || more) && !(options.follow && pending.length)) {
+      yield selected;
+      return;
+    }
+
+    // A split line may be arbitrarily large. Replay it in bounded pieces instead
+    // of holding every piece during the search. Each stream can have a partial
+    // line of its own, so count line starts independently on each stream.
+    for (const line of selected) {counts[line.stream]--;}
+    const seen = { 1: 0, 2: 0 };
+    const take = (batch: ContainerLogLine[]) => filterContainerLogLines(batch, options).filter(({ stream, continued }) => {
+      if (!continued) {seen[stream]++;}
+      return seen[stream] > counts[stream];
+    });
+    rewind();
+    for await (const chunks of files.batches(options.streams)) {
+      if (signal.aborted) {return;}
+      yield take(assembler.append(chunks));
+    }
+    if (!options.follow) {yield take(assembler.flush());}
+    else {
+      for (const stream of options.streams) {
+        if (counts[stream] && !selected.some((line) => line.stream === stream)) {assembler.discard(stream);}
+      }
+    }
+    return;
   }
 }
 
@@ -257,13 +301,27 @@ type BegunLine = { time?: number; parts: Buffer[]; size: number; continued?: boo
 /** Joins the parts of a line that is stored in several records. */
 class ContainerLogLineAssembler {
   private readonly begun = new Map<ContainerLogStream, BegunLine>();
+  missingStart = false;
 
-  get begunLines(): number {return this.begun.size;}
+  discard(stream: ContainerLogStream): void {this.begun.delete(stream);}
 
   append(chunks: readonly LogChunk[]): ContainerLogLine[] {
     const lines: ContainerLogLine[] = [];
     for (const chunk of chunks) {
       const { stream, time, content, continues, ends } = chunk;
+      // A clean close writes an empty continuation. After an abrupt stop,
+      // the next new record on this stream also ends the previous line.
+      const terminator = continues && ends && !content.length;
+      if (terminator || (continues === false && this.begun.size)) {
+        const previous = this.begun.get(stream);
+        // Older json-file writers had no continuation flag. The entries
+        // of a long line in one write share their original timestamp.
+        if (previous && (terminator || previous.time !== time)) {
+          if (previous.size) {lines.push(finishContainerLogLine(stream, previous));}
+          this.begun.delete(stream);
+        } else if (terminator) {this.missingStart = true;}
+        if (terminator) {continue;}
+      }
       // A complete driver record already has everything needed for a single line.
       if (!continues && !this.begun.has(stream) && content[content.length - 1] === 0x0a && content.indexOf(0x0a) === content.length - 1) {
         lines.push(chunk);
@@ -279,7 +337,8 @@ class ContainerLogLineAssembler {
         line.parts.push(part);
         line.size += part.length;
         const complete = newline >= 0 || ends;
-        if (complete || line.size >= MAX_LINE) {lines.push(finishContainerLogLine(stream, line));}
+        if (complete) {lines.push(finishContainerLogLine(stream, line));}
+        else if (line.size >= MAX_LINE) {lines.push({ ...finishContainerLogLine(stream, line), more: true });}
         if (complete) {this.begun.delete(stream);}
         else {this.begun.set(stream, line.size >= MAX_LINE ? { ...line, parts: [], size: 0, continued: true } : line);}
         start = end;
@@ -291,6 +350,7 @@ class ContainerLogLineAssembler {
   flush(): ContainerLogLine[] {
     const lines = [...this.begun].filter(([, { size }]) => size).map(([stream, line]) => finishContainerLogLine(stream, line));
     this.begun.clear();
+    this.missingStart = false;
     return lines;
   }
 }

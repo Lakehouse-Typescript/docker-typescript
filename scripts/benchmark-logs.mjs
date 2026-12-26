@@ -1,16 +1,18 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { driverLogPath, encodeDriverLog, encodeJsonLogBatch, encodeLocalLogBatch } from '../dist/containers/log-format.js';
 import { readContainerLogs } from '../dist/containers/log-reader.js';
 import { containerLogEventsPath } from '../dist/containers/log-storage.js';
+import { ContainerLogWriter } from '../dist/containers/log-writer.js';
 
-const readers = [{ name: 'current', read: readContainerLogs }];
+const builds = [{ name: 'current', read: readContainerLogs, Writer: ContainerLogWriter }];
 if (process.argv[2]) {
   const baseline = await import(pathToFileURL(resolve(process.argv[2], 'containers/log-reader.js')).href);
-  readers.unshift({ name: 'baseline', read: baseline.readContainerLogs });
+  const writer = await import(pathToFileURL(resolve(process.argv[2], 'containers/log-writer.js')).href);
+  builds.unshift({ name: 'baseline', read: baseline.readContainerLogs, Writer: writer.ContainerLogWriter });
 }
 const root = await mkdtemp(join(tmpdir(), 'docker-ts-log-bench-'));
 const time = 1_700_000_000_123;
@@ -35,16 +37,41 @@ function expectedFrames(text, repeats) {
 
 async function measure(container, operation, expected, options = {}) {
   const settings = { streams: [1, 2], tail: Infinity, tty: false, timestamps: false, ...options };
-  const runs = readers.map((reader) => ({ ...reader, wall: [], cpu: [] }));
+  await benchmark(operation, ({ read }) => read(container, {}, settings), (output) => assert.ok(output.equals(expected), operation));
+}
+
+async function measureSplitWrite(type) {
+  const line = Buffer.alloc(8 * 1024 * 1024, 'x');
+  line[line.length - 1] = 0x0a;
+  const directory = join(root, 'writer');
+  const config = { Type: type };
+  const container = { stdoutPath: join(directory, 'stdout'), stderrPath: join(directory, 'stderr'), hostConfig: { LogConfig: config } };
+  const write = (stream, data) => new Promise((resolve, reject) => stream.write(data, (error) => error ? reject(error) : resolve()));
+  await benchmark(type + ' write 8 MiB split at 16 KiB', async ({ Writer }) => {
+    const writer = await Writer.open(container.stdoutPath, container.stderrPath, config);
+    try {
+      await write(writer.stdout, line.subarray(0, 16384));
+      await write(writer.stdout, line.subarray(16384));
+    } finally {await writer.close();}
+  }, async () => {
+    const output = await readContainerLogs(container, {}, { streams: [1], tail: Infinity, tty: true });
+    assert.ok(output.equals(line));
+    await rm(directory, { recursive: true });
+    await mkdir(directory);
+  });
+}
+
+async function benchmark(operation, execute, verify) {
+  const runs = builds.map((build) => ({ ...build, wall: [], cpu: [] }));
   for (let i = -2; i < 11; i++) {
-    // Alternate the order so both readers see the same changes in system load.
+    // Alternate the order so both builds see the same changes in system load.
     for (const run of i % 2 ? [...runs].reverse() : runs) {
       const cpu = process.cpuUsage();
       const start = performance.now();
-      const output = await run.read(container, {}, settings);
+      const output = await execute(run);
       const elapsed = performance.now() - start;
       const used = process.cpuUsage(cpu);
-      assert.ok(output.equals(expected), operation);
+      await verify(output);
       if (i >= 0) {
         run.wall.push(elapsed);
         run.cpu.push((used.user + used.system) / 1000);
@@ -58,6 +85,7 @@ async function measure(container, operation, expected, options = {}) {
 }
 
 try {
+  await mkdir(join(root, 'writer'));
   for (const type of ['json-file', 'local']) {
     const container = { stdoutPath: join(root, 'stdout'), stderrPath: join(root, 'stderr'), hostConfig: { LogConfig: { Type: type } } };
     const path = driverLogPath(container, type);
@@ -70,6 +98,7 @@ try {
     // Stress the reader with a single record spanning many reads. Normal writes split long lines.
     await writeFile(path, encodeDriverLog({ type }, 1, large, time, {}));
     await measure(container, type + ' single 4 MiB record', expectedFrames(large, 1));
+    await measureSplitWrite(type);
   }
   console.log(JSON.stringify(results, null, 2));
 } finally {

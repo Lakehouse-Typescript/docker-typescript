@@ -148,11 +148,42 @@ export async function findLastRecords(file: DriverLogFile, count: number): Promi
 export async function findLogFileEnd(handle: FileHandle, driver: LogDriver, start = 0): Promise<number> {
   const { size } = await handle.stat();
   if (driver === 'json-file') {return (await findLastLines(handle, size, 0)).start;}
-  if (await findLastFrames(handle, size, 1)) {return size;}
-  const file: DriverLogFile = { format: driver, handle, compressed: false, position: start, limit: size };
-  try {for await (const _ of readDriverLog(file, [], size)) { /* Moves the position. */ }}
-  catch { /* The position is before the record that cannot be read. */ }
-  return file.position;
+
+  // A partial payload can itself end in matching length words. Walk from a known
+  // boundary and commit each frame independently, without decoding its payload.
+  let base = start;
+  let bytes: Buffer = Buffer.alloc(0);
+  const refill = async (position: number): Promise<void> => {
+    base = position;
+    bytes = await readExactly(handle, position, Math.min(READ_SIZE, size - position));
+  };
+  let offset = start;
+  while (offset + 8 <= size) {
+    if (offset + 4 > base + bytes.length) {await refill(offset);}
+    const length = bytes.readUInt32BE(offset - base);
+    const end = offset + length + 8;
+    if (!length || length > MAX_RECORD || end > size) {break;}
+    if (end > base + bytes.length) {await refill(end - 4);}
+    if (bytes.readUInt32BE(end - 4 - base) !== length) {break;}
+    offset = end;
+  }
+  // Only a single damaged final record can be discarded. A valid later
+  // record means this is internal corruption, even if the very end is torn too.
+  const remaining = size - offset;
+  if (remaining > MAX_RECORD + 8 || (remaining > 8 && hasLaterLocalRecord(await readExactly(handle, offset, remaining)))) {
+    throw new Error('Invalid local log record at offset ' + offset + ', refusing to truncate subsequent data');
+  }
+  return offset;
+}
+
+function hasLaterLocalRecord(bytes: Buffer): boolean {
+  for (let start = 1; start + 8 < bytes.length; start++) {
+    const length = bytes.readUInt32BE(start);
+    const trailer = start + 4 + length;
+    if (length && trailer + 4 <= bytes.length && bytes.readUInt32BE(trailer) === length
+      && decodeLocal(bytes.subarray(start + 4, trailer))) {return true;}
+  }
+  return false;
 }
 
 async function findLastLines(handle: FileHandle, size: number, count: number): Promise<Readonly<{ start: number; found: number }>> {
@@ -187,6 +218,7 @@ async function findLastFrames(handle: FileHandle, size: number, count: number): 
   for (let end = size; end > 0 && found < Math.max(1, count); found++) {
     if (end < 8) {return undefined;}
     const length = await sizeAt(end - 4);
+    if (!length || length > MAX_RECORD) {return undefined;}
     end -= length + 8;
     if (end < 0 || await sizeAt(end) !== length) {return undefined;}
     if (found < count) {start = end;}
@@ -207,7 +239,7 @@ async function readExactly(handle: FileHandle, position: number, length: number)
 /** Tells how the content of a record belongs to a line. The writer splits long lines into full entries. */
 function logChunk(stream: ContainerLogStream, content: Buffer, time: number | undefined, continues: boolean): LogChunk {
   const ends = content.length < MAX_LOG_ENTRY && content.at(-1) !== 0x0a;
-  return { stream, content, ...(time !== undefined ? { time } : {}), ...(continues ? { continues } : {}), ...(ends ? { ends } : {}) };
+  return { stream, content, continues, ...(time !== undefined ? { time } : {}), ...(ends ? { ends } : {}) };
 }
 
 function decodeJson(bytes: Buffer): LogChunk | undefined {
