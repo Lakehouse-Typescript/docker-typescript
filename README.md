@@ -1,9 +1,8 @@
-# docker-typescript
+# Docker TypeScript — Linux container engine
 
-Node.js 22.15+ · [npm][lh-pkg] · [Ecosystem][lh-hub]
+Run Linux containers through the Docker Engine API with a daemon written in TypeScript. Choose an API version from 1.40 through 1.57 when connecting a client.
 
-A Linux container engine with a Docker Engine API written in TypeScript.
-The daemon supports API versions 1.40 through 1.57.
+Node.js 22.15+ · [`docker-typescript` on npm][lh-pkg] · [Ecosystem][lh-hub]
 
 [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/docker-typescript/blob/main/FEATURES.md) · [Guides](#guides) · [Development](#development) ·
 [License](#license)

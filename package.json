@@ -1,7 +1,7 @@
 {
   "name": "docker-typescript",
   "version": "0.3.0",
-  "description": "A TypeScript implementation of the Docker Engine API and container runtime control plane.",
+  "description": "Run Linux containers through the Docker Engine API with a daemon written in TypeScript.",
   "keywords": [
     "docker",
     "containers",
