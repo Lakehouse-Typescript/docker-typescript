@@ -36,13 +36,13 @@ Install the published package and check the command:
 
 ```sh
 npm install --global docker-typescript
-dockerd-ts --help
+dockerd --help
 ```
 
 Start the daemon on a private Unix socket:
 
 ```sh
-dockerd-ts --host unix:///tmp/docker-typescript.sock
+dockerd --host unix:///tmp/docker-typescript.sock
 ```
 
 Use a Docker Engine API client with the daemon:
@@ -192,7 +192,7 @@ Connect to a local containerd socket to use its native snapshotter for container
 filesystems. The daemon and containerd share access to the snapshot directory.
 
 ```sh
-dockerd-ts \
+dockerd \
   --containerd-address /run/containerd/containerd.sock \
   --ctr-binary ctr
 ```
@@ -210,7 +210,7 @@ TCP listeners use mutual TLS. Provide a CA certificate, server certificate, and 
 key when choosing a `tcp://` address:
 
 ```sh
-dockerd-ts \
+dockerd \
   --host tcp://0.0.0.0:2376 \
   --tls-ca-cert ./certs/ca.pem \
   --tls-cert ./certs/server-cert.pem \

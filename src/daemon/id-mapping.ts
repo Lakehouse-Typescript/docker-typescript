@@ -27,7 +27,7 @@ export async function prepareIdMapping(dataRoot: string): Promise<void> {
   if (!hasSubordinateIds()) {
     if (stored) {
       throw new Error('The data directory contains files that belong to subordinate user IDs: ' + dataRoot
-        + '. Start dockerd-ts as the same user, without --no-subordinate-ids, or use another data directory');
+        + '. Start dockerd as the same user, without --no-subordinate-ids, or use another data directory');
     }
     return;
   }

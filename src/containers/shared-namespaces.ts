@@ -88,7 +88,7 @@ export async function joinNamespaces(container: StoredContainer, containers: Con
   if (ipc !== undefined) {
     const target = await runningContainer(ipc, 'IPC', containers);
     if (!mayMount() && target.hostConfig.IpcMode === 'shareable') {
-      throw new ImageEngineError(501, 'failed to join IPC namespace: start the engine with dockerd-ts to share memory between containers');
+      throw new ImageEngineError(501, 'failed to join IPC namespace: start the engine with dockerd to share memory between containers');
     }
     if (!await isMounted(sharedMemoryPath(target))) {
       throw new ImageEngineError(400, 'failed to join IPC namespace: container ' + target.id

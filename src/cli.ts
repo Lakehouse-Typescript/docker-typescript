@@ -6,6 +6,11 @@ import { bridgeNetworkingWarning } from './daemon/host-tools.js';
 import { enterUserNamespace, releaseUserNamespace, restoreWorkingDirectory } from './daemon/user-namespace.js';
 import { hasOwnUserNamespace, isRootless } from './engine/privileges.js';
 
+const invokedName = process.argv[1]?.split(/[\\/]/).pop();
+const cliName = invokedName === 'dockerd-ts' || invokedName === 'dockerd-typescript'
+  ? invokedName
+  : 'dockerd';
+
 async function main(arguments_: readonly string[]): Promise<void> {
   if (hasOwnUserNamespace()) {restoreWorkingDirectory();}
   const options = parseArguments(arguments_);
@@ -23,14 +28,14 @@ async function main(arguments_: readonly string[]): Promise<void> {
     if (isRootless() && !hasOwnUserNamespace() && options.userNamespace !== 'none') {
       if (options.userNamespace === 'subordinate-ids') {
         const reason = await enterUserNamespace(config.dataRoot, process.argv.slice(1), true);
-        process.stderr.write('dockerd-ts: Containers can only run as root, because ' + reason + '.\n');
+        process.stderr.write(`${cliName}: Containers can only run as root, because ` + reason + '.\n');
       }
       const reason = await enterUserNamespace(config.dataRoot, process.argv.slice(1), false);
-      process.stderr.write('dockerd-ts: Containers may fail to start with networks, because the daemon has no user namespace of its own: '
+      process.stderr.write(`${cliName}: Containers may fail to start with networks, because the daemon has no user namespace of its own: `
         + reason + '.\n');
     }
     const warning = await bridgeNetworkingWarning();
-    if (warning) {process.stderr.write('dockerd-ts: ' + warning + '\n');}
+    if (warning) {process.stderr.write(`${cliName}: ` + warning + '\n');}
   }
   const engine = await startEngine(config).catch(async (error: unknown) => {
     // Nothing else ends the namespace of a daemon that does not start.
@@ -62,7 +67,7 @@ async function main(arguments_: readonly string[]): Promise<void> {
 
 function printHelp(): void {
   process.stdout.write([
-    'Usage: dockerd-ts [options]',
+    `Usage: ${cliName} [options]`,
     '',
     'Run a Docker Engine API daemon written in TypeScript.',
     '',
@@ -93,6 +98,6 @@ function errorMessage(error: unknown): string {
 }
 
 void main(process.argv.slice(2)).catch((error: unknown) => {
-  process.stderr.write('dockerd-ts: ' + errorMessage(error) + '\n');
+  process.stderr.write(`${cliName}: ` + errorMessage(error) + '\n');
   process.exitCode = 1;
 });

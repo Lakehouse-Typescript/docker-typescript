@@ -31,7 +31,9 @@
     "THIRD_PARTY_NOTICES"
   ],
   "bin": {
-    "dockerd-ts": "dist/cli.js"
+    "dockerd": "dist/cli.js",
+    "dockerd-ts": "dist/cli.js",
+    "dockerd-typescript": "dist/cli.js"
   },
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",

@@ -24,6 +24,9 @@ the engine to its block. Explicit `engine.close()` and disposal share one shutdo
 
 ## Quick start
 
+The installed command is `dockerd`. Its aliases are `dockerd-ts` and `dockerd-typescript`.
+Use `dockerd-ts` to select this daemon alongside a system Docker installation.
+
 You need Linux, Node.js 22.15 or newer, the Docker CLI, and `runc`. Bridge
 networking also requires `iproute2`. See the
 [daemon guide](docs/daemon.md#requirements) for the full list of host tools.
@@ -32,7 +35,7 @@ Install the package and start the daemon on a local Unix socket:
 
 ```sh
 npm install --global docker-typescript
-dockerd-ts --host unix:///tmp/docker-typescript.sock
+dockerd --host unix:///tmp/docker-typescript.sock
 ```
 
 In another terminal, connect the Docker CLI:

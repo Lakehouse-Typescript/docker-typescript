@@ -144,7 +144,7 @@ test('CLI displays help and version and rejects invalid options', { timeout: 300
     run(process.execPath, [cli, '--help']),
     run(process.execPath, [cli, '--version']),
   ]);
-  assert.match(help.stdout, /Usage: dockerd-ts/);
+  assert.match(help.stdout, /Usage: dockerd/);
   assert.equal(version.stdout, 'docker-typescript ' + defaultEngineConfig().serverVersion + '\n');
   await assert.rejects(run(process.execPath, [cli, '--unknown']), (error) => {
     assert.match(error.stderr, /Unknown option: --unknown/);
