@@ -53,3 +53,11 @@ The daemon keeps parsed container and image metadata in memory and updates
 its indexes after writes. Atomic file replacements refresh the cached view.
 Use one daemon per data directory. Restart the daemon to load metadata edited
 in place.
+
+## Stream benchmarks
+
+After building, run `node scripts/benchmark-streams.mjs` to measure attached
+stdin, client log and exec decoding, and BuildKit gRPC reassembly. The script
+uses in-memory streams and verifies the resulting bytes outside the timed
+section. Compare medians using the same Node version on an idle machine.
+The measurements exclude network, disk, and container runtime costs.

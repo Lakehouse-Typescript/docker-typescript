@@ -42,16 +42,41 @@ export function grpcFrame(message: Buffer): Buffer {
 }
 
 export async function* grpcMessages(source: AsyncIterable<Buffer | string>): AsyncGenerator<Buffer> {
-  let pending = Buffer.alloc(0);
+  const header = Buffer.allocUnsafe(5);
+  let headerBytes = 0;
+  let length = 0;
+  let payload = Buffer.alloc(0);
+  let received = 0;
   for await (const chunk of source) {
-    pending = Buffer.concat([pending, Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)]);
-    while (pending.length >= 5) {
-      const length = pending.readUInt32BE(1);
-      if (pending[0] !== 0 || length > 4 * 1024 * 1024) {throw new Error('Invalid BuildKit gRPC frame');}
-      if (pending.length < length + 5) {break;}
-      yield pending.subarray(5, length + 5);
-      pending = pending.subarray(length + 5);
+    const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    let offset = 0;
+    while (offset < bytes.length) {
+      if (headerBytes < header.length) {
+        const copied = bytes.copy(header, headerBytes, offset);
+        offset += copied;
+        headerBytes += copied;
+        if (headerBytes < header.length) {break;}
+        length = header.readUInt32BE(1);
+        if (header[0] !== 0 || length > 4 * 1024 * 1024) {throw new Error('Invalid BuildKit gRPC frame');}
+      }
+
+      // Grow with received data, without reserving a whole message on the strength of its header.
+      const count = Math.min(length - received, bytes.length - offset);
+      if (received + count > payload.length) {
+        const capacity = Math.min(length, Math.max(received + count, payload.length * 2));
+        const grown = Buffer.allocUnsafe(capacity);
+        payload.copy(grown, 0, 0, received);
+        payload = grown;
+      }
+      bytes.copy(payload, received, offset, offset + count);
+      offset += count;
+      received += count;
+      if (received === length) {
+        yield payload;
+        headerBytes = received = 0;
+        payload = Buffer.alloc(0);
+      }
     }
   }
-  if (pending.length) {throw new Error('Incomplete BuildKit gRPC frame');}
+  if (headerBytes) {throw new Error('Incomplete BuildKit gRPC frame');}
 }

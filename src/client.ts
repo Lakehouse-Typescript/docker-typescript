@@ -387,10 +387,10 @@ export class DockerContainer {
     const output = await this.#request('GET', `/containers/${encodeURIComponent(this.id)}/logs?${query}`, undefined, {
       onContentType: (value) => { contentType = value; },
     });
-    if (contentType === MULTIPLEXED_STREAM_TYPE) return Buffer.concat(decodeFrames(output).map((frame) => frame.content));
+    if (contentType === MULTIPLEXED_STREAM_TYPE) return decodeMultiplexedStream(output, 'combined').stdout;
     // Engines before API 1.42 send framed output as a raw stream too. Only the container configuration tells them apart.
     if (contentType === RAW_STREAM_TYPE && output.length > 0 && (await this.inspect()).Config?.Tty === false) {
-      return Buffer.concat(decodeFrames(output).map((frame) => frame.content));
+      return decodeMultiplexedStream(output, 'combined').stdout;
     }
     return output;
   }
@@ -523,17 +523,10 @@ function parseEndpoint(host: string, tls: boolean): Endpoint {
   };
 }
 
-type StreamFrame = Readonly<{ stream: 1 | 2; content: Buffer }>;
-
-function decodeMultiplexedStream(bytes: Buffer): DockerExecOutput {
-  const frames = decodeFrames(bytes);
-  const collect = (stream: 1 | 2): Buffer =>
-    Buffer.concat(frames.filter((frame) => frame.stream === stream).map((frame) => frame.content));
-  return { stdout: collect(1), stderr: collect(2) };
-}
-
-function decodeFrames(bytes: Buffer): readonly StreamFrame[] {
-  const frames: StreamFrame[] = [];
+function decodeMultiplexedStream(bytes: Buffer, mode: 'combined' | 'separate' = 'separate'): DockerExecOutput {
+  // Validate and size the outputs first so many small frames need no per-frame objects or views.
+  let stdoutLength = 0;
+  let stderrLength = 0;
   let offset = 0;
   while (offset < bytes.length) {
     if (bytes.length - offset < 8) throw new TypeError('Docker stream has a truncated frame header');
@@ -545,10 +538,23 @@ function decodeFrames(bytes: Buffer): readonly StreamFrame[] {
     const start = offset + 8;
     const end = start + bytes.readUInt32BE(offset + 4);
     if (end > bytes.length) throw new TypeError('Docker stream has a truncated frame payload');
-    frames.push({ stream, content: bytes.subarray(start, end) });
+    if (mode === 'separate' && stream === 2) stderrLength += end - start;
+    else stdoutLength += end - start;
     offset = end;
   }
-  return frames;
+
+  const stdout = Buffer.alloc(stdoutLength);
+  const stderr = Buffer.alloc(stderrLength);
+  let out = 0;
+  let err = 0;
+  for (let header = 0; header < bytes.length;) {
+    const start = header + 8;
+    const end = start + bytes.readUInt32BE(header + 4);
+    if (mode === 'separate' && bytes[header] === 2) err += bytes.copy(stderr, err, start, end);
+    else out += bytes.copy(stdout, out, start, end);
+    header = end;
+  }
+  return { stdout, stderr };
 }
 
 function parseJson(bytes: Buffer): unknown {

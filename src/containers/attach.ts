@@ -183,30 +183,43 @@ function multiplex(streamId: 1 | 2, content: Buffer): Buffer {
 }
 
 function detachKeyTransform(keys: Buffer, onDetach: () => void): Transform {
-  let pending = Buffer.alloc(0);
+  // On a mismatch, keep the longest suffix that can still start a detach sequence.
+  // For example, x,x,x can still become x,x,y starting at the second byte.
+  const fallback = new Uint32Array(keys.length);
+  for (let i = 1, prefix = 0; i < keys.length; i++) {
+    while (prefix && keys[i] !== keys[prefix]) {prefix = fallback[prefix - 1]!;}
+    if (keys[i] === keys[prefix]) {prefix++;}
+    fallback[i] = prefix;
+  }
+
+  let matched = 0;
   let detached = false;
   return new Transform({
     transform(chunk: Buffer, _encoding, callback) {
       if (detached) {callback(); return;}
-      const output: number[] = [];
-      for (const byte of chunk) {
-        pending = Buffer.concat([pending, Buffer.from([byte])]);
-        while (pending.length > 0 && !keys.subarray(0, pending.length).equals(pending)) {
-          output.push(pending[0]!);
-          pending = pending.subarray(1);
-        }
-        if (pending.length === keys.length) {
+      const previous = matched;
+      let end = chunk.length;
+      const start = previous ? 0 : chunk.indexOf(keys[0]!);
+      if (start === -1) {callback(null, chunk); return;}
+      for (let i = start; i < chunk.length; i++) {
+        while (matched && chunk[i] !== keys[matched]) {matched = fallback[matched - 1]!;}
+        if (chunk[i] === keys[matched]) {matched++;}
+        if (matched === keys.length) {
+          end = i + 1;
           detached = true;
-          pending = Buffer.alloc(0);
           onDetach();
           break;
         }
       }
-      if (output.length > 0) {this.push(Buffer.from(output));}
+      // The only bytes held back from the previous chunk are a known prefix of keys.
+      const length = previous + end - matched;
+      if (length > 0) {
+        this.push(previous ? Buffer.concat([keys.subarray(0, previous), chunk], length) : chunk.subarray(0, length));
+      }
       callback();
     },
     flush(callback) {
-      if (pending.length > 0 && !detached) {this.push(pending);}
+      if (matched && !detached) {this.push(keys.subarray(0, matched));}
       callback();
     },
   });

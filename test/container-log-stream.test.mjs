@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { once } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -207,6 +208,34 @@ test('Attach accepts literal, control and DEL detach sequences', { timeout: 1000
   for (const keys of ['', 'é', 'ctrl-?', 'ctrl-,', 'a,,b']) {
     await assert.rejects(prepareContainerAttach(store, engine.runtime, container.id,
       new URLSearchParams({ stream: '1', detachKeys: keys })), { statusCode: 400 }, keys);
+  }
+});
+
+test('Attach preserves binary stdin and overlapping detach prefixes at every split', { timeout: 10000 }, async (t) => {
+  const { container, store, engine } = await fixture(t);
+  container.config.StdinOnce = true;
+  const prefix = Buffer.from([0, 255, 128, 10]);
+  const body = Buffer.from('ababababcignored');
+  for (let split = 0; split <= body.length; split++) {
+    const stdin = new PassThrough();
+    engine.runtime.stdin = () => stdin;
+    const received = [];
+    stdin.on('data', (chunk) => received.push(chunk));
+    const query = new URLSearchParams({ stream: '1', stdin: '1', detachKeys: 'a,b,a,b,c' });
+    const session = await prepareContainerAttach(store, engine.runtime, container.id, query);
+    const controller = new AbortController();
+    const input = new PassThrough();
+    let detaches = 0;
+    const running = session.run(input, async () => {}, controller.signal, () => {detaches++;});
+    const finished = once(stdin, 'finish');
+    input.write(Buffer.concat([prefix, body.subarray(0, split)]));
+    input.write(body.subarray(split));
+    input.end('after');
+    await finished;
+    controller.abort();
+    await running;
+    assert.equal(detaches, 1, 'split ' + split);
+    assert.deepEqual(Buffer.concat(received), Buffer.concat([prefix, Buffer.from('abab')]), 'split ' + split);
   }
 });
 

@@ -241,3 +241,32 @@ test('checks the full idle deadline before sending a stop request', async () => 
   await assert.rejects(docker.containers.get('test').stop({ timeoutSeconds: 1 }), /grace period/);
   await assert.rejects(docker.containers.get('test').stop({ timeoutSeconds: Number.MAX_SAFE_INTEGER }), /grace period/);
 });
+
+test('framed logs and exec preserve binary data and empty interleaved frames', async () => {
+  const { DockerContainer, DockerExec } = await import('docker-typescript/client');
+  const a = Buffer.from([0, 255, 1]);
+  const b = Buffer.from([254, 0]);
+  const body = Buffer.concat([frame(2, b), frame(1, ''), frame(1, a), frame(2, ''), frame(2, a), frame(1, b)]);
+  const request = async (_method, _path, _body, options) => {
+    options.onContentType?.('application/vnd.docker.multiplexed-stream');
+    return body;
+  };
+  const logs = await new DockerContainer(request, 'test').logs();
+  const result = await new DockerExec(request, 'test', false).start();
+  body.fill(0);
+  assert.deepEqual(logs, Buffer.concat([b, a, a, b]));
+  assert.deepEqual(result, { stdout: Buffer.concat([a, b]), stderr: Buffer.concat([b, a]) });
+});
+
+test('exec rejects malformed frames after valid output', async () => {
+  const { DockerExec } = await import('docker-typescript/client');
+  for (const [tail, error] of [
+    [Buffer.alloc(7), /truncated frame header/],
+    [frame(3, ''), /invalid frame header/],
+    [Buffer.from([1, 1, 0, 0, 0, 0, 0, 0]), /invalid frame header/],
+    [frame(2, 'abc').subarray(0, 10), /truncated frame payload/],
+  ]) {
+    const exec = new DockerExec(async () => Buffer.concat([frame(1, 'valid'), tail]), 'test', false);
+    await assert.rejects(exec.start(), error);
+  }
+});

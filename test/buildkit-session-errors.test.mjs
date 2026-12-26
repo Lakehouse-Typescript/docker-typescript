@@ -283,3 +283,28 @@ test('BuildKit gRPC framing rejects unsupported compression and truncated frames
   await assert.rejects(collect(incomplete()), /Incomplete BuildKit gRPC frame/);
   await assert.rejects(collect(oversized()), /Invalid BuildKit gRPC frame/);
 });
+
+test('BuildKit gRPC preserves coalesced and fragmented messages at every split', async () => {
+  const messages = [Buffer.alloc(0), Buffer.from([0, 255, 127]), Buffer.from('hello'), Buffer.alloc(0)];
+  const input = Buffer.concat(messages.map(grpcFrame));
+  for (let split = 0; split <= input.length; split++) {
+    const chunks = [input.subarray(0, split), Buffer.alloc(0), input.subarray(split)];
+    assert.deepEqual(await Array.fromAsync(grpcMessages(chunks)), messages, 'split ' + split);
+  }
+  const parts = [...input].map((byte) => Buffer.from([byte]));
+  assert.deepEqual(await Array.fromAsync(grpcMessages(parts)), messages);
+  await assert.rejects(Array.fromAsync(grpcMessages([input.subarray(0, 12)])), /Incomplete BuildKit gRPC frame/);
+});
+
+test('BuildKit gRPC accepts a fragmented 4 MiB payload and a following frame', async () => {
+  const payload = Buffer.alloc(4 * 1024 * 1024, 'abcde');
+  const input = Buffer.concat([grpcFrame(payload), grpcFrame(Buffer.from('next'))]);
+  async function* chunks() {
+    for (let offset = 0; offset < input.length; offset += 16384) {
+      yield input.subarray(offset, offset + 16384);
+    }
+  }
+  const output = await Array.fromAsync(grpcMessages(chunks()));
+  input.fill(0);
+  assert.deepEqual(output, [payload, Buffer.from('next')]);
+});
