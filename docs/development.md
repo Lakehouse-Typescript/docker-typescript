@@ -61,3 +61,16 @@ stdin, client log and exec decoding, and BuildKit gRPC reassembly. The script
 uses in-memory streams and verifies the resulting bytes outside the timed
 section. Compare medians using the same Node version on an idle machine.
 The measurements exclude network, disk, and container runtime costs.
+
+## Container log benchmarks
+
+After building, run `node scripts/benchmark-logs.mjs`. To compare two builds,
+pass the other build's `dist` directory as the first argument. The script
+alternates the readers on the same temporary files, checks the output bytes
+and reports median elapsed and CPU times over 11 runs after two warmups.
+
+The short-line workload replays 25,000 lines from a single write batch with
+and without timestamps. The 4 MiB case stresses a single record split across
+many reads. The engine normally splits long lines into smaller records.
+Both workloads include file reads and Docker framing. They exclude HTTP
+and container startup.

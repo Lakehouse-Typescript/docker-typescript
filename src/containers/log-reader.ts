@@ -262,7 +262,13 @@ class ContainerLogLineAssembler {
 
   append(chunks: readonly LogChunk[]): ContainerLogLine[] {
     const lines: ContainerLogLine[] = [];
-    for (const { stream, time, content, continues, ends } of chunks) {
+    for (const chunk of chunks) {
+      const { stream, time, content, continues, ends } = chunk;
+      // A complete driver record already has everything needed for a single line.
+      if (!continues && !this.begun.has(stream) && content[content.length - 1] === 0x0a && content.indexOf(0x0a) === content.length - 1) {
+        lines.push(chunk);
+        continue;
+      }
       for (let start = 0; start < content.length;) {
         const newline = content.indexOf(0x0a, start);
         const end = newline < 0 ? content.length : newline + 1;
@@ -293,7 +299,8 @@ function finishContainerLogLine(stream: ContainerLogStream, { parts, size: _, ..
   return { stream, ...line, content: parts.length === 1 ? parts[0]! : Buffer.concat(parts) };
 }
 
-function filterContainerLogLines(lines: readonly ContainerLogLine[], options: ContainerLogOptions): ContainerLogLine[] {
+function filterContainerLogLines(lines: readonly ContainerLogLine[], options: ContainerLogOptions): readonly ContainerLogLine[] {
+  if (options.since === undefined && options.until === undefined) {return lines;}
   return lines.filter((line) => {
     if (line.time === undefined) {return options.since === undefined && options.until === undefined;}
     return (options.since === undefined || line.time >= options.since)
@@ -306,23 +313,50 @@ function selectContainerLogTail(lines: readonly ContainerLogLine[], tail: number
   return tail === 0 ? [] : lines.slice(-tail);
 }
 
-function encodeContainerLogLines(lines: readonly ContainerLogLine[], options: ContainerLogOptions): Buffer {
-  const output: Buffer[] = [];
-  for (const line of lines) {
-    const prefix = line.continued ? '' : (options.timestamps && line.time !== undefined ? formatLogTime(line.time) + ' ' : '')
-      + (options.details === undefined ? '' : options.details + ' ');
-    const content = prefix ? Buffer.concat([Buffer.from(prefix, 'utf8'), line.content]) : line.content;
-    if (options.tty) {
-      output.push(content);
-      continue;
+/** Lines in a write batch often share a timestamp. Format each run just once. */
+function logPrefixes(lines: readonly ContainerLogLine[], options: ContainerLogOptions): (Buffer | undefined)[] {
+  const details = options.details === undefined ? '' : options.details + ' ';
+  const detailsOnly = details ? Buffer.from(details) : undefined;
+  let previous: number | undefined;
+  let prefix: Buffer | undefined;
+  return lines.map((line) => {
+    if (line.continued) {return undefined;}
+    if (!options.timestamps || line.time === undefined) {return detailsOnly;}
+    if (line.time !== previous) {
+      previous = line.time;
+      prefix = Buffer.from(formatLogTime(line.time) + ' ' + details);
     }
-    for (let offset = 0; offset < content.length; offset += MAX_FRAME) {
-      const frame = content.subarray(offset, offset + MAX_FRAME);
-      const header = Buffer.allocUnsafe(8);
-      header.writeUInt32BE(line.stream * 0x1000000, 0);
-      header.writeUInt32BE(frame.length, 4);
-      output.push(header, frame);
+    return prefix;
+  });
+}
+
+function encodeContainerLogLines(lines: readonly ContainerLogLine[], options: ContainerLogOptions): Buffer {
+  const prefixes = options.timestamps || options.details !== undefined ? logPrefixes(lines, options) : undefined;
+  let size = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const length = (prefixes?.[i]?.length ?? 0) + lines[i]!.content.length;
+    size += length + (options.tty ? 0 : 8 * Math.ceil(length / MAX_FRAME));
+  }
+
+  // Write headers and payloads straight into the batch, even when a prefix spans frames.
+  const output = Buffer.allocUnsafe(size);
+  let offset = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const { stream, content } = lines[i]!;
+    const prefix = prefixes?.[i];
+    const prefixLength = prefix?.length ?? 0;
+    const length = prefixLength + content.length;
+    for (let start = 0; start < length;) {
+      const end = options.tty ? length : Math.min(start + MAX_FRAME, length);
+      if (!options.tty) {
+        output.writeUInt32BE(stream * 0x1000000, offset);
+        output.writeUInt32BE(end - start, offset + 4);
+        offset += 8;
+      }
+      if (prefix && start < prefixLength) {offset += prefix.copy(output, offset, start, Math.min(end, prefixLength));}
+      if (end > prefixLength) {offset += content.copy(output, offset, Math.max(0, start - prefixLength), end - prefixLength);}
+      start = end;
     }
   }
-  return Buffer.concat(output);
+  return output;
 }

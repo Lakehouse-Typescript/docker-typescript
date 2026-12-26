@@ -82,33 +82,50 @@ async function countRecords(file: DriverLogFile): Promise<number> {
 
 /** Decodes the records that are complete with each piece of a log file, and tells how long they are. */
 function recordDecoder(driver: LogDriver, streams: readonly ContainerLogStream[]) {
-  let pending: Buffer = Buffer.alloc(0);
+  const parts: Buffer[] = [];
+  let pending = 0;
+  let size = 0;
   return (bytes: Buffer): Readonly<{ chunks: LogChunk[]; length: number }> => {
-    pending = pending.length ? Buffer.concat([pending, bytes]) : bytes;
     const chunks: LogChunk[] = [];
     let offset = 0;
-    for (;;) {
+    // A completed record also consumes the bytes held back from previous reads.
+    const carried = pending;
+    while (offset < bytes.length) {
       let end: number;
-      let entry: LogChunk | undefined;
       if (driver === 'json-file') {
-        const newline = pending.indexOf(0x0a, offset);
+        const newline = bytes.indexOf(0x0a, offset);
         if (newline < 0) {break;}
         end = newline + 1;
-        entry = decodeJson(pending.subarray(offset, newline));
       } else {
-        if (pending.length - offset < 4) {break;}
-        const size = pending.readUInt32BE(offset);
+        if (!pending && bytes.length - offset >= 4) {size = bytes.readUInt32BE(offset);}
+        else if (pending < 4) {
+          // The four length bytes can themselves span several reads.
+          if (!pending) {size = 0;}
+          for (let i = 0; i < Math.min(4 - pending, bytes.length - offset); i++) {size = size * 256 + bytes[offset + i]!;}
+          if (pending + bytes.length - offset < 4) {break;}
+        }
         if (size > MAX_RECORD) {throw new Error('Invalid local log record size');}
-        end = offset + size + 8;
-        if (end > pending.length) {break;}
-        if (pending.readUInt32BE(end - 4) !== size) {throw new Error('Invalid local log record boundary');}
-        entry = decodeLocal(pending.subarray(offset + 4, end - 4));
+        end = offset + size + 8 - pending;
+        if (end > bytes.length) {break;}
       }
+      let record = bytes, start = offset, stop = end;
+      if (pending) {
+        parts.push(bytes.subarray(offset, end));
+        record = Buffer.concat(parts, pending + end - offset);
+        parts.length = pending = 0;
+        start = 0;
+        stop = record.length;
+      }
+      if (driver === 'local' && record.readUInt32BE(stop - 4) !== size) {throw new Error('Invalid local log record boundary');}
+      const entry = driver === 'json-file' ? decodeJson(record.subarray(start, stop - 1)) : decodeLocal(record.subarray(start + 4, stop - 4));
       if (entry && streams.includes(entry.stream)) {chunks.push(entry);}
       offset = end;
     }
-    pending = pending.subarray(offset);
-    return { chunks, length: offset };
+    if (offset < bytes.length) {
+      parts.push(bytes.subarray(offset));
+      pending += bytes.length - offset;
+    }
+    return { chunks, length: offset ? carried + offset : 0 };
   };
 }
 
