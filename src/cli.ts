@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-import { startEngine } from './daemon/server.js';
 import { ENGINE_API_VERSION, MIN_ENGINE_API_VERSION } from './engine/api-version.js';
 import { parseArguments } from './cli-options.js';
 import { bridgeNetworkingWarning } from './daemon/host-tools.js';
@@ -37,7 +36,8 @@ async function main(arguments_: readonly string[]): Promise<void> {
     const warning = await bridgeNetworkingWarning();
     if (warning) {process.stderr.write(`${cliName}: ` + warning + '\n');}
   }
-  const engine = await startEngine(config).catch(async (error: unknown) => {
+  // Rootless startup can replace this process. Load the daemon only in the process that will serve requests.
+  const engine = await import('./daemon/server.js').then(({ startEngine }) => startEngine(config)).catch(async (error: unknown) => {
     // Nothing else ends the namespace of a daemon that does not start.
     if (hasOwnUserNamespace()) {await releaseUserNamespace(config.dataRoot, 500).catch(() => undefined);}
     throw error;
