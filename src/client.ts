@@ -2,6 +2,7 @@ import { request as httpRequest, type IncomingMessage } from 'node:http';
 import { request as httpsRequest, type RequestOptions as HttpsRequestOptions } from 'node:https';
 import {
   assertSupportedApiVersion,
+  compareApiVersions,
   ENGINE_API_VERSION,
 } from './engine/api-version.js';
 import { DockerApiError } from './error-definitions.js';
@@ -155,7 +156,7 @@ type RequestSettings = Readonly<{
   /** Extra idle time, or 'unlimited' when only the connection attempt has a limit. */
   extraIdleMs?: number | 'unlimited';
   signal?: AbortSignal | undefined;
-  onContentType?: (contentType: string) => void;
+  onContentType?: (contentType: string, apiVersion?: string) => void;
 }>;
 
 type Request = (
@@ -259,7 +260,7 @@ export class DockerClient {
           const content = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, responseBytes);
           if ((statusCode >= 200 && statusCode < 300) ||
             (statusCode === 304 && options.allowNotModified === true)) {
-            options.onContentType?.(response.headers['content-type']?.split(';')[0]?.trim().toLowerCase() ?? '');
+            options.onContentType?.(response.headers['content-type']?.split(';')[0]?.trim().toLowerCase() ?? '', this.apiVersion);
             resolve(content);
             return;
           }
@@ -364,13 +365,16 @@ export class DockerContainer {
     if (options.since !== undefined) query.set('since', String(options.since));
     if (options.until !== undefined) query.set('until', String(options.until));
     if (options.tail !== undefined) query.set('tail', String(options.tail));
-    let contentType = '';
+    let multiplexed = false;
+    let inspectRaw = false;
     const output = await this.#request('GET', `/containers/${encodeURIComponent(this.id)}/logs?${query}`, undefined, {
-      onContentType: (value) => { contentType = value; },
+      onContentType: (type, apiVersion) => {
+        multiplexed = type === MULTIPLEXED_STREAM_TYPE;
+        // Before API 1.42, raw streams can also carry framed output. Custom requests may omit the version.
+        inspectRaw = type === RAW_STREAM_TYPE && (apiVersion === undefined || compareApiVersions(apiVersion, '1.42') < 0);
+      },
     });
-    if (contentType === MULTIPLEXED_STREAM_TYPE) return decodeMultiplexedStream(output, 'combined').stdout;
-    // Engines before API 1.42 send framed output as a raw stream too. Only the container configuration tells them apart.
-    if (contentType === RAW_STREAM_TYPE && output.length > 0 && (await this.inspect()).Config?.Tty === false) {
+    if (multiplexed || (inspectRaw && output.length > 0 && (await this.inspect()).Config?.Tty === false)) {
       return decodeMultiplexedStream(output, 'combined').stdout;
     }
     return output;

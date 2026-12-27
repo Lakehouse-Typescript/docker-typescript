@@ -137,12 +137,41 @@ test('typed Docker client removes stream framing from container logs', async (t)
   });
   const { port } = await listen(server);
   t.after(() => close(server));
-  const docker = new DockerClient({ host: `http://127.0.0.1:${port}` });
-  const logs = async (id) => (await docker.containers.get(id).logs()).toString();
+  const host = `http://127.0.0.1:${port}`;
+  const logs = async (id, apiVersion) =>
+    (await new DockerClient({ host, apiVersion }).containers.get(id).logs()).toString();
   assert.equal(await logs('current'), 'out\nerr\nmore\n');
-  assert.equal(await logs('older'), 'out\nerr\nmore\n');
-  assert.equal(await logs('terminal'), 'raw\r\n');
+  assert.equal(await logs('older', '1.41'), 'out\nerr\nmore\n');
+  assert.equal(await logs('terminal', '1.40'), 'raw\r\n');
   await assert.rejects(logs('truncated'), /truncated frame payload/);
+});
+
+test('API 1.42+ returns raw TTY logs without inspecting a removed container', async (t) => {
+  const raw = frame(1, Buffer.from([0, 255, 10]));
+  const requests = [];
+  const server = createServer((request, response) => {
+    requests.push(request.url);
+    if (request.url.endsWith('/json')) return sendJson(response, 404, { message: 'No such container' });
+    response.setHeader('content-type', 'application/vnd.docker.raw-stream');
+    response.end(raw);
+  });
+  const { port } = await listen(server);
+  t.after(() => close(server));
+  for (const apiVersion of ['1.42', '1.57']) {
+    const docker = new DockerClient({ host: `http://127.0.0.1:${port}`, apiVersion });
+    assert.deepEqual(await docker.containers.get('gone').logs(), raw);
+  }
+  assert.equal(requests.length, 2);
+});
+
+test('custom requests without an API version still inspect raw logs for framing', async () => {
+  const { DockerContainer } = await import('docker-typescript/client');
+  const container = new DockerContainer(async (_method, path, _body, options) => {
+    if (path.endsWith('/json')) return Buffer.from('{"Id":"old","Config":{"Tty":false}}');
+    options.onContentType('application/vnd.docker.raw-stream');
+    return frame(1, 'hello');
+  }, 'old');
+  assert.deepEqual(await container.logs(), Buffer.from('hello'));
 });
 
 test('typed Docker client waits longer than its request timeout for container processes', { timeout: 20000 }, async (t) => {
