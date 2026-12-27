@@ -62,10 +62,10 @@ Dockerfile.
 
 ## Narrow caught errors
 
-Import `isDockerApiError` from `docker-typescript/errors` to narrow a caught value.
-`isDockerApiError(error, 404)` checks the class and the exact
-`statusCode`. Pass several values to handle a group, or just the error to
-match the whole class.
+Import `isDockerApiError` from `docker-typescript` or
+`docker-typescript/errors` to narrow a caught value. `isDockerApiError(error,
+404)` checks the class and the exact `statusCode`. Pass several values to
+handle a group, or just the error to match the whole class.
 
 ## Development
 

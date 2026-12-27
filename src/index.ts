@@ -35,3 +35,4 @@ export {
   type EngineApiVersion,
   type ParsedApiVersion,
 } from './engine/api-version.js';
+export { isDockerApiError } from './error-catalog.js';
