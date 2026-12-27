@@ -1,3 +1,4 @@
+import { readResponseLimited } from './response.js';
 import { ImageEngineError } from './errors.js';
 import { getRegistryOrigin, normalizeDigest, parseImageReference } from './reference.js';
 import { digestBytes, RegistryClient } from './registry-client.js';
@@ -50,7 +51,8 @@ export async function inspectDistribution(
     try {normalizedConfigDigest = normalizeDigest(configDigest, 'registry image config digest');}
     catch (error) {throw new ImageEngineError(502, 'Registry returned an invalid image config digest: ' + errorMessage(error));}
     const response = await client.fetchBlob(reference.repository, normalizedConfigDigest, options.signal);
-    const bytes = await readLimited(response, MAX_CONFIG_BYTES);
+    const bytes = await readResponseLimited(response, MAX_CONFIG_BYTES,
+      'Registry image config exceeded the configured size limit');
     if (bytes.byteLength !== configSize) {
       throw new ImageEngineError(502, 'Registry returned an image config with an unexpected size');
     }
@@ -98,29 +100,6 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
     ? value as Record<string, unknown>
     : undefined;
-}
-
-async function readLimited(response: Response, maximumBytes: number): Promise<Buffer> {
-  if (!response.body) {return Buffer.alloc(0);}
-  const reader = response.body.getReader();
-  const chunks: Buffer[] = [];
-  let size = 0;
-  try {
-    while (true) {
-      const result = await reader.read();
-      if (result.done) {break;}
-      const chunk = Buffer.from(result.value);
-      size += chunk.length;
-      if (size > maximumBytes) {
-        await reader.cancel();
-        throw new ImageEngineError(502, 'Registry image config exceeded the configured size limit');
-      }
-      chunks.push(chunk);
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  return Buffer.concat(chunks, size);
 }
 
 function errorMessage(error: unknown): string {

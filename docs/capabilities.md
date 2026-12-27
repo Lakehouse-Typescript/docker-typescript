@@ -17,7 +17,7 @@
   progress streaming, and multiple image tags.
   Built images retain their base layers and record filesystem instructions as
   individual OCI layers. Metadata instructions appear in image history.
-  `docker ps` does not list build containers. Build `RUN` containers accept memory, swap, CPU, CPU-set, shared-memory, and
+  Build containers stay separate from the `docker ps` listing. Build `RUN` containers accept memory, swap, CPU, CPU-set, shared-memory, and
   extra-host settings from the Engine API.
   Bind mounts can source the build context, an earlier stage, or an image; their
   writes are discarded when the instruction completes. File owners, modes, and links follow the
@@ -71,9 +71,9 @@
   Cloud Logging supports application default credentials and instance metadata. Installed
   logging plugins can receive Docker log streams and provide native log reads.
   Journald reads container logs from the host journal using `journalctl`.
-- Check all mounts before a container is created, so that a refused one leaves no volume behind.
+- Validate all mounts before creating a container or allocating its volumes.
 - Copy files with `docker cp` into and out of running and stopped containers, volumes included. Uploaded files keep their
-  owners with `docker cp -a`, and links in the container cannot lead outside of it.
+  owners with `docker cp -a`, and links resolve within the container.
 - Inherit container mounts through `HostConfig.VolumesFrom`, with read-only and
   read-write access modes. Mount existing relative paths inside named volumes
   with `VolumeOptions.Subpath`.

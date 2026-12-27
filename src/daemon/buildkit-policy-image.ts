@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { ImageEngineError } from '../images/errors.js';
 import { getRegistryOrigin, normalizeDigest, parseImageReference } from '../images/reference.js';
+import { readResponseLimited } from '../images/response.js';
 import { RegistryClient } from '../images/registry-client.js';
 import type { ImageStore } from '../images/store.js';
 import type { OciDescriptor, RegistryAuth, StoredImage } from '../images/types.js';
@@ -64,20 +65,8 @@ export async function policyImageChain(store: ImageStore, image: StoredImage, ty
     if (!bytes && await store.hasBlob(item.digest, item.size)) {bytes = await store.readBlob(item.digest, MAX_CHAIN_BYTES);}
     if (!bytes && client && parsed) {
       const response = await client.fetchBlob(parsed.repository, item.digest, signal);
-      const reader = response.body?.getReader();
-      if (!reader) {throw new ImageEngineError(502, 'Empty policy image blob');}
-      const chunks: Buffer[] = [];
-      let length = 0;
-      try {
-        for (;;) {
-          const next = await reader.read();
-          if (next.done) {break;}
-          length += next.value.byteLength;
-          if (length > item.size) {throw new ImageEngineError(502, 'Policy image blob exceeds its declared size');}
-          chunks.push(Buffer.from(next.value));
-        }
-      } finally {await reader.cancel();}
-      bytes = Buffer.concat(chunks);
+      if (!response.body) {throw new ImageEngineError(502, 'Empty policy image blob');}
+      bytes = await readResponseLimited(response, item.size, 'Policy image blob exceeds its declared size');
     }
     if (!bytes) {throw new ImageEngineError(404, 'Policy image blob is unavailable');}
     const algorithm = item.digest.split(':', 1)[0]!;

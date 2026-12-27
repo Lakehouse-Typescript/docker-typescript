@@ -4,15 +4,15 @@ Run Linux containers through the Docker Engine API with a daemon written in Type
 
 Node.js 22.15+ · [`docker-typescript` on npm][lh-pkg] · [Ecosystem][lh-hub]
 
-[Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/docker-typescript/blob/main/FEATURES.md) · [Guides](#guides) · [Development](#development) ·
+[Quick start](#quick-start) · [Existing daemon](#connect-to-an-existing-daemon) · [Features](https://github.com/Lakehouse-Typescript/docker-typescript/blob/main/FEATURES.md) · [Guides](#guides) · [Development](#development) ·
 [License](#license)
 
 ## Connect to an existing daemon
 
-Install `docker-typescript`, save this as `version.mjs`, and run `node version.mjs`.
-The client prints the daemon’s API version. The default socket is
-`/var/run/docker.sock`. For the quick start below, run
-`DOCKER_HOST=unix:///tmp/docker-typescript.sock node version.mjs`.
+Run `npm install docker-typescript` in your project. Save the example as `version.mjs`
+and run `node version.mjs` to print the daemon’s API version.
+The default socket is `/var/run/docker.sock`. To connect to the daemon in the
+[quick start](#quick-start), run `DOCKER_HOST=unix:///tmp/docker-typescript.sock node version.mjs`.
 
 ```ts
 import { DockerClient } from 'docker-typescript/client';
@@ -35,21 +35,21 @@ You need Linux, Node.js 22.15 or newer, the Docker CLI, and `runc`. Bridge
 networking also requires `iproute2`. See the
 [daemon guide](docs/daemon.md#requirements) for the full list of host tools.
 
-Install the package and start the daemon on a local Unix socket:
+Install the package and start the daemon on a local Unix socket. Keep this terminal open.
 
 ```sh
 npm install --global docker-typescript
 dockerd-ts --host unix:///tmp/docker-typescript.sock
 ```
 
-In another terminal, connect the Docker CLI:
+In a second terminal, point the Docker CLI at the same socket for this command.
 
 ```sh
 DOCKER_HOST=unix:///tmp/docker-typescript.sock docker version
 ```
 
-Follow [Build a local image](docs/builds.md#build-a-local-image) to test a
-Dockerfile.
+Check the `Server` section of the output for the daemon version and API version.
+Keep using the same `DOCKER_HOST` value when you [build a local image](docs/builds.md#build-a-local-image).
 
 ## Guides
 

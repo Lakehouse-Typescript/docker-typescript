@@ -52,8 +52,8 @@ limits only the time to connect. Pass a signal to stop waiting earlier:
 await container.wait('not-running', { signal: AbortSignal.timeout(60_000) });
 ```
 
-`stop()` adds its grace period to `timeoutMs`: `timeoutSeconds`, or 10 seconds
-when it is not set. Set `timeoutSeconds` for a container with a longer stop timeout.
+`stop()` adds a grace period to `timeoutMs`. The default is 10 seconds.
+Set `timeoutSeconds` to match a container with a longer stop timeout.
 
 Use `tls` to connect to an engine that requires mutual TLS, such as a
 `dockerd-ts` [TCP listener](daemon.md#tcp-listeners):

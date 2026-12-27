@@ -1,3 +1,4 @@
+import { readResponseLimited } from './response.js';
 import { ImageEngineError } from './errors.js';
 import { filterValues } from '../engine/filters.js';
 
@@ -136,7 +137,11 @@ async function fetchSearchPage(url: URL, signal?: AbortSignal): Promise<HubSearc
   }
 
   let body: unknown;
-  try {body = JSON.parse((await readResponseLimited(response)).toString('utf8')) as unknown;}
+  try {
+    const bytes = await readResponseLimited(response, MAX_PAGE_BYTES,
+      'Docker Hub image search response exceeded the configured size limit', 500);
+    body = JSON.parse(bytes.toString('utf8')) as unknown;
+  }
   catch (error) {
     if (error instanceof ImageEngineError) {throw error;}
     throw new ImageEngineError(500, 'Docker Hub returned invalid JSON for an image search: ' + errorMessage(error));
@@ -178,29 +183,6 @@ function nextSearchPage(value: string | null | undefined): URL | undefined {
     throw new ImageEngineError(500, 'Docker Hub returned an image search page link outside its search endpoint');
   }
   return parsed;
-}
-
-async function readResponseLimited(response: Response): Promise<Buffer> {
-  if (!response.body) {return Buffer.alloc(0);}
-  const reader = response.body.getReader();
-  const chunks: Buffer[] = [];
-  let size = 0;
-  try {
-    while (true) {
-      const result = await reader.read();
-      if (result.done) {break;}
-      const chunk = Buffer.from(result.value);
-      size += chunk.length;
-      if (size > MAX_PAGE_BYTES) {
-        await reader.cancel();
-        throw new ImageEngineError(500, 'Docker Hub image search response exceeded the configured size limit');
-      }
-      chunks.push(chunk);
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  return Buffer.concat(chunks, size);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

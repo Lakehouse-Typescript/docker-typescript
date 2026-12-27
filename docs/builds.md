@@ -52,8 +52,8 @@ options. Named build contexts support local directories, images, HTTP sources,
 and Git repositories through `--build-context`. Use `docker buildx build --load -t example .` to load
 an image or `docker buildx build --call=targets .` to list its stages. `docker buildx du` lists the build cache, and
 `docker buildx prune` removes entries from it.
-The built-in frontend also stands in for the stable `docker/dockerfile` syntax images, such as `docker/dockerfile:1`, which
-are not downloaded. Other OCI
+The built-in frontend handles stable `docker/dockerfile` syntax images such as
+`docker/dockerfile:1` locally, skipping the image download. Other OCI
 frontend images can be selected with a Dockerfile `# syntax=example/frontend:tag`
 directive or the `BUILDKIT_SYNTAX` build argument. The gateway also accepts
 `gateway.v0` requests and resolves named frontend contexts and registry credentials.
@@ -71,9 +71,9 @@ mistake in the last line stops the build at once.
 
 - New files belong to root, or to the user of `--chown`. An existing target directory keeps its owner and mode.
 - Links inside a copied directory are copied as links. A source that is itself a link is followed.
-- A pattern that matches nothing is accepted. `COPY package.json yarn.lock* ./` works without a `yarn.lock`. The classic
-  builder refuses a `COPY` in which no source matches.
-- A directory cannot replace a file, or the other way round. The classic builder replaces it, as Docker does.
+- A wildcard can match zero files. For example, `COPY package.json yarn.lock* ./` works with just `package.json`.
+  The classic builder requires at least one matching source per `COPY`.
+- Keep the destination type consistent. Copy files over files and directories over directories. The classic builder also allows a file to replace a directory and vice versa.
 - Hard links, FIFOs, extended attributes, and the set-user-ID bits of files from other stages and images are kept.
 - With `--link`, the copied files replace what the layers below have at the same path.
 
@@ -85,8 +85,8 @@ A step runs again when something that it uses has changed: the files below it, i
 `RUN`, or the content, owners, and modes of its sources. Changed labels, commands, exposed ports, timestamps, and secrets do
 not run later steps again. `ADD <url>` downloads the file on every build and compares its content.
 
-The proxy settings of the client, such as `HTTP_PROXY` and `NO_PROXY`, reach `RUN` steps as environment variables. They are
-not part of the image, and a change of them does not run a step again.
+Client proxy settings such as `HTTP_PROXY` and `NO_PROXY` reach `RUN` steps through the environment.
+They stay out of the image, and cached steps remain reusable when those settings change.
 
 `docker commit --change` and `docker import --change` accept `CMD`, `ENTRYPOINT`, `ENV`, `EXPOSE`, `HEALTHCHECK`, `LABEL`,
 `ONBUILD`, `STOPSIGNAL`, `USER`, `VOLUME`, and `WORKDIR`. Variables expand, and a relative `WORKDIR` continues the one of

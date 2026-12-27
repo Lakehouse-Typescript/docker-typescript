@@ -129,20 +129,20 @@ starts. It then keeps the file owners that an image asks for in a file next to e
 from such a daemon can move on to subordinate IDs. The other direction is refused, because the files already belong to
 subordinate users.
 
-A program that starts the engine itself with `startEngine()` as an ordinary user stays in its own namespaces. Its containers can
-only run as root, and they cannot share memory with `--ipc container:<name>`.
+An ordinary user embedding `startEngine()` keeps the program in its own namespaces.
+In this mode containers run as root with private IPC. Use a separately launched daemon for `--ipc container:<name>`.
 
 Containers of a daemon that was killed keep running, and the next daemon takes them over. Stop them before you switch
 between the two modes.
 
-Files of subordinate users cannot be deleted by the daemon user directly. Remove a data directory from inside a user
-namespace:
+Use a user namespace to remove a data directory that contains files owned by subordinate users.
+The namespace supplies the required ownership mapping.
 
 ```sh
 unshare --user --map-root-user --map-auto rm -rf ~/.local/share/docker-typescript
 ```
 
-A rootless daemon cannot use network driver plugins, the shared ingress network of a Swarm, or device nodes in image layers.
+Use a rootful daemon for network driver plugins, a shared Swarm ingress network or device nodes in image layers.
 
 ## Networks and ports
 
@@ -169,8 +169,8 @@ root. The manager is a single node, and other nodes join it as workers.
   heartbeat for 15 seconds start on other nodes. A manager that restarts within that time finds the tasks of its workers
   unchanged, and learns what happened to them meanwhile.
 - Workers receive the registry credentials of `--with-registry-auth`.
-- `docker service logs` reads the logs from all nodes and names the ones that it cannot reach. Nodes keep the containers of
-  ended tasks, and with them the logs, as long as `docker service ps` lists the tasks.
+- `docker service logs` collects logs from reachable nodes and names any unreachable ones.
+  Nodes retain containers and logs for completed tasks while `docker service ps` lists those tasks.
 - Overlay networks take their subnets from `--default-addr-pool`, or from `10.0.0.0/8`.
 - `docker swarm init --force-new-cluster` keeps services, secrets, workers, and join tokens, and takes over new addresses.
 - With `--autolock`, a manager that restarts runs no tasks until `docker swarm unlock`.
@@ -184,7 +184,7 @@ sudo modprobe br_netfilter
 sudo sysctl net.bridge.bridge-nf-call-iptables=1
 ```
 
-Without root, overlay networks work on one node and do not reach the other nodes of the swarm. The daemon itself listens on
+Rootless overlay networks operate within a single node. Use a rootful daemon for cross-node overlays. The rootless daemon listens on
 the published ports of services and spreads the connections over the tasks on its node. A rootless worker publishes ports
 only with `mode=host`.
 

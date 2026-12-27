@@ -1,3 +1,4 @@
+import { readResponseLimited } from './response.js';
 import { Buffer } from 'node:buffer';
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
@@ -482,33 +483,6 @@ export function encodeRepositoryPath(repository: string): string {
 
 export function digestBytes(algorithm: string, bytes: Uint8Array): string {
   return algorithm.toLowerCase() + ':' + createHash(algorithm).update(bytes).digest('hex');
-}
-
-async function readResponseLimited(response: Response, maxBytes: number): Promise<Buffer> {
-  if (!response.body) {
-    return Buffer.alloc(0);
-  }
-  const reader = response.body.getReader();
-  const chunks: Buffer[] = [];
-  let size = 0;
-  try {
-    while (true) {
-      const result = await reader.read();
-      if (result.done) {
-        break;
-      }
-      const chunk = Buffer.from(result.value);
-      size += chunk.length;
-      if (size > maxBytes) {
-        await reader.cancel();
-        throw new ImageEngineError(502, 'Registry response exceeded the configured size limit');
-      }
-      chunks.push(chunk);
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  return Buffer.concat(chunks, size);
 }
 
 function parseAuthChallenge(value: string | null): Readonly<{ scheme: string; parameters: Readonly<Record<string, string>> }> | undefined {
