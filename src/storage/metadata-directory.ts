@@ -103,7 +103,7 @@ export class PrefixIndex<T> {
       .sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0);
   }
 
-  matches(prefix: string): T[] {
+  matches(prefix: string, limit = Infinity): T[] {
     let low = 0, high = this.entries.length;
     while (low < high) {
       const middle = (low + high) >>> 1;
@@ -111,7 +111,7 @@ export class PrefixIndex<T> {
       else {high = middle;}
     }
     const matches: T[] = [];
-    for (let i = low; i < this.entries.length && this.entries[i]![0].startsWith(prefix); i++) {
+    for (let i = low; i < this.entries.length && matches.length < limit && this.entries[i]![0].startsWith(prefix); i++) {
       matches.push(this.entries[i]![1]);
     }
     return matches;

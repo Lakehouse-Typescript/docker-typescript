@@ -9,6 +9,7 @@ import { ContainerEngine } from '../dist/containers/engine.js';
 import { ContainerStore } from '../dist/containers/store.js';
 import { initialContainerState } from '../dist/containers/types.js';
 import { EngineEventBus } from '../dist/engine/events.js';
+import { ImageNotFoundError } from '../dist/images/errors.js';
 
 async function fixture(t) {
   const root = await mkdtemp(join(tmpdir(), 'docker-ts-container-filters-'));
@@ -20,7 +21,7 @@ async function fixture(t) {
     async list() {return [{ id: 'base' }, { id: 'child', parentId: 'base' }];},
     async find(id) {
       const image = (await this.list()).find((item) => item.id === id);
-      if (!image) {throw new Error('missing image');}
+      if (!image) {throw new ImageNotFoundError(id);}
       return image;
     },
   };
@@ -70,7 +71,7 @@ test('Container listing combines lifecycle, network, port, health and image filt
   assert.deepEqual(await list({ 'is-task': ['true'] }), []);
   assert.deepEqual(await list({ isolation: ['hyperv'] }), []);
   assert.equal((await list({}, { limit: '1' })).length, 1);
-  for (const filters of [{ health: ['bad'] }, { exited: ['bad'] }, { 'is-task': ['maybe'] },
+  for (const filters of [{ health: ['bad'] }, { exited: ['bad'] }, { 'is-task': ['maybe'] }, { 'is-task': ['true', 'false'] },
     { isolation: ['bad'] }, { before: ['missing'] }, { status: ['stopped'] }, { typo: ['alpha'] }]) {
     await assert.rejects(list(filters), { statusCode: 400 }, JSON.stringify(filters));
   }
@@ -257,4 +258,103 @@ test('Unsupported memory updates preserve existing limits and apply other resour
   } finally {
     read.mock.restore(); uid.mock.restore(); syncBuiltinESMExports();
   }
+});
+
+test('Container listings use unique ID prefixes, stable positions and limits after filtering', async (t) => {
+  const { engine, store } = await fixture(t);
+  const list = async (filters, limit = -1) => (await engine.list(new URLSearchParams({
+    all: 'true', filters: JSON.stringify(filters), limit: String(limit),
+  }))).map(({ Id }) => Id);
+  assert.deepEqual(await list({ id: ['pha'] }), []);
+  assert.deepEqual(await list({ id: ['a', 'alp', 'gam'] }), ['gamma', 'alpha']);
+  assert.deepEqual(await list({ id: ['a'], name: ['beta'] }), []);
+  const original = await store.get('alpha');
+  await store.create({ ...original, name: 'alpine', id: 'alpine' });
+  assert.deepEqual(await list({ id: ['alp'] }), []);
+  const all = await list({});
+  for (const [position, id] of all.entries()) {
+    assert.deepEqual(await list({ before: [id] }), all.slice(position + 1));
+    assert.deepEqual(await list({ since: [id] }), all.slice(0, position));
+  }
+  assert.deepEqual(await list({ name: ['^/a'] }, 1), all.filter((id) => id.startsWith('a')).slice(0, 1));
+  for (const limit of ['1e2', '0x10', '0.0', ' 1']) {
+    await assert.rejects(list({}, limit), { statusCode: 400 });
+  }
+});
+
+test('Ancestor filters propagate storage failures', async (t) => {
+  const { engine } = await fixture(t);
+  engine.images.find = async () => {throw new Error('failed to read image metadata');};
+  await assert.rejects(engine.list(new URLSearchParams({ filters: '{"ancestor":["base"]}' })), /failed to read image metadata/);
+});
+
+test('Container filters use host annotations, task ownership, public networks and bind sources', async (t) => {
+  const { engine, store } = await fixture(t);
+  const list = (filters) => engine.list(new URLSearchParams({ all: '1', filters: JSON.stringify(filters) }));
+  const ids = async (filters) => (await list(filters)).map(({ Id }) => Id);
+  const { publicNetworkId, DEFAULT_BRIDGE_ID } = await import('../dist/containers/network-ids.js');
+  await store.update('alpha', (item) => ({
+    ...item, swarmTask: true, hostConfig: { Annotations: { team: 'infra' } },
+    network: { ...item.network, networkId: DEFAULT_BRIDGE_ID, networkName: 'bridge',
+      ipamConfig: { LinkLocalIPs: ['169.254.0.1'] }, secondaryEndpoints: [
+        { ...item.network, networkId: 'secondary-id', networkName: 'extra' },
+      ] },
+    mounts: [...item.mounts, { type: 'bind', source: '/srv/source', destination: '/app' }],
+  }));
+  await store.update('beta', (item) => ({ ...item, network: { mode: 'host', ports: {} },
+    config: { Labels: { 'com.docker.swarm.task.id': 'label-only' } } }));
+  assert.deepEqual(await ids({ annotation: ['team=infra'] }), ['alpha']);
+  assert.deepEqual(await ids({ annotation: ['owner'] }), ['gamma']);
+  assert.deepEqual(await ids({ 'is-task': ['1'] }), ['alpha']);
+  assert.deepEqual(await ids({ 'is-task': ['false'] }), ['gamma', 'beta']);
+  assert.deepEqual(await ids({ network: ['host'] }), ['beta']);
+  assert.deepEqual(await ids({ network: [publicNetworkId('none').slice(0, 12)] }), ['gamma']);
+  assert.deepEqual(await ids({ network: [publicNetworkId(DEFAULT_BRIDGE_ID)] }), ['alpha']);
+  assert.deepEqual(await ids({ network: ['secondary'] }), ['alpha']);
+  assert.deepEqual(await ids({ volume: ['/srv/source'] }), ['alpha']);
+  const [summary] = await list({ name: ['alpha'] });
+  assert.deepEqual(summary.HostConfig.Annotations, { team: 'infra' });
+  summary.Labels.team = 'other';
+  summary.HostConfig.Annotations.team = 'other';
+  summary.NetworkSettings.Networks.bridge.IPAMConfig.LinkLocalIPs[0] = 'other';
+  summary.Mounts[0].Name = 'other';
+  const saved = await store.get('alpha');
+  assert.equal(saved.config.Labels.team, 'blue');
+  assert.equal(saved.hostConfig.Annotations.team, 'infra');
+  assert.deepEqual(saved.network.ipamConfig.LinkLocalIPs, ['169.254.0.1']);
+  assert.equal(saved.mounts[0].name, 'data');
+});
+
+test('Port filters use the displayed ports, TCP by default, and either matching port list', async (t) => {
+  const { engine, store } = await fixture(t);
+  const list = async (filters) => (await engine.list(new URLSearchParams({
+    all: '1', filters: JSON.stringify(filters),
+  }))).map(({ Id }) => Id);
+  assert.deepEqual(await list({ expose: ['53'] }), []);
+  assert.deepEqual(await list({ expose: ['53/udp'], publish: ['8888'] }), ['alpha']);
+  assert.deepEqual(await list({ expose: ['8080'], publish: ['18080'] }), ['alpha']);
+  assert.deepEqual(await list({ expose: ['53/udp/extra', '80-81-82'] }), []);
+  await store.update('alpha', (item) => ({ ...item, state: { ...item.state, running: false, status: 'exited' } }));
+  assert.deepEqual(await list({ publish: ['18080'] }), []);
+  assert.deepEqual(await list({ expose: ['80'] }), []);
+});
+
+test('Dangling volume and network filters read one set of container references', async (t) => {
+  const { engine, store } = await fixture(t);
+  const read = t.mock.method(store, 'list');
+  const query = (dangling) => new URLSearchParams({ filters: JSON.stringify({ dangling: [String(dangling)] }) });
+  engine.volumes.list = async () => ['data', 'idle', 'more'].map((name) => ({ name, driver: 'local', labels: {} }));
+  assert.deepEqual((await engine.listVolumes(query(true))).Volumes.map(({ Name }) => Name), ['idle', 'more']);
+  assert.equal(read.mock.callCount(), 1);
+  assert.deepEqual((await engine.listVolumes(query(false))).Volumes.map(({ Name }) => Name), ['data']);
+  engine.networks.listNetworks = async () => [
+    { Name: 'bridge', Id: 'builtin' }, { Name: 'appnet', Id: 'network123' }, { Name: 'idle', Id: 'unused' },
+    { Name: 'ingress', Id: 'overlay', Ingress: true }, { Name: 'config', Id: 'settings', ConfigOnly: true },
+    { Name: 'attached', Id: 'derived', ConfigFrom: { Network: 'config' } },
+  ];
+  assert.deepEqual((await engine.listNetworks(query(true))).map(({ Name }) => Name), ['idle', 'attached']);
+  assert.equal(read.mock.callCount(), 3);
+  assert.deepEqual((await engine.listNetworks(query(false))).map(({ Name }) => Name), ['bridge', 'appnet', 'ingress', 'config']);
+  const filtered = new URLSearchParams({ filters: JSON.stringify({ dangling: ['false'], name: ['^config$'] }) });
+  assert.deepEqual((await engine.listNetworks(filtered)).map(({ Name }) => Name), ['config']);
 });

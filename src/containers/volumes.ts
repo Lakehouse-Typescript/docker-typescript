@@ -4,6 +4,7 @@ import { lstat, mkdir, readFile, readdir, realpath, rename, rm, writeFile } from
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { ImageEngineError } from '../images/errors.js';
 import { type OciImageConfiguration } from '../images/types.js';
+import { MetadataDirectory } from '../storage/metadata-directory.js';
 import { cleanPath, mountTmpfsOptions, parseBind, parseTmpfsOptions, parseVolumesFrom } from './mount-options.js';
 import { ensureRootfsDestination } from './rootfs.js';
 import { lstatOrUndefined, resolveRootfsPath } from './rootfs-path.js';
@@ -33,6 +34,7 @@ const ANONYMOUS_VOLUME_LABEL = 'com.docker.volume.anonymous';
 export class VolumeManager {
   readonly volumesDirectory: string;
   private readonly recordsDirectory: string;
+  private readonly records: MetadataDirectory<VolumeRecord>;
   private writeQueue: Promise<void> = Promise.resolve();
   private pluginClient: PluginVolumeClient | undefined;
   private readonly activePluginMounts = new Map<string, ActivePluginMount>();
@@ -40,6 +42,7 @@ export class VolumeManager {
   constructor(private readonly containers: ContainerStore) {
     this.volumesDirectory = join(containers.dataRoot, 'volumes');
     this.recordsDirectory = join(this.volumesDirectory, 'metadata');
+    this.records = new MetadataDirectory(this.recordsDirectory, (path) => this.read(path), isMissingFile);
   }
 
   async initialize(): Promise<void> {
@@ -126,14 +129,8 @@ export class VolumeManager {
   }
 
   async list(): Promise<readonly VolumeRecord[]> {
-    const entries = await import('node:fs/promises').then(({ readdir }) => readdir(this.recordsDirectory, { withFileTypes: true }));
-    const volumes: VolumeRecord[] = [];
-    for (const entry of entries) {
-      if (entry.isFile() && entry.name.endsWith('.json')) {
-        volumes.push(await this.read(join(this.recordsDirectory, entry.name)));
-      }
-    }
-    return volumes.sort((left, right) => left.name.localeCompare(right.name));
+    const volumes = [...(await this.records.records()).values()];
+    return structuredClone(volumes.sort((left, right) => left.name.localeCompare(right.name)));
   }
 
   async get(name: string): Promise<VolumeRecord> {
@@ -404,6 +401,7 @@ export class VolumeManager {
       const reclaimed = volume.driver === 'local' ? await directorySize(join(this.volumesDirectory, volume.name)) : 0;
       if (volume.driver === 'local') {await rm(join(this.volumesDirectory, volume.name), { recursive: true, force: true });}
       await rm(this.recordPath(volume.name), { force: true });
+      this.records.invalidate();
       return reclaimed;
     });
   }
@@ -439,7 +437,7 @@ export class VolumeManager {
 
   /** Lists the containers that refer to a volume. */
   async users(name: string): Promise<readonly string[]> {
-    return (await this.containers.list()).filter((container) =>
+    return (await this.containers.list({ shared: true })).filter((container) =>
       container.mounts.some((mount) => mount.type === 'volume' && mount.name === name)).map((container) => container.id);
   }
 
@@ -531,7 +529,11 @@ export class VolumeManager {
     const path = this.recordPath(record.name);
     const temp = path + '.tmp-' + process.pid + '-' + randomUUID();
     await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-    try {await writeFile(temp, JSON.stringify(record), { flag: 'wx', mode: 0o600 }); await rename(temp, path);}
+    try {
+      await writeFile(temp, JSON.stringify(record), { flag: 'wx', mode: 0o600 });
+      await rename(temp, path);
+      this.records.invalidate();
+    }
     finally {await rm(temp, { force: true });}
   }
 

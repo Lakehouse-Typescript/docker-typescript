@@ -73,7 +73,7 @@ function networks(container: StoredContainer, attachments: readonly ContainerNet
       EndpointID: state.running ? builtinEndpointId(container) : '' } };
   }
   return Object.fromEntries(attachments.map((endpoint) => [endpoint.networkName, {
-    IPAMConfig: endpoint.ipamConfig ?? null, ...details(endpoint), GwPriority: endpoint.gatewayPriority ?? 0,
+    IPAMConfig: endpoint.ipamConfig ? structuredClone(endpoint.ipamConfig) : null, ...details(endpoint), GwPriority: endpoint.gatewayPriority ?? 0,
     NetworkID: hasStarted(container) ? publicNetworkId(endpoint.networkId) : '', ...addressFields(state.running ? endpoint : undefined),
   }]));
 }

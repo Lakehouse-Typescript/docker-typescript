@@ -450,8 +450,10 @@ export class ImageStore {
     finally {this.temporaryBlobs.delete(path);}
   }
 
-  async list(): Promise<readonly StoredImage[]> {
-    return structuredClone(await this.storedImages());
+  /** Shared snapshots are for read-only queries such as image ancestry. */
+  async list({ shared = false }: Readonly<{ shared?: boolean }> = {}): Promise<readonly StoredImage[]> {
+    const images = await this.storedImages();
+    return shared ? images : structuredClone(images);
   }
 
   async listMetadata(options: Readonly<{ sharedSize?: boolean; includeManifests?: boolean }> = {}): Promise<Readonly<{
@@ -510,7 +512,7 @@ export class ImageStore {
     const normalized = name.trim();
     if (/^(?:sha256:)?[a-f0-9]{12,64}$/i.test(normalized)) {
       const idPrefix = normalized.toLowerCase().replace(/^sha256:/, '');
-      const matches = view.ids.matches(idPrefix);
+      const matches = view.ids.matches(idPrefix, 2);
       if (matches.length === 1) {
         return structuredClone(selectPlatform(matches, requestedPlatform, normalized));
       }

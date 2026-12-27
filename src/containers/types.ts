@@ -208,6 +208,7 @@ export type StoredContainer = Readonly<{
   createdAt: string;
   /** Runs a command of a build. Clients do not see it, and it does not outlive the daemon. */
   hidden?: true;
+  swarmTask?: boolean;
   logPluginRead?: boolean;
   imageReference: string;
   imageId: string;

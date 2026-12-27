@@ -255,6 +255,7 @@ export async function executeSwarmTask(
       HostConfig: hostConfig.value,
       ...(networkingConfig ? { NetworkingConfig: networkingConfig } : {}),
     }, taskName.replace(/[^A-Za-z0-9_.-]/g, '-'), undefined, {
+      swarmTask: true,
       allowNonAttachableSwarmNetworks: true,
       swarmTaskNetworkReservations: networkReservations,
       ...(taskFiles ? {

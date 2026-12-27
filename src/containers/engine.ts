@@ -38,7 +38,7 @@ import { isIP, type Socket } from 'node:net';
 import { booleanQuery } from '../engine/boolean-query.js';
 import { randomName } from '../engine/random-name.js';
 import { EngineEventBus } from '../engine/events.js';
-import { assertSupportedFilters, filterValues, matchesLabel, matchesLabelFilters, matchesNamePattern, parseUntilFilter } from '../engine/filters.js';
+import { assertSupportedFilters, filterValues, matchesLabel, matchesLabelFilters, nameMatcher, parseUntilFilter } from '../engine/filters.js';
 import { containerLogOptions, parseLogOptions, readContainerLogs, streamContainerLogs } from './log-reader.js';
 import { listLogSegments, logSegment } from './log-storage.js';
 import { containerLogConfig, mergeLogConfig, parseLogConfig } from './log-config.js';
@@ -46,6 +46,7 @@ import { containerOutput, type OutputPart } from './live-output.js';
 import { driverLogPath, logAttributes } from './log-format.js';
 import { type LogPluginClient, pluginCanRead } from './log-plugin.js';
 import { containerHealthInspect, containerHealthStatus, containerHealthSummary, effectiveHealthcheck, HealthcheckManager, mergeHealthcheckConfig } from './health.js';
+import { containerListFilters, containerMatcher } from './list-filters.js';
 import { containerNotRunning } from './state-errors.js';
 import { DEFAULT_SWARM_POOLS } from '../swarm/state.js';
 import { canChangeOwners } from '../engine/privileges.js';
@@ -59,6 +60,7 @@ type SwarmFileMount = Readonly<{
   gid?: string;
 }>;
 type ContainerCreateOptions = Readonly<{
+  swarmTask?: boolean;
   swarmFileDirectory?: string;
   swarmFileMounts?: readonly SwarmFileMount[];
   allowNonAttachableSwarmNetworks?: boolean;
@@ -71,9 +73,6 @@ type ContainerCreateOptions = Readonly<{
   hidden?: boolean;
 }>;
 type RootOptions = Readonly<{ runcBinary?: string; runtimeRoot?: string; initPath?: string; ipv6?: boolean; cdiSpecDirs?: readonly string[]; events?: EngineEventBus; logConfig?: unknown }>;
-const containerStates: readonly string[] = ['created', 'running', 'paused', 'restarting', 'removing', 'exited', 'dead'];
-const containerListFilters = ['ancestor', 'annotation', 'before', 'exited', 'expose', 'health', 'id', 'is-task', 'isolation',
-  'label', 'name', 'network', 'publish', 'since', 'status', 'volume'];
 const networkListFilters = ['dangling', 'driver', 'id', 'label', 'name', 'scope', 'type'];
 const networkPruneFilters = ['label', 'label!', 'until'];
 const volumeListFilters = ['dangling', 'driver', 'label', 'label!', 'name'];
@@ -411,6 +410,7 @@ export class ContainerEngine {
         id,
         name,
         createdAt: new Date().toISOString(),
+        swarmTask: options.swarmTask === true,
         ...(options.hidden ? { hidden: true as const } : {}),
         ...(logPluginRead ? { logPluginRead: true } : {}),
         imageReference: parsedImageReference.familiarName + (parsedImageReference.tag ? ':' + parsedImageReference.tag : parsedImageReference.digest ? '@' + parsedImageReference.digest : ''),
@@ -591,103 +591,31 @@ export class ContainerEngine {
   async list(query: URLSearchParams): Promise<readonly Record<string, unknown>[]> {
     const all = booleanQuery(query.get('all'));
     const includeSize = booleanQuery(query.get('size'));
-    let limit = 0;
-    if (query.has('limit')) {
-      limit = Number(query.get('limit'));
-      if (!Number.isSafeInteger(limit)) {throw new ImageEngineError(400, 'limit must be an integer');}
-      // Docker clients send -1 for an unlimited list.
-      limit = Math.max(0, limit);
+    const rawLimit = query.get('limit') ?? '0';
+    if (!/^[+-]?\d+$/.test(rawLimit) || !Number.isSafeInteger(Number(rawLimit))) {
+      throw new ImageEngineError(400, 'limit must be an integer');
     }
+    // Docker clients send -1 for an unlimited list.
+    const limit = Math.max(0, Number(rawLimit));
     const filters = decodeFilters(query.get('filters'), containerListFilters);
-    const invalidStatus = filters.status?.find((value) => !containerStates.includes(value));
-    if (invalidStatus !== undefined) {
-      throw new ImageEngineError(400, "invalid filter 'status=" + invalidStatus + "': invalid value for state (" + invalidStatus
-        + '): must be one of ' + containerStates.join(', '));
+    const matches = await containerMatcher(filters, this.images);
+    const onlyRunning = !all && !limit && !filters.status?.length;
+    const selected: StoredContainer[] = [];
+    for (const container of await this.containers.list({ shared: true, filters })) {
+      if (container.hidden || (onlyRunning && !container.state.running) || !matches(container)) {continue;}
+      selected.push(container);
+      if (selected.length === limit) {break;}
     }
-    let containers = (await this.containers.list()).filter((container) => !container.hidden);
-    // A status filter selects from every container, including stopped ones.
-    if (!all && limit === 0 && !filters.status?.length) {containers = containers.filter((container) => container.state.running);}
-    if (filters.id?.length) {
-      containers = containers.filter((container) => matchesNamePattern([container.id], filters.id!));
-    }
-    if (filters.name?.length) {
-      containers = containers.filter((container) => matchesNamePattern(['/' + container.name, container.name], filters.name!));
-    }
-    if (filters.status?.length) {
-      containers = containers.filter((container) => filters.status!.includes(container.state.status));
-    }
-    if (filters.exited?.length) {
-      const invalidCode = filters.exited.find((code) => !/^[+-]?[0-9]+$/.test(code));
-      if (invalidCode !== undefined) {
-        throw new ImageEngineError(400, "invalid filter 'exited=" + invalidCode + "': the exit code must be an integer");
-      }
-      const codes = filters.exited.map(Number);
-      containers = containers.filter((container) => !container.state.running && container.state.status !== 'created'
-        && codes.includes(container.state.exitCode));
-    }
-    if (filters.label?.length) {
-      containers = containers.filter((container) => filters.label!.every((label) => matchesLabel(asObject(container.config.Labels), label)));
-    }
-    if (filters.network?.length) {
-      containers = containers.filter((container) => networkAttachments(container.network, container.id).some((endpoint) =>
-        filters.network!.some((value) => endpoint.networkId === value || endpoint.networkId.startsWith(value) || endpoint.networkName === value)));
-    }
-    if (filters.volume?.length) {
-      containers = containers.filter((container) => container.mounts.some((mount) =>
-        filters.volume!.some((value) => mount.name === value || mount.destination === value)));
-    }
-    if (filters.expose?.length) {
-      containers = containers.filter((container) => Object.keys(asObject(container.config.ExposedPorts)).some((port) =>
-        filters.expose!.some((filter) => portFilterMatches(filter, port))));
-    }
-    if (filters.publish?.length) {
-      containers = containers.filter((container) => Object.entries(container.network.ports).some(([containerPort, bindings]) =>
-        bindings.some((binding) => filters.publish!.some((filter) => portFilterMatches(filter, binding.HostPort + '/' + (containerPort.split('/')[1] ?? 'tcp'))))));
-    }
-    if (filters.annotation?.length) {
-      containers = containers.filter((container) => filters.annotation!.every((filter) => matchesLabel(asObject(container.config.Annotations), filter)));
-    }
-    if (filters.health?.length) {
-      if (filters.health.some((value) => !['starting', 'healthy', 'unhealthy', 'none'].includes(value))) {
-        throw new ImageEngineError(400, 'health filter must be starting, healthy, unhealthy, or none');
-      }
-      containers = containers.filter((container) => filters.health!.includes(containerHealthStatus(container)));
-    }
-    if (filters['is-task']?.length) {
-      const values = filters['is-task']!;
-      if (values.some((value) => !['true', 'false', '1', '0'].includes(value))) {throw new ImageEngineError(400, 'is-task filter must be true or false');}
-      if (values.some((value) => value === 'true' || value === '1')) {containers = [];}
-    }
-    if (filters.isolation?.length) {
-      if (filters.isolation.some((value) => !['default', 'process', 'hyperv', ''].includes(value))) {
-        throw new ImageEngineError(400, 'isolation filter must be default, process, or hyperv');
-      }
-      if (!filters.isolation.includes('default')) {containers = [];}
-    }
-    if (filters.before?.length || filters.since?.length) {
-      for (const [key, before] of [['before', true], ['since', false]] as const) {
-        const values = filters[key];
-        if (!values?.length) {continue;}
-        const anchors = await Promise.all(values.map(async (value) => {
-          try {return await this.containers.get(value);}
-          catch {throw new ImageEngineError(400, key + ' filter references a container that does not exist: ' + value);}
+    const results = selected.map(containerSummary);
+    if (includeSize) {
+      // A size request can walk an entire filesystem for each result.
+      for (let i = 0; i < selected.length; i += 8) {
+        await Promise.all(selected.slice(i, i + 8).map(async (container, offset) => {
+          Object.assign(results[i + offset]!, await containerFilesystemSizes(this.images, container));
         }));
-        containers = containers.filter((container) => anchors.some((anchor) => before
-          ? container.createdAt < anchor.createdAt
-          : container.createdAt > anchor.createdAt));
       }
     }
-    if (filters.ancestor?.length) {
-      const images = await this.images.list();
-      const imageById = new Map(images.map((image) => [image.id, image]));
-      const ancestors = (await Promise.all(filters.ancestor.map(async (value) => {
-        try {return [(await this.images.find(value)).id];}
-        catch {return [];}
-      }))).flat();
-      containers = containers.filter((container) => ancestors.some((ancestor) => imageHasAncestor(container.imageId, ancestor, imageById)));
-    }
-    if (limit > 0) {containers = containers.slice(0, limit);}
-    return Promise.all(containers.map((container) => this.summary(container, includeSize)));
+    return results;
   }
 
   async inspect(reference: string, includeSize = false): Promise<Record<string, unknown>> {
@@ -977,9 +905,16 @@ export class ContainerEngine {
 
   async listNetworks(query: URLSearchParams): Promise<readonly Record<string, unknown>[]> {
     const filters = decodeFilters(query.get('filters'), networkListFilters);
-    let networks = [...await this.networks.listNetworks()];
-    if (filters.name?.length) {networks = networks.filter((network) => matchesNamePattern([String(network.Name)], filters.name!));}
-    if (filters.id?.length) {networks = networks.filter((network) => matchesNamePattern([String(network.Id)], filters.id!));}
+    const all = await this.networks.listNetworks();
+    let networks = all;
+    if (filters.name?.length) {
+      const matches = nameMatcher(filters.name);
+      networks = networks.filter((network) => matches(String(network.Name)));
+    }
+    if (filters.id?.length) {
+      const matches = nameMatcher(filters.id);
+      networks = networks.filter((network) => matches(String(network.Id)));
+    }
     if (filters.driver?.length) {networks = networks.filter((network) => filters.driver!.includes(String(network.Driver)));}
     if (filters.scope?.length) {
       networks = networks.filter((network) => filters.scope!.some((scope) => scope === String(network.Scope)
@@ -999,13 +934,17 @@ export class ContainerEngine {
       const danglingValues = new Set(filters.dangling);
       const includeDangling = danglingValues.has('true') || danglingValues.has('1');
       const includeUsed = danglingValues.has('false') || danglingValues.has('0');
-      const checked = await Promise.all(networks.map(async (network) => ({
-        network,
-        // The predefined networks always exist, so they are never dangling.
-        inUse: ['bridge', 'host', 'none'].includes(String(network.Name))
-          || (typeof network.Id === 'string' && await this.networks.networkInUse(network.Id)),
-      })));
-      networks = checked.filter(({ inUse }) => inUse ? includeUsed : includeDangling).map(({ network }) => network);
+      const used = new Set<string>();
+      const configs = new Set(all.map((network) => asObject(network.ConfigFrom).Network));
+      for (const container of await this.containers.list({ shared: true })) {
+        if (!container.state.running && !container.state.restarting) {continue;}
+        for (const endpoint of networkAttachments(container.network, container.id)) {used.add(publicNetworkId(endpoint.networkId));}
+      }
+      networks = networks.filter((network) => {
+        const inUse = ['bridge', 'host', 'none'].includes(String(network.Name)) || network.Ingress
+          || (network.ConfigOnly && configs.has(network.Name)) || used.has(String(network.Id));
+        return inUse ? includeUsed : includeDangling;
+      });
     }
     return networks;
   }
@@ -1276,13 +1215,18 @@ export class ContainerEngine {
     let volumes = await this.volumes.list();
     if (filters.driver?.length) {volumes = volumes.filter((volume) => filters.driver!.some((driver) => this.volumes.matchesDriverFilter(volume.driver, driver)));}
     volumes = volumes.filter((volume) => matchesLabelFilters(volume.labels, filters));
-    if (filters.name?.length) {volumes = volumes.filter((volume) => matchesNamePattern([volume.name], filters.name!));}
+    if (filters.name?.length) {
+      const matches = nameMatcher(filters.name);
+      volumes = volumes.filter((volume) => matches(volume.name));
+    }
     if (dangling.length) {
       const includeDangling = dangling.some((value) => value === 'true' || value === '1');
       const includeInUse = dangling.some((value) => value === 'false' || value === '0');
-      const usage = await Promise.all(volumes.map(async (volume) => [volume.name, await this.volumes.inUse(volume.name)] as const));
-      const inUse = new Map(usage);
-      volumes = volumes.filter((volume) => inUse.get(volume.name) ? includeInUse : includeDangling);
+      const inUse = new Set<string>();
+      for (const container of await this.containers.list({ shared: true })) {
+        for (const mount of container.mounts) {if (mount.type === 'volume') {inUse.add(mount.name);}}
+      }
+      volumes = volumes.filter((volume) => inUse.has(volume.name) ? includeInUse : includeDangling);
     }
     return { Volumes: volumes.map(volumeApiObject), Warnings: null };
   }
@@ -1590,27 +1534,27 @@ export class ContainerEngine {
   containerStdin(reference: string): Writable | undefined {
     return this.runtime.stdin(reference);
   }
+}
 
-  private async summary(container: StoredContainer, includeSize: boolean): Promise<Record<string, unknown>> {
-    const result: Record<string, unknown> = {
-      Id: container.id,
-      Names: ['/' + container.name],
-      Image: container.imageReference,
-      ImageID: container.imageId,
-      Command: commandText(container),
-      Created: Math.floor(Date.parse(container.createdAt) / 1000),
-      Ports: portSummary(container),
-      Labels: asObject(container.config.Labels),
-      State: container.state.status,
-      Status: statusText(container),
-      HostConfig: { NetworkMode: inspectNetworkMode(container.hostConfig) },
-      NetworkSettings: networkSummary(container),
-      Mounts: containerMounts(container),
-      Health: containerHealthSummary(container),
-    };
-    if (includeSize) {Object.assign(result, await containerFilesystemSizes(this.images, container));}
-    return result;
-  }
+function containerSummary(container: StoredContainer): Record<string, unknown> {
+  const annotations = container.hostConfig.Annotations ?? container.config.Annotations;
+  return {
+    Id: container.id,
+    Names: ['/' + container.name],
+    Image: container.imageReference,
+    ImageID: container.imageId,
+    Command: commandText(container),
+    Created: Math.floor(Date.parse(container.createdAt) / 1000),
+    Ports: portSummary(container),
+    Labels: isJsonObject(container.config.Labels) ? structuredClone(container.config.Labels) : {},
+    State: container.state.status,
+    Status: statusText(container),
+    HostConfig: { NetworkMode: inspectNetworkMode(container.hostConfig),
+      ...(isJsonObject(annotations) ? { Annotations: structuredClone(annotations) } : {}) },
+    NetworkSettings: networkSummary(container),
+    Mounts: containerMounts(container),
+    Health: containerHealthSummary(container),
+  };
 }
 
 // Stopped containers keep a copy of their image configuration, but a mounted image has to stay.
@@ -2194,29 +2138,6 @@ function numberValue(value: JsonObject, key: string): number | undefined {
 
 function booleanValue(value: Record<string, unknown>, key: string, fallback: boolean): boolean {
   return typeof value[key] === 'boolean' ? value[key] as boolean : fallback;
-}
-
-function portFilterMatches(filter: string, value: string): boolean {
-  const [range, protocolValue] = filter.toLowerCase().split('/', 2);
-  const [portText, protocol = 'tcp'] = value.toLowerCase().split('/', 2);
-  if (!range || (protocolValue && protocolValue !== protocol)) {return false;}
-  const [first, last = first] = range.split('-', 2);
-  const start = Number(first);
-  const end = Number(last);
-  const port = Number(portText);
-  if (![start, end, port].every(Number.isSafeInteger) || start < 1 || end > 65535 || start > end) {return false;}
-  return port >= start && port <= end;
-}
-
-function imageHasAncestor(imageId: string, ancestorId: string, images: ReadonlyMap<string, StoredImage>): boolean {
-  const visited = new Set<string>();
-  let current: string | undefined = imageId;
-  while (current && !visited.has(current)) {
-    if (current === ancestorId) {return true;}
-    visited.add(current);
-    current = images.get(current)?.parentId;
-  }
-  return false;
 }
 
 function isMissingFile(error: unknown): boolean {

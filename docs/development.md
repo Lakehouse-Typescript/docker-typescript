@@ -49,10 +49,19 @@ The benchmark reports cold and warm lookup times, list times, concurrent
 lookups, and update times. It creates and removes its own temporary data.
 Use the same temporary filesystem and record count when comparing runs.
 
-The daemon keeps parsed container and image metadata in memory and updates
-its indexes after writes. Atomic file replacements refresh the cached view.
+The daemon keeps parsed container, image, and volume metadata in memory.
+Atomic file replacements refresh the cached view.
 Use one daemon per data directory. Restart the daemon to load metadata edited
 in place.
+
+Run the listing benchmark to measure filtering, limits, and volume reference
+checks. Each run verifies the returned IDs and their order. Pass an earlier
+build's dist directory to compare both builds on the same records.
+
+```sh
+node scripts/benchmark-listings.mjs --records 1000
+node scripts/benchmark-listings.mjs --baseline /path/to/previous/dist --only Running --only "Latest 10"
+```
 
 ## Stream benchmarks
 

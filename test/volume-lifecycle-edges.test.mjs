@@ -40,6 +40,23 @@ test('Volume creation is idempotent and rejects conflicting drivers and malforme
   assert.deepEqual(await manager.list(), []);
 });
 
+test('Listing volumes tolerates concurrent removal and isolates the returned labels', async (t) => {
+  const { manager } = await fixture(t);
+  await manager.create('kept', 'local', { example: 'original' });
+  await manager.create('removed');
+  const read = manager.read.bind(manager);
+  manager.read = async (path) => {
+    if (path.endsWith('/removed.json')) {await rm(path, { force: true });}
+    return read(path);
+  };
+  const listing = await manager.list();
+  assert.deepEqual(listing.map(({ name }) => name), ['kept']);
+  listing[0].labels.example = 'changed';
+  assert.equal((await manager.list())[0].labels.example, 'original');
+  await manager.create('new');
+  assert.deepEqual((await manager.list()).map(({ name }) => name), ['kept', 'new']);
+});
+
 test('Volume subpaths and inherited mounts stay within the volume', async (t) => {
   const { root, manager, sources, attach } = await fixture(t);
   const volume = await manager.create('data');

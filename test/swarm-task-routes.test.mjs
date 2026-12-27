@@ -66,6 +66,7 @@ test('Swarm tasks render resources and report container lifecycle', async (t) =>
   assert.equal(await startAssignedSwarmTask(envelope, swarm, imageStore, containers, {}, config, report), 'container');
   assert.deepEqual(reports.map((item) => item.state), ['preparing', 'starting', 'running']);
   assert.equal(created.value.HostConfig.NetworkMode, 'host');
+  assert.equal(created.options.swarmTask, true);
   assert.equal(created.value.HostConfig.ReadonlyRootfs, true);
   assert.equal(created.value.HostConfig.Memory, 1024);
   assert.deepEqual(created.value.HostConfig.DNS, ['1.1.1.1']);
