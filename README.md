@@ -9,12 +9,17 @@ Node.js 22.15+ · [`docker-typescript` on npm][lh-pkg] · [Ecosystem][lh-hub]
 
 ## Connect to an existing daemon
 
-Install `docker-typescript` and use the client entry point for a version check.
+Install `docker-typescript`, save this as `version.mjs`, and run `node version.mjs`.
+The client prints the daemon’s API version. The default socket is
+`/var/run/docker.sock`. For the quick start below, run
+`DOCKER_HOST=unix:///tmp/docker-typescript.sock node version.mjs`.
 
 ```ts
 import { DockerClient } from 'docker-typescript/client';
 
-const docker = new DockerClient();
+const docker = new DockerClient(
+  process.env.DOCKER_HOST ? { host: process.env.DOCKER_HOST } : {},
+);
 console.log((await docker.version()).ApiVersion);
 ```
 
