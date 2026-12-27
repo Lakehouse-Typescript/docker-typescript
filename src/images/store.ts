@@ -458,6 +458,8 @@ export class ImageStore {
 
   async listMetadata(options: Readonly<{ sharedSize?: boolean; includeManifests?: boolean }> = {}): Promise<Readonly<{
     summaries: readonly ImageSummary[];
+    /** Unpacked bytes counted once per layer, or -1 when shared sizes were not requested. */
+    layersSize: number;
     indexDigests: ReadonlyMap<string, string>;
     /** The image of each index that is for the platform of this computer. */
     defaultImages: ReadonlySet<string>;
@@ -472,8 +474,11 @@ export class ImageStore {
       const others = platforms.get(image.indexDigest);
       if (others) {others.push(image);} else {platforms.set(image.indexDigest, [image]);}
     }
+    const sizes = await this.sizesFor(images);
+    const usage = options.sharedSize ? layerUsage(images, sizes) : undefined;
     return {
-      summaries: await this.summary(options),
+      summaries: summarizeImages(images, sizes, usage?.shared),
+      layersSize: usage?.total ?? -1,
       indexDigests,
       defaultImages: new Set([...platforms.values()].map((group) => defaultPlatformImage(group)!.id)),
       records: options.includeManifests ? structuredClone(images) : [],
@@ -758,18 +763,31 @@ export class ImageStore {
 
   async summary(options: Readonly<{ sharedSize?: boolean }> = {}): Promise<readonly ImageSummary[]> {
     const images = await this.storedImages();
-    const sizes = new Map(await Promise.all(images.map(async (image) => [image, await this.unpackedLayerSizes(image)] as const)));
-    return summarizeImages(images, sizes, options);
+    const sizes = await this.sizesFor(images);
+    return summarizeImages(images, sizes, options.sharedSize ? layerUsage(images, sizes).shared : undefined);
   }
 
   /** The size of all layers together. A layer that several images share counts once. */
   async layersSize(): Promise<number> {
-    const layers = new Map<string, number>();
-    for (const image of await this.storedImages()) {
-      const sizes = await this.unpackedLayerSizes(image);
-      for (const [index, layer] of image.manifest.layers.entries()) {layers.set(normalizeDigest(layer.digest), sizes[index]!);}
+    const images = await this.storedImages();
+    return layerUsage(images, await this.sizesFor(images)).total;
+  }
+
+  private async sizesFor(images: readonly StoredImage[]): Promise<ReadonlyMap<StoredImage, readonly number[]>> {
+    const sizes = new Map<StoredImage, readonly number[]>();
+    const missing: StoredImage[] = [];
+    for (const image of images) {
+      if (image.layerSizes?.length === image.manifest.layers.length) {sizes.set(image, image.layerSizes);}
+      else if (!image.manifest.layers.length) {sizes.set(image, []);}
+      else {missing.push(image);}
     }
-    return [...layers.values()].reduce((sum, size) => sum + size, 0);
+    // Only older records need filesystem reads. Limit the number of images opening layer files at once.
+    for (let i = 0; i < missing.length; i += 8) {
+      await Promise.all(missing.slice(i, i + 8).map(async (image) => {
+        sizes.set(image, await this.unpackedLayerSizes(image));
+      }));
+    }
+    return sizes;
   }
 
   /** Notes how large the content of a layer is, for the images that will be stored with it. */
@@ -1060,16 +1078,30 @@ export class ImageStore {
   }
 }
 
-function summarizeImages(images: readonly StoredImage[], sizes: ReadonlyMap<StoredImage, readonly number[]>,
-  options: Readonly<{ sharedSize?: boolean }>): readonly ImageSummary[] {
-  const layerReferences = new Map<string, number>();
-  if (options.sharedSize) {
-    for (const image of images) {
-      for (const digest of new Set(image.manifest.layers.map((layer) => normalizeDigest(layer.digest)))) {
-        layerReferences.set(digest, (layerReferences.get(digest) ?? 0) + 1);
+function layerUsage(images: readonly StoredImage[], sizes: ReadonlyMap<StoredImage, readonly number[]>): {
+  total: number; shared: ReadonlySet<string>;
+} {
+  const first = new Map<string, StoredImage>();
+  const shared = new Set<string>();
+  let total = 0;
+  for (const image of images) {
+    const bytes = sizes.get(image)!;
+    for (const [index, layer] of image.manifest.layers.entries()) {
+      const digest = normalizeDigest(layer.digest);
+      const previous = first.get(digest);
+      if (!previous) {
+        first.set(digest, image);
+        total += bytes[index]!;
+      } else if (previous !== image) {
+        shared.add(digest);
       }
     }
   }
+  return { total, shared };
+}
+
+function summarizeImages(images: readonly StoredImage[], sizes: ReadonlyMap<StoredImage, readonly number[]>,
+  shared: ReadonlySet<string> | undefined): readonly ImageSummary[] {
   return images.map((image) => ({
     Id: image.id,
     ParentId: image.parentId ?? '',
@@ -1077,9 +1109,8 @@ function summarizeImages(images: readonly StoredImage[], sizes: ReadonlyMap<Stor
     RepoDigests: [...image.repoDigests],
     Created: createdSeconds(image.config.created),
     Size: sizes.get(image)!.reduce((sum, size) => sum + size, 0),
-    SharedSize: options.sharedSize
-      ? sizes.get(image)!.filter((_size, index) => (layerReferences.get(normalizeDigest(image.manifest.layers[index]!.digest)) ?? 0) > 1)
-        .reduce((sum, size) => sum + size, 0)
+    SharedSize: shared
+      ? sizes.get(image)!.reduce((sum, size, index) => shared.has(normalizeDigest(image.manifest.layers[index]!.digest)) ? sum + size : sum, 0)
       : -1,
     Labels: stringRecord(image.config.config?.['Labels']),
     Containers: 0,

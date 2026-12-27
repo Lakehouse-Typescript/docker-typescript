@@ -1541,8 +1541,8 @@ test('System data usage counts volume files and handles links, sockets and missi
 test('System data usage reads only the requested resource types', async (t) => {
   const calls = [];
   const api = await serverFor(t, {
-    images: { async layersSize() {return 0;}, async listMetadata() {
-      calls.push('images'); return { summaries: [], indexDigests: new Map(), defaultImages: new Set() };
+    images: { async listMetadata() {
+      calls.push('images'); return { summaries: [], indexDigests: new Map(), defaultImages: new Set(), layersSize: 0 };
     } },
     containers: {
       containers: { async list() {calls.push('containers'); return [];} },

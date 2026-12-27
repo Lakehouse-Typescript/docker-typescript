@@ -21,7 +21,8 @@ export async function systemDiskUsage(images: ImageStore, containers: ContainerE
   const unknown = requested.find((type) => !TYPES.includes(type));
   if (unknown !== undefined) {throw new ImageEngineError(400, 'unknown object type: ' + unknown);}
   const selected = (type: string): boolean => !requested.length || requested.includes(type);
-  const stored = selected('image') || selected('volume') ? (await containers.containers.list()).filter((container) => !container.hidden) : [];
+  const stored = selected('image') || selected('volume')
+    ? (await containers.containers.list({ shared: true })).filter((container) => !container.hidden) : [];
   const [imageUsage, containerUsage, volumeUsage, cacheUsage] = await Promise.all([
     selected('image') ? measureImages(images, stored) : undefined,
     selected('container') ? measureContainers(containers) : undefined,
@@ -49,7 +50,8 @@ export async function systemDiskUsage(images: ImageStore, containers: ContainerE
 
 async function measureImages(images: ImageStore, containers: readonly StoredContainer[]): Promise<Usage> {
   const counts = countBy(containers.map((container) => container.imageId));
-  const [metadata, total] = await Promise.all([images.listMetadata({ sharedSize: true }), images.layersSize()]);
+  const metadata = await images.listMetadata({ sharedSize: true });
+  const total = metadata.layersSize;
   const items = mergePlatforms(metadata.summaries.map((image) => ({ ...image, Containers: counts.get(image.Id) ?? 0 })), metadata);
   const active = items.filter((image) => image.Containers > 0);
   // A layer that several images share stays when one of them is removed.
@@ -66,11 +68,16 @@ async function measureContainers(containers: ContainerEngine): Promise<Usage> {
 }
 
 async function measureVolumes(containers: ContainerEngine, stored: readonly StoredContainer[]): Promise<Usage> {
-  const counts = countBy(stored.flatMap((container) => container.mounts.flatMap((mount) => mount.type === 'volume' ? [mount.name] : [])));
+  const counts = new Map<string, number>();
+  for (const { mounts } of stored) {
+    const names = new Set<string>();
+    for (const mount of mounts) {if (mount.type === 'volume') {names.add(mount.name);}}
+    for (const name of names) {counts.set(name, (counts.get(name) ?? 0) + 1);}
+  }
   const volumes = (await containers.listVolumes()).Volumes as readonly Item[] | null ?? [];
   const items = await Promise.all(volumes.map(async (volume) => ({ ...volume, UsageData: {
     // The size -1 means that it is not known.
-    Size: typeof volume.Mountpoint === 'string' ? await directorySize(volume.Mountpoint) : -1,
+    Size: (!volume.Driver || volume.Driver === 'local') && typeof volume.Mountpoint === 'string' ? await directorySize(volume.Mountpoint) : -1,
     RefCount: counts.get(String(volume.Name)) ?? 0,
   } })));
   const size = (list: typeof items): number => list.reduce((sum, { UsageData }) => sum + Math.max(UsageData.Size, 0), 0);

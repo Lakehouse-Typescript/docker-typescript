@@ -124,6 +124,34 @@ test('Disk usage counts shared layers once and suits the version of the client',
   await assert.rejects(usage('1.57', 'type=image&type=other'), { statusCode: 400, message: 'unknown object type: other' });
 });
 
+test('Image listings and disk usage measure the same snapshot as their records', async (t) => {
+  const { store, layer, save } = await fixture(t);
+  const first = await save('amd64', [await layer(Buffer.alloc(42_000))], ['snapshot:first']);
+  const records = await store.list();
+  let reads = 0;
+  store.storedImages = async () => ++reads === 1 ? records : [];
+  const metadata = await store.listMetadata({ sharedSize: true, includeManifests: true });
+  assert.deepEqual(metadata.summaries.map(({ Id }) => Id), [first.id]);
+  assert.deepEqual(metadata.records.map(({ id }) => id), [first.id]);
+  assert.equal(reads, 1);
+  reads = 0;
+  const usage = await systemDiskUsage(store, { containers: { list: async () => [] } }, new URLSearchParams('type=image'), '1.57');
+  assert.equal(usage.LayersSize, 42_000);
+  assert.equal(usage.Images[0].Size, 42_000);
+  assert.equal(reads, 1);
+});
+
+test('Volume usage counts distinct containers and reports external driver sizes as unknown', async (t) => {
+  const { store } = await fixture(t);
+  const mount = { type: 'volume', name: 'shared' };
+  const containers = {
+    containers: { list: async () => [{ mounts: [mount, mount] }, { mounts: [mount] }, { hidden: true, mounts: [mount] }] },
+    listVolumes: async () => ({ Volumes: [{ Name: 'shared', Driver: 'external', Mountpoint: store.dataRoot }] }),
+  };
+  const usage = await systemDiskUsage(store, containers, new URLSearchParams('type=volume'), '1.57');
+  assert.deepEqual(usage.Volumes[0].UsageData, { RefCount: 2, Size: -1 });
+});
+
 test('Image answers have the fields of each API version', () => {
   const image = { Id: 'id', Size: 5, Containers: 2, Descriptor: {}, Author: '', GraphDriver: {}, Parent: '' };
   const fields = (answer, versions) => versions.map((version) => Object.keys(answer(image, version)).filter((key) => !['Id', 'Size'].includes(key)).sort());
