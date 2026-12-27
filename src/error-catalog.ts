@@ -1,3 +1,5 @@
+import { DockerApiError } from './error-definitions.js';
+
 export {
   BuildCommandError,
   DockerfileError,
@@ -16,3 +18,17 @@ export {
   ProvenanceError,
   SourcePolicyError,
 } from './error-definitions.js';
+
+/** Match DockerApiError and optionally narrow its HTTP status. */
+export function isDockerApiError<Code extends DockerApiError['statusCode']>(
+  error: unknown, statusCode: Code, ...others: Code[]
+): error is DockerApiError & { readonly statusCode: Code };
+export function isDockerApiError(
+  error: unknown, ...statuses: DockerApiError['statusCode'][]
+): error is DockerApiError;
+export function isDockerApiError(
+  error: unknown, ...statuses: DockerApiError['statusCode'][]
+): error is DockerApiError {
+  return error instanceof DockerApiError &&
+    (statuses.length === 0 || statuses.includes(error.statusCode));
+}
