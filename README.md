@@ -79,6 +79,17 @@ npm test
 See [local development](docs/development.md) for rootless networking, Compose,
 and native snapshot integration checks.
 
+### Recover a local log
+
+The recovery fixtures reopen a log with a torn final frame. They verify the
+complete prefix and distinguish a partial tail from damage between two
+complete records.
+
+```sh
+npm run build
+node --test test/log-recovery.test.mjs
+```
+
 ## License
 
 Apache License 2.0. See [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES).

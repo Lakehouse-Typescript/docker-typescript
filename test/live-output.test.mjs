@@ -228,3 +228,14 @@ test('Attach continues the log of a container from an old version without repeat
     assert.equal(text, expected);
   }
 });
+
+test('Command output preserves a leading U+FEFF on each stream across chunks', async () => {
+  const containers = { async* output() {
+    yield { stream: 1, data: Buffer.from([0xef]) };
+    yield { stream: 2, data: Buffer.from('\ufefferr') };
+    yield { stream: 1, data: Buffer.from([0xbb, 0xbf, 0x61]) };
+  } };
+  assert.deepEqual(await Array.fromAsync(commandOutput(containers, 'id', new AbortController().signal)), [
+    { stream: 2, text: '\ufefferr' }, { stream: 1, text: '\ufeffa' },
+  ]);
+});
