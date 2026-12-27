@@ -1,4 +1,4 @@
-import { RE2 } from 're2-wasm';
+import { RE2JS, RE2JSSyntaxException } from 're2js';
 import { ImageEngineError } from '../images/errors.js';
 
 type Filters = Readonly<Record<string, readonly string[]>>;
@@ -9,15 +9,23 @@ export function assertSupportedFilters(filters: Readonly<Record<string, unknown>
   if (unknown !== undefined) {throw new ImageEngineError(400, "invalid filter '" + unknown + "'");}
 }
 
-/** Matches exact values or unanchored RE2 expressions, as Docker does for name and ID filters. */
+/** Compile each expression once for all the names in a request. */
+export function nameMatcher(patterns: readonly string[]): (candidate: string) => boolean {
+  const exact = new Set(patterns);
+  const literals: string[] = [];
+  const expressions: RE2JS[] = [];
+  for (const pattern of exact) {
+    if (!/[.*+?^${}()|[\]\\]/.test(pattern)) {literals.push(pattern); continue;}
+    // An invalid expression can still match a name literally.
+    try {expressions.push(RE2JS.compile(pattern));}
+    catch (error) {if (!(error instanceof RE2JSSyntaxException)) {throw error;}}
+  }
+  return (candidate) => exact.has(candidate) || literals.some((literal) => candidate.includes(literal))
+    || expressions.some((expression) => expression.test(candidate));
+}
+
 export function matchesNamePattern(candidates: readonly string[], patterns: readonly string[]): boolean {
-  return patterns.some((pattern) => {
-    if (candidates.includes(pattern)) {return true;}
-    let expression: RE2;
-    try {expression = new RE2(pattern, 'u');}
-    catch {return false;}
-    return candidates.some((candidate) => expression.test(candidate));
-  });
+  return candidates.some(nameMatcher(patterns));
 }
 
 export function filterValues(value: unknown): readonly string[] | undefined {

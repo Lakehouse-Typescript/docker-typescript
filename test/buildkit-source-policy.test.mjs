@@ -67,3 +67,12 @@ test('BuildKit solve carries source policies on the control wire', () => {
   assert.equal(value.sourcePolicy.rules[0].updates.attrs['http.checksum'], 'sha256:abc');
   assert.equal(value.sourcePolicySession, 'session');
 });
+
+test('Source policy replacements expand numbered and optional named groups across matches', () => {
+  const replace = (pattern, identifier, input) => applySourcePolicy({ rules: [
+    { action: 2, selector: { identifier: pattern, matchType: 2 }, updates: { identifier } },
+  ] }, source(input)).identifier;
+  assert.equal(replace('old([0-9])(?P<suffix>x)?', 'v$1-${suffix}-$$-$9', 'old1x/old2'), 'v1-x-$-/v2--$-');
+  assert.equal(replace('^old:(.*)$', 'new:${1}-$0', 'old:demo'), 'new:demo-old:demo');
+  assert.equal(replace('(?i)old', 'new', 'a/OLD/b/old/c'), 'a/new/b/new/c');
+});

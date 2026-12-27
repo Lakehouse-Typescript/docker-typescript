@@ -1,4 +1,4 @@
-import { RE2 } from 're2-wasm';
+import { RE2JS } from 're2js';
 import { parseImageReference } from '../images/reference.js';
 import { SourcePolicyError } from '../error-definitions.js';
 
@@ -25,23 +25,33 @@ export { SourcePolicyError } from '../error-definitions.js';
 
 function invalid(message: string): never {throw new SourcePolicyError(3, 'Invalid source policy: ' + message);}
 
-function expression(pattern: string, wildcard: boolean, global = false): RE2 {
+function expression(pattern: string, wildcard: boolean): RE2JS {
   if (wildcard) {
     if (pattern.includes('**')) {return invalid('invalid wildcard **');}
     pattern = '^' + pattern.split('*').map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('(.*)') + '$';
   }
-  try {return new RE2(pattern, global ? 'gu' : 'u');}
+  try {return RE2JS.compile(pattern);}
   catch {return invalid('invalid regular expression ' + JSON.stringify(pattern));}
 }
 
 // Go's regexp expansion accepts $1, ${name}, and $$.
-function expand(format: string, match: readonly (string | undefined)[] & { groups?: Record<string, string> }): string {
-  if (!match) {return format;}
-  return format.replace(/\$\$|\$\{([a-zA-Z0-9_]+)\}|\$([a-zA-Z0-9_]+)/g, (token: string, braced: string | undefined, plain: string | undefined) => {
-    if (token === '$$') {return '$';}
-    const key = braced ?? plain ?? '';
-    return /^\d+$/.test(key) && String(Number(key)) === key ? match[Number(key)] ?? '' : match.groups?.[key] ?? '';
-  });
+function convert(input: string, regex: RE2JS, format: string): string {
+  const match = regex.matcher(input);
+  const names = regex.namedGroups();
+  let output = '', end = 0;
+  while (match.find()) {
+    // Go skips an empty match immediately after the previous match.
+    if (match.start() === match.end() && match.start() === end && end > 0) {continue;}
+    output += input.slice(end, match.start());
+    output += format.replace(/\$\$|\$\{([a-zA-Z0-9_]+)\}|\$([a-zA-Z0-9_]+)/g, (token: string, braced?: string, plain?: string) => {
+      if (token === '$$') {return '$';}
+      const key = braced ?? plain ?? '';
+      const group = /^(?:0|[1-9]\d*)$/.test(key) ? Number(key) : Object.hasOwn(names, key) ? names[key] : undefined;
+      return group !== undefined && group <= match.groupCount() ? match.group(group) ?? '' : '';
+    });
+    end = match.end();
+  }
+  return output + input.slice(end);
 }
 
 function matches(selector: NonNullable<NonNullable<SourcePolicy['rules']>[number]['selector']>, source: BuildSource): boolean {
@@ -101,16 +111,7 @@ function applySingleSourcePolicy(policy: SourcePolicy | undefined, input: BuildS
           if ((selector.matchType ?? 0) !== 1) {
             const type = selector.matchType ?? 0;
             if (type !== 0 && type !== 2) {return invalid('unknown match type');}
-            if (type === 2) {
-              destination = expression(pattern, false, true).replace(source.identifier, (...args: unknown[]) => {
-                const captures = args.slice(0, -3) as Array<string | undefined> & { groups?: Record<string, string> };
-                captures.groups = args.at(-1) as Record<string, string>;
-                return expand(format, captures);
-              });
-            } else {
-              const match = expression(pattern, true).exec(source.identifier);
-              destination = match ? expand(format, match) : source.identifier;
-            }
+            destination = convert(source.identifier, expression(pattern, type === 0), format);
           }
           if (destination && destination !== source.identifier) {source.identifier = destination; changed = true;}
           for (const [key, value] of Object.entries(update.attrs ?? {})) {

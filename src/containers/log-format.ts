@@ -2,7 +2,7 @@ import { isUtf8 } from 'node:buffer';
 import { hostname } from 'node:os';
 import { dirname, join } from 'node:path';
 import { createEngine } from '@promptctl/go-template-js';
-import { RE2 } from 're2-wasm';
+import { RE2JS } from 're2js';
 import { ImageEngineError } from '../images/errors.js';
 import { type LogConfig } from './log-config.js';
 import { type LogPaths } from './log-storage.js';
@@ -29,7 +29,7 @@ export function logAttributes(options: Readonly<Record<string, string>>, contain
   }
   const add = (values: Record<string, unknown>, list: string | undefined, pattern: string | undefined): void => {
     const names = new Set(list ? list.split(',') : []);
-    const regex = pattern ? new RE2(pattern, 'u') : undefined;
+    const regex = pattern ? RE2JS.compile(pattern) : undefined;
     for (const [key, value] of Object.entries(values)) {
       if (typeof value === 'string' && (names.has(key) || regex?.test(key))) {attributes[key] = value;}
     }

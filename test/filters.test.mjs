@@ -33,3 +33,14 @@ test('image and health event filters include related container events', () => {
   assert.equal(eventMatches(event, { image: ['example/web'], event: ['health_status'] }), true);
   assert.equal(eventMatches(event, { image: ['example/other'] }), false);
 });
+
+test('A name matcher handles repeated literal, invalid and RE2 patterns in one request', async () => {
+  const { nameMatcher } = await import('../dist/engine/filters.js');
+  const matches = nameMatcher(['queue', '[', '(?i)^/worker-[[:digit:]]+$', 'queue']);
+  for (let i = 0; i < 100; i++) {
+    assert.equal(matches('/WORKER-' + i), true);
+    assert.equal(matches('some-queue-' + i), true);
+    assert.equal(matches('['), true);
+    assert.equal(matches('/worker-x['), false);
+  }
+});

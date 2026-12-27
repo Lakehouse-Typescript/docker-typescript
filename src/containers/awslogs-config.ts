@@ -1,4 +1,4 @@
-import { RE2 } from 're2-wasm';
+import { RE2JS } from 're2js';
 import { ImageEngineError } from '../images/errors.js';
 
 const strftime: Record<string, string> = {
@@ -12,7 +12,7 @@ const strftime: Record<string, string> = {
 
 export type AwsConfig = Readonly<{
   group: string; stream?: string; region?: string; endpoint?: string; credentialsEndpoint?: string;
-  createGroup: boolean; createStream: boolean; interval: number; maxBuffered: number; pattern?: RE2;
+  createGroup: boolean; createStream: boolean; interval: number; maxBuffered: number; pattern?: RE2JS;
   service?: string; environment?: string; attributes?: Record<string, string>; emf: boolean;
 }>;
 
@@ -71,9 +71,9 @@ export function parseAwsLogsConfig(options: Readonly<Record<string, string>>): A
   if (date !== undefined && rawPattern !== undefined || format && (format !== 'json/emf' || date !== undefined || rawPattern !== undefined)) {
     throw new ImageEngineError(400, 'Incompatible awslogs format options');
   }
-  let pattern: RE2 | undefined;
+  let pattern: RE2JS | undefined;
   const expression = date ? date.replace(/%(.)/g, (_, key: string) => strftime[key] ?? '') : rawPattern;
-  if (expression) {try {pattern = new RE2(expression, 'u');} catch {throw new ImageEngineError(400, 'Invalid awslogs multiline pattern');}}
+  if (expression) {try {pattern = RE2JS.compile(expression);} catch {throw new ImageEngineError(400, 'Invalid awslogs multiline pattern');}}
   const service = options['awslogs-entity-service-name'], environment = options['awslogs-entity-environment'];
   const attributes = parseAttributes(options['awslogs-entity-attributes'] ?? '');
   if ((service || environment || attributes) && (!service || !environment)) {

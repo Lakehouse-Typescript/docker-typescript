@@ -1,5 +1,5 @@
 import { ImageEngineError } from '../images/errors.js';
-import { RE2 } from 're2-wasm';
+import { RE2JS } from 're2js';
 import { parseGelfConfig } from './gelf.js';
 import { parseFluentConfig } from './fluentd.js';
 import { parseSplunkConfig } from './splunk.js';
@@ -109,7 +109,7 @@ export function parseLogConfig(value: unknown, allowPlugin = false): LogConfig {
     throw new ImageEngineError(400, 'compress cannot be true when max-file is less than 2 or max-size is not set');
   }
   for (const key of ['env-regex', 'labels-regex']) {
-    if (options[key]) {try {new RE2(options[key], 'u');} catch {throw new ImageEngineError(400, 'invalid ' + key);}}
+    if (options[key]) {try {RE2JS.compile(options[key]);} catch {throw new ImageEngineError(400, 'invalid ' + key);}}
   }
   return { type, driverName, storageType, options, maxSize, maxFiles, compress, mode, bufferSize };
 }
