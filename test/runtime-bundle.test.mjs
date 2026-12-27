@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -170,6 +172,31 @@ test('OCI bundle validation reports invalid namespaces, groups and resource opti
   assert.match(await sharedMemory(), /run\/shm$/);
   uid.mock.mockImplementation(() => 1000);
   assert.equal(await sharedMemory(), 'shm', 'an ordinary user cannot mount memory outside of the container');
+});
+
+test('Rootless bundles let runc choose the cgroup when systemd and an explicit parent are absent', async (t) => {
+  const { bundle, container } = await fixture(t);
+  const uid = t.mock.method(process, 'getuid', () => 1000);
+  const stat = fs.stat;
+  let systemd = false;
+  const check = t.mock.method(fs, 'stat', async (path, ...args) =>
+    path === '/run/systemd/system' ? { isDirectory: () => systemd } : stat(path, ...args));
+  syncBuiltinESMExports();
+  try {
+    assert.equal((await bundle()).linux.cgroupsPath, undefined);
+    const limited = await bundle({ CgroupParent: 'jobs', PidsLimit: 32 });
+    assert.equal(limited.linux.cgroupsPath, 'jobs/' + container.id);
+    assert.equal(limited.linux.resources.pids.limit, 32);
+    assert.equal((await bundle({ PidsLimit: 64 })).linux.resources.pids.limit, 64);
+    systemd = true;
+    assert.equal((await bundle()).linux.cgroupsPath, 'user.slice:docker:' + container.id);
+    systemd = false;
+    uid.mock.mockImplementation(() => 0);
+    assert.equal((await bundle()).linux.cgroupsPath, 'docker-typescript/' + container.id);
+  } finally {
+    check.mock.restore();
+    syncBuiltinESMExports();
+  }
 });
 
 test('OCI bundles create unprivileged mappings and reject root-only host namespaces', async (t) => {

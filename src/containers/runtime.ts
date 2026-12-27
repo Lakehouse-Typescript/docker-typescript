@@ -291,7 +291,7 @@ export class RuncRuntime {
       ],
       ...(seccomp ? { seccomp } : {}),
       resources: await buildLinuxResources(hostConfig, deviceConfig.permissions),
-      cgroupsPath,
+      ...(cgroupsPath ? { cgroupsPath } : {}),
       ...buildPathRestrictions(hostConfig),
       ...(deviceConfig.devices.length > 0 ? { devices: deviceConfig.devices } : {}),
       ...(deviceConfig.netDevices.length > 0 ? { netDevices: cdiNetDeviceMap(deviceConfig.netDevices) } : {}),
@@ -1214,7 +1214,9 @@ async function buildCgroupsPath(hostConfig: Record<string, unknown>, id: string)
     const defaultParent = isRootless() ? 'user.slice' : 'system.slice';
     return (parent || defaultParent) + ':docker:' + id;
   }
-  return parent ? join(parent, id) : 'docker-typescript/' + id;
+  if (parent) {return join(parent, id);}
+  // An explicit path requires cgroup delegation even for a container with no limits.
+  return isRootless() ? '' : 'docker-typescript/' + id;
 }
 
 function buildSysctls(hostConfig: Record<string, unknown>, network: ContainerNetwork): Readonly<Record<string, string>> {

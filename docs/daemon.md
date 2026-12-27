@@ -81,7 +81,9 @@ container exits. When slice creation is unavailable, the daemon continues
 tracking the live cgroup counter.
 
 Rootless system information reflects the controllers available to the daemon's
-cgroup. Container creation and resource updates report Docker-compatible
+cgroup. On systems using cgroupfs, a rootless daemon lets runc choose the
+default cgroup path. Set `--cgroup-parent` to select a delegated parent.
+Container creation and resource updates report Docker-compatible
 warnings when a requested memory limit or reservation is unavailable.
 Memory limits and reservations start at 6 MiB. A swap limit can be supplied
 with a memory limit when creating a container or independently during an update.
