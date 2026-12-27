@@ -172,6 +172,7 @@ const MULTIPLEXED_STREAM_TYPE = 'application/vnd.docker.multiplexed-stream';
 export class DockerClient {
   readonly apiVersion: string;
   readonly containers: DockerContainersClient;
+  readonly #request: Request;
   readonly #endpoint: Endpoint;
   readonly #tls: DockerClientTlsOptions | undefined;
   readonly #timeoutMs: number;
@@ -186,39 +187,21 @@ export class DockerClient {
       options.maxResponseBytes ?? 64 * 1024 * 1024,
       'maxResponseBytes',
     );
-    const request: Request = (method, path, body, requestOptions) =>
-      this.#request(method, path, body, requestOptions);
-    this.containers = new DockerContainersClient(request);
+    this.#request = this.#send.bind(this);
+    this.containers = new DockerContainersClient(this.#request);
   }
 
   version(): Promise<DockerVersion> {
-    return this.#requestJson<DockerVersion>('GET', '/version', undefined, {
-      versioned: false,
-    });
+    return requestJson(this.#request, 'GET', '/version',
+      (value) => isRecord(value) && typeof value.ApiVersion === 'string' && value.ApiVersion.trim().length > 0,
+      undefined, { versioned: false });
   }
 
   info(): Promise<DockerInfo> {
-    return this.#requestJson<DockerInfo>('GET', '/info');
+    return requestJson(this.#request, 'GET', '/info', isRecord);
   }
 
-  async #requestJson<T>(
-    method: string,
-    path: string,
-    body?: unknown,
-    options?: RequestSettings,
-  ): Promise<T> {
-    const bytes = await this.#request(method, path, body, options);
-    if (bytes.length === 0) return undefined as T;
-    try {
-      return JSON.parse(bytes.toString('utf8')) as T;
-    } catch (error) {
-      throw new Error(`Docker Engine returned invalid JSON for ${method} ${path}`, {
-        cause: error,
-      });
-    }
-  }
-
-  #request(
+  #send(
     method: string,
     path: string,
     body?: unknown,
@@ -250,21 +233,30 @@ export class DockerClient {
 
     return new Promise((resolve, reject) => {
       const handleResponse = (response: IncomingMessage): void => {
+        const statusCode = response.statusCode ?? 502;
+        const tooLarge = (): void => {
+          reject(new Error('Docker Engine response exceeds maxResponseBytes'));
+          response.destroy();
+        };
+        response.on('error', reject);
+        // A 304 can advertise the length of the representation without sending a body.
+        if (statusCode !== 304 && statusCode !== 204 && Number(response.headers['content-length']) > this.#maxResponseBytes) {
+          tooLarge();
+          return;
+        }
         const chunks: Buffer[] = [];
         let responseBytes = 0;
         response.on('data', (chunk: Buffer | string) => {
           const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
           responseBytes += bytes.byteLength;
           if (responseBytes > this.#maxResponseBytes) {
-            response.destroy(new Error('Docker Engine response exceeds maxResponseBytes'));
+            tooLarge();
             return;
           }
           chunks.push(bytes);
         });
-        response.on('error', reject);
         response.once('end', () => {
-          const content = Buffer.concat(chunks, responseBytes);
-          const statusCode = response.statusCode ?? 502;
+          const content = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, responseBytes);
           if ((statusCode >= 200 && statusCode < 300) ||
             (statusCode === 304 && options.allowNotModified === true)) {
             options.onContentType?.(response.headers['content-type']?.split(';')[0]?.trim().toLowerCase() ?? '');
@@ -316,7 +308,8 @@ export class DockerContainersClient {
     if (options.size !== undefined) query.set('size', String(options.size));
     if (options.filters !== undefined) query.set('filters', JSON.stringify(options.filters));
     const suffix = query.size === 0 ? '' : `?${query}`;
-    return await this.#requestJson('GET', `/containers/json${suffix}`) as readonly DockerContainerSummary[];
+    return requestJson(this.#request, 'GET', `/containers/json${suffix}`,
+      (value) => Array.isArray(value) && value.every(hasId));
   }
 
   async create(
@@ -325,30 +318,18 @@ export class DockerContainersClient {
   ): Promise<DockerContainer> {
     if (options.Image.trim().length === 0) throw new TypeError('Container Image must not be empty');
     const suffix = name === undefined ? '' : `?${new URLSearchParams({ name })}`;
-    const result = await this.#requestJson<{ readonly Id: string }>(
+    const result = await requestJson<{ readonly Id: string }>(this.#request,
       'POST',
       `/containers/create${suffix}`,
+      hasId,
       options,
     );
-    if (!result?.Id) throw new TypeError('Docker Engine did not return a container ID');
     return new DockerContainer(this.#request, result.Id);
   }
 
   get(id: string): DockerContainer {
     assertIdentifier(id, 'container ID');
     return new DockerContainer(this.#request, id);
-  }
-
-  async #requestJson<T>(method: string, path: string, body?: unknown): Promise<T> {
-    const bytes = await this.#request(method, path, body);
-    if (bytes.length === 0) return undefined as T;
-    try {
-      return JSON.parse(bytes.toString('utf8')) as T;
-    } catch (error) {
-      throw new Error(`Docker Engine returned invalid JSON for ${method} ${path}`, {
-        cause: error,
-      });
-    }
   }
 }
 
@@ -370,7 +351,7 @@ export class DockerContainer {
 
   inspect(options: Readonly<{ size?: boolean }> = {}): Promise<DockerContainerInspect> {
     const suffix = options.size === undefined ? '' : `?size=${String(options.size)}`;
-    return this.#requestJson('GET', `/containers/${encodeURIComponent(this.id)}/json${suffix}`);
+    return requestJson(this.#request, 'GET', `/containers/${encodeURIComponent(this.id)}/json${suffix}`, hasId);
   }
 
   /** Returns the selected log output in the order in which the container wrote it. */
@@ -399,9 +380,10 @@ export class DockerContainer {
     condition: 'not-running' | 'next-exit' | 'removed' = 'not-running',
     options: DockerLongRequestOptions = {},
   ): Promise<DockerContainerWaitResponse> {
-    return this.#requestJson(
+    return requestJson(this.#request,
       'POST',
       `/containers/${encodeURIComponent(this.id)}/wait?${new URLSearchParams({ condition })}`,
+      (value) => isRecord(value) && Number.isSafeInteger(value.StatusCode),
       undefined,
       { extraIdleMs: 'unlimited', signal: options.signal },
     );
@@ -440,25 +422,13 @@ export class DockerContainer {
 
   async exec(options: DockerContainerExecOptions): Promise<DockerExec> {
     if (!options.Cmd[0]) throw new TypeError('Container exec Cmd must start with a command');
-    const result = await this.#requestJson<{ readonly Id: string }>(
+    const result = await requestJson<{ readonly Id: string }>(this.#request,
       'POST',
       `/containers/${encodeURIComponent(this.id)}/exec`,
+      hasId,
       { AttachStdout: true, AttachStderr: true, ...options },
     );
-    if (!result?.Id) throw new TypeError('Docker Engine did not return an exec ID');
     return new DockerExec(this.#request, result.Id, options.Tty === true);
-  }
-
-  async #requestJson<T>(method: string, path: string, body?: unknown, options?: RequestSettings): Promise<T> {
-    const bytes = await this.#request(method, path, body, options);
-    if (bytes.length === 0) return undefined as T;
-    try {
-      return JSON.parse(bytes.toString('utf8')) as T;
-    } catch (error) {
-      throw new Error(`Docker Engine returned invalid JSON for ${method} ${path}`, {
-        cause: error,
-      });
-    }
   }
 }
 
@@ -486,15 +456,34 @@ export class DockerExec {
   /** Runs once and inspects the exit status. TTY output is combined in stdout. */
   async run(options: DockerLongRequestOptions = {}): Promise<DockerExecOutput & { exitCode: number | null }> {
     const output = await this.start(options);
-    const inspection = await this.inspect();
+    const inspection = await this.inspect(options);
     const streams = Buffer.isBuffer(output) ? { stdout: output, stderr: Buffer.alloc(0) } : output;
     return { ...streams, exitCode: inspection.Running ? null : inspection.ExitCode ?? null };
   }
 
-  async inspect(): Promise<DockerExecInspection> {
-    const bytes = await this.#request('GET', `/exec/${encodeURIComponent(this.id)}/json`);
-    return parseJson(bytes) as DockerExecInspection;
+  inspect(options: DockerLongRequestOptions = {}): Promise<DockerExecInspection> {
+    return requestJson(this.#request, 'GET', `/exec/${encodeURIComponent(this.id)}/json`,
+      (value) => isRecord(value) && typeof value.ID === 'string' && value.ID.trim().length > 0
+        && (value.Running === undefined || typeof value.Running === 'boolean')
+        && (value.ExitCode == null || Number.isSafeInteger(value.ExitCode)), undefined, { signal: options.signal });
   }
+}
+
+function hasId(value: unknown): boolean {
+  return isRecord(value) && typeof value.Id === 'string' && value.Id.trim().length > 0;
+}
+
+async function requestJson<T>(request: Request, method: string, path: string,
+  valid: (value: unknown) => boolean, body?: unknown, options?: RequestSettings): Promise<T> {
+  const bytes = await request(method, path, body, options);
+  let value: unknown;
+  try {
+    value = JSON.parse(bytes.toString('utf8')) as unknown;
+  } catch (cause) {
+    throw new Error(`Docker Engine returned invalid JSON for ${method} ${path}`, { cause });
+  }
+  if (!valid(value)) throw new TypeError(`Docker Engine returned an invalid response for ${method} ${path}`);
+  return value as T;
 }
 
 function parseEndpoint(host: string, tls: boolean): Endpoint {
@@ -531,13 +520,15 @@ function decodeMultiplexedStream(bytes: Buffer, mode: 'combined' | 'separate' = 
   while (offset < bytes.length) {
     if (bytes.length - offset < 8) throw new TypeError('Docker stream has a truncated frame header');
     const stream = bytes[offset]!;
-    if ((stream !== 1 && stream !== 2) || bytes[offset + 1] !== 0 ||
+    if (stream > 3 || bytes[offset + 1] !== 0 ||
       bytes[offset + 2] !== 0 || bytes[offset + 3] !== 0) {
       throw new TypeError('Docker stream has an invalid frame header');
     }
     const start = offset + 8;
     const end = start + bytes.readUInt32BE(offset + 4);
     if (end > bytes.length) throw new TypeError('Docker stream has a truncated frame payload');
+    // Docker routes legacy stdin frames to stdout. Stream 3 carries an error from the daemon.
+    if (stream === 3) throw new Error(start === end ? 'Docker stream error' : 'Docker stream error: ' + bytes.toString('utf8', start, end));
     if (mode === 'separate' && stream === 2) stderrLength += end - start;
     else stdoutLength += end - start;
     offset = end;

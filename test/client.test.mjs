@@ -262,11 +262,104 @@ test('exec rejects malformed frames after valid output', async () => {
   const { DockerExec } = await import('docker-typescript/client');
   for (const [tail, error] of [
     [Buffer.alloc(7), /truncated frame header/],
-    [frame(3, ''), /invalid frame header/],
+    [frame(4, ''), /invalid frame header/],
     [Buffer.from([1, 1, 0, 0, 0, 0, 0, 0]), /invalid frame header/],
     [frame(2, 'abc').subarray(0, 10), /truncated frame payload/],
   ]) {
     const exec = new DockerExec(async () => Buffer.concat([frame(1, 'valid'), tail]), 'test', false);
     await assert.rejects(exec.start(), error);
   }
+});
+
+test('Docker streams route legacy stdin to stdout and report daemon errors with their payload', async () => {
+  const { DockerContainer, DockerExec } = await import('docker-typescript/client');
+  let body = Buffer.concat([frame(1, 'a'), frame(2, 'b'), frame(0, 'c')]);
+  const request = async (_method, _path, _body, options) => {
+    options.onContentType?.('application/vnd.docker.multiplexed-stream');
+    return body;
+  };
+  const logs = new DockerContainer(request, 'test');
+  const exec = new DockerExec(request, 'test', false);
+  assert.deepEqual(await logs.logs(), Buffer.from('abc'));
+  assert.deepEqual(await exec.start(), { stdout: Buffer.from('ac'), stderr: Buffer.from('b') });
+  body = Buffer.concat([body, frame(3, 'failed to start process'), frame(1, 'ignored')]);
+  await assert.rejects(logs.logs(), /failed to start process/);
+  await assert.rejects(exec.start(), /failed to start process/);
+  assert.deepEqual(await new DockerExec(request, 'test', true).start(), body);
+  body = frame(3, 'truncated').subarray(0, 10);
+  await assert.rejects(exec.start(), /truncated frame payload/);
+});
+
+test('Docker client rejects invalid success responses at the endpoint that returned them', async (t) => {
+  const { DockerExec } = await import('docker-typescript/client');
+  let reply = '';
+  const server = createServer((_request, response) => response.end(reply));
+  const { port } = await listen(server);
+  t.after(() => close(server));
+  const docker = new DockerClient({ host: 'http://127.0.0.1:' + port });
+  const container = docker.containers.get('sample');
+  for (const [read, path] of [
+    [() => docker.version(), 'GET /version'],
+    [() => docker.info(), 'GET /info'],
+    [() => docker.containers.list(), 'GET /containers/json'],
+    [() => docker.containers.create({ Image: 'example' }), 'POST /containers/create'],
+    [() => container.exec({ Cmd: ['pwd'] }), 'POST /containers/sample/exec'],
+    [() => container.inspect(), 'GET /containers/sample/json'],
+    [() => container.wait(), 'POST /containers/sample/wait'],
+  ]) {
+    for (reply of ['', '{invalid', 'null', 'true']) {
+      await assert.rejects(read(), (error) => error.message.includes(path), path + ' returned ' + reply);
+    }
+  }
+  reply = '[{"Id":"valid"},null]';
+  await assert.rejects(docker.containers.list(), /GET \/containers\/json/);
+  reply = '{"Id":" ","ApiVersion":""}';
+  await assert.rejects(docker.version(), /GET \/version/);
+  await assert.rejects(docker.containers.create({ Image: 'example' }), /POST \/containers\/create/);
+  await assert.rejects(container.exec({ Cmd: ['pwd'] }), /POST \/containers\/sample\/exec/);
+  reply = '{"StatusCode":"0"}';
+  await assert.rejects(container.wait(), /POST \/containers\/sample\/wait/);
+  const exec = new DockerExec(async (method) => method === 'POST' ? Buffer.from('output') : Buffer.from(reply), 'cmd', true);
+  for (reply of ['', '{', 'null', '{}', '{"ID":""}', '{"ID":"cmd","ExitCode":"0"}', '{"ID":"cmd","Running":1}']) {
+    await assert.rejects(exec.inspect(), /GET \/exec\/cmd\/json/);
+    await assert.rejects(exec.run(), /GET \/exec\/cmd\/json/);
+  }
+  reply = '{"ID":"cmd","Running":false}';
+  assert.equal((await exec.run()).exitCode, null);
+});
+
+test('exec.run keeps cancellation active while reading the exit status', async (t) => {
+  const controller = new AbortController();
+  const server = createServer((request, response) => {
+    if (request.url.endsWith('/exec')) return sendJson(response, 201, { Id: 'cmd' });
+    if (request.url.endsWith('/start')) return response.end(frame(1, 'done'));
+    controller.abort();
+    response.end('{"ID":"cmd","ExitCode":0}');
+  });
+  const { port } = await listen(server);
+  t.after(() => close(server));
+  const client = new DockerClient({ host: 'http://127.0.0.1:' + port });
+  const exec = await client.containers.get('container').exec({ Cmd: ['echo'] });
+  await assert.rejects(exec.run({ signal: controller.signal }), { name: 'AbortError' });
+});
+
+test('Docker client enforces the body limit for declared and chunked responses', async (t) => {
+  const server = createServer((request, response) => {
+    if (request.url === '/version') {
+      response.writeHead(200, { 'content-length': '90' });
+      response.flushHeaders();
+    } else if (request.url.endsWith('/info')) {
+      response.write('1234');
+      response.end('5');
+    } else {
+      response.write('ab');
+      response.end('cd');
+    }
+  });
+  const { port } = await listen(server);
+  t.after(() => { server.closeAllConnections(); return close(server); });
+  const docker = new DockerClient({ host: 'http://127.0.0.1:' + port, maxResponseBytes: 4, timeoutMs: 2000 });
+  await assert.rejects(docker.version(), /exceeds maxResponseBytes/);
+  await assert.rejects(docker.info(), /exceeds maxResponseBytes/);
+  assert.equal((await docker.containers.get('x').logs()).toString(), 'abcd');
 });
