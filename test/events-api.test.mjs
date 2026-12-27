@@ -6,6 +6,7 @@ import { request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { setImmediate as nextTurn } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { defaultEngineConfig } from '../dist/daemon/config.js';
 import { createEngineRequestHandler } from '../dist/daemon/routes.js';
@@ -145,4 +146,120 @@ test('Event replay releases backpressure and close listeners after each write', 
   assert.equal(response.listenerCount('close'), 0);
   assert.equal(response.listenerCount('drain'), 0);
   assert.equal(events.listenerCount, 0);
+});
+
+class EventResponse extends EventEmitter {
+  destroyed = false;
+  writableEnded = false;
+  blocked = false;
+  ids = [];
+  setHeader() {}
+  flushHeaders() {this.headersSent = true;}
+  write(chunk) {
+    this.ids.push(JSON.parse(chunk).Actor.ID);
+    return !this.blocked;
+  }
+  end() {this.writableEnded = true; this.emit('finish');}
+  destroy() {this.destroyed = true; this.emit('close');}
+}
+
+function openEvents(events, url = '/events', response = new EventResponse()) {
+  const handler = createEngineRequestHandler({}, {}, {}, { events }, {}, {}, {}, {}, {});
+  handler({ method: 'GET', url }, response);
+  return response;
+}
+
+test('Closing during a blocked live event write releases the subscription', async () => {
+  const events = new EngineEventBus();
+  const response = openEvents(events);
+  response.blocked = true;
+  events.emit('volume', 'create', 'first');
+  await nextTurn();
+  assert.deepEqual(response.ids, ['first']);
+  response.destroy();
+  await nextTurn();
+  assert.equal(events.listenerCount, 0);
+  assert.equal(response.listenerCount('close'), 0);
+  assert.equal(response.listenerCount('drain'), 0);
+  assert.equal(response.listenerCount('error'), 0);
+});
+
+test('Only the stalled event reader disconnects when its live backlog exceeds 1 MiB', async () => {
+  const events = new EngineEventBus();
+  const stalled = openEvents(events);
+  const healthy = openEvents(events);
+  stalled.blocked = true;
+  const ids = Array.from({ length: 1025 }, (_, i) => String(i));
+  const attributes = { label: 'a'.repeat(1024) };
+  for (const id of ids.slice(0, 768)) {events.emit('volume', 'create', id, attributes);}
+  await nextTurn();
+  assert.equal(stalled.destroyed, false);
+  for (const id of ids.slice(768)) {events.emit('volume', 'create', id, attributes);}
+  await nextTurn();
+  assert.equal(stalled.destroyed, true);
+  assert.deepEqual(stalled.ids, ['0']);
+  assert.equal(events.listenerCount, 1);
+  assert.equal(healthy.destroyed, false);
+  assert.deepEqual(healthy.ids, ids);
+  assert.deepEqual(events.since(0).map((event) => event.Actor.ID), ids.slice(-512));
+  healthy.destroy();
+});
+
+test('A stalled event reader counts only matching live bytes and recovers its budget after drain', async () => {
+  const events = new EngineEventBus();
+  const filters = encodeURIComponent(JSON.stringify({ type: ['volume'] }));
+  const response = openEvents(events, '/events?filters=' + filters);
+  const attributes = { label: '🐳'.repeat(150_000) };
+  response.blocked = true;
+  events.emit('volume', 'create', 'first');
+  await nextTurn();
+  events.emit('volume', 'create', 'second', attributes);
+  events.emit('container', 'create', 'filtered', attributes);
+  events.emit('volume', 'create', 'internal', attributes, true);
+  assert.equal(response.destroyed, false);
+  assert.deepEqual(response.ids, ['first']);
+  response.emit('drain');
+  await nextTurn();
+  assert.deepEqual(response.ids, ['first', 'second']);
+  events.emit('volume', 'create', 'third', attributes);
+  assert.equal(response.destroyed, false);
+  events.emit('volume', 'create', 'fourth', attributes);
+  await nextTurn();
+  assert.equal(response.destroyed, true);
+  assert.equal(events.listenerCount, 0);
+});
+
+test('A blocked replay finishes in order with live events received before the deadline', (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_800_000_000_000 });
+  const events = new EngineEventBus();
+  events.emit('volume', 'create', 'old-1');
+  events.emit('volume', 'create', 'old-2');
+  const response = new EventResponse();
+  response.blocked = true;
+  openEvents(events, '/events?since=0&until=' + (Date.now() + 1000), response);
+  events.emit('volume', 'create', 'live-1');
+  events.emit('volume', 'create', 'live-2');
+  assert.deepEqual(response.ids, ['old-1']);
+  t.mock.timers.tick(1000);
+  assert.equal(events.listenerCount, 0);
+  assert.equal(response.writableEnded, false);
+  events.emit('volume', 'create', 'late');
+  response.blocked = false;
+  response.emit('drain');
+  assert.deepEqual(response.ids, ['old-1', 'old-2', 'live-1', 'live-2']);
+  assert.equal(response.writableEnded, true);
+  assert.equal(response.listenerCount('drain'), 0);
+});
+
+test('A failed event writer cannot interrupt a publisher or another reader', async () => {
+  const events = new EngineEventBus();
+  const failed = openEvents(events);
+  const healthy = openEvents(events);
+  failed.write = () => {throw new Error('writer failed');};
+  events.emit('volume', 'create', 'first');
+  await nextTurn();
+  assert.equal(failed.destroyed, true);
+  assert.equal(events.listenerCount, 1);
+  assert.deepEqual(healthy.ids, ['first']);
+  healthy.destroy();
 });

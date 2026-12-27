@@ -4,6 +4,7 @@ On this page
 
 - [Requirements](#requirements)
 - [Start the daemon](#start-the-daemon)
+- [Read daemon events](#read-daemon-events)
 - [Run without root](#run-without-root)
 - [Networks and ports](#networks-and-ports)
 - [Swarm](#swarm)
@@ -89,6 +90,17 @@ Memory limits and reservations start at 6 MiB. A swap limit can be supplied
 with a memory limit when creating a container or independently during an update.
 For a new container, the default combined memory and swap limit is twice the
 memory limit when swap controls are available.
+
+## Read daemon events
+
+Use `docker events` or `GET /events` to watch the daemon. If a connection
+stops accepting writes, the daemon queues up to 1 MiB of matching live events
+for that reader. A larger backlog closes that stream, including during a burst.
+
+Reconnect with `since` set to the last timestamp you received. The daemon
+keeps the latest 512 public events in memory across all event types. Replay
+includes the starting timestamp, so allow for duplicates. If you fall behind
+that history or the daemon restarts, check current resource state again.
 
 ## Container security defaults
 

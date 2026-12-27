@@ -625,7 +625,7 @@ async function handleRequest(
   }
 
   if (request.method === 'GET' && path === '/events') {
-    await streamEvents(request, response, containers.events, requestUrl.searchParams, apiVersion ?? ENGINE_API_VERSION);
+    await streamEvents(response, containers.events, requestUrl.searchParams, apiVersion ?? ENGINE_API_VERSION);
     return;
   }
 
@@ -1259,8 +1259,9 @@ async function handleRequest(
   sendJson(response, 404, { message: 'page not found' });
 }
 
+const MAX_PENDING_EVENT_BYTES = 1024 * 1024;
+
 async function streamEvents(
-  request: IncomingMessage,
   response: ServerResponse,
   events: ContainerEngine['events'],
   query: URLSearchParams,
@@ -1272,58 +1273,94 @@ async function streamEvents(
     throw new RequestApiError(400, '`since` time (' + Math.floor(since / 1e9) + ') cannot be after `until` time (' + Math.floor(until / 1e9) + ')');
   }
   const filters = decodeEventFilters(query.get('filters'));
-  const queue: EngineEvent[] = [];
-  let wake: (() => void) | undefined;
+  const includeRestarting = compareApiVersions(apiVersion, '1.57') >= 0;
   const history = since === undefined ? [] : events.since(since)
     .filter((event) => until === undefined || event.timeNano <= until)
-    .map((event) => eventForApiVersion(event, apiVersion))
+    .map((event) => eventForApiVersion(event, includeRestarting))
     .filter((event) => eventMatches(event, filters));
-  const unsubscribe = events.subscribe((rawEvent) => {
-    if (rawEvent.internal) {return;}
-    const event = eventForApiVersion(rawEvent, apiVersion);
-    if ((since === undefined || event.timeNano >= since) && (until === undefined || event.timeNano <= until) && eventMatches(event, filters)) {
-      queue.push(event);
-      wake?.();
-      wake = undefined;
-    }
-  });
   response.statusCode = 200;
   response.setHeader('Content-Type', 'application/jsonl');
   response.setHeader('Cache-Control', 'no-cache');
   response.flushHeaders();
-  const onClose = (): void => {wake?.();};
-  response.once('close', onClose);
-  try {
-    for (const event of history) {await writeEvent(response, event);}
-    while (!response.destroyed) {
-      while (queue.length > 0 && !response.destroyed) {
-        const event = queue.shift()!;
-        await writeEvent(response, event);
+  if (response.destroyed) {return;}
+
+  await new Promise<void>((resolve, reject) => {
+    const pending: string[] = [];
+    let pendingBytes = 0;
+    let blocked = false;
+    let expired = false;
+    let finished = false;
+    let timer: NodeJS.Timeout | undefined;
+
+    function finish(error?: Error): void {
+      if (finished) {return;}
+      finished = true;
+      unsubscribe();
+      response.off('close', finish);
+      response.off('error', finish);
+      response.off('drain', drain);
+      if (timer) {clearTimeout(timer);}
+      if (error) {reject(error); return;}
+      if (!response.destroyed && !response.writableEnded) {response.end();}
+      resolve();
+    }
+
+    function checkDeadline(): void {
+      if (until === undefined || finished) {return;}
+      const waitMs = (until - Date.now() * 1_000_000) / 1_000_000;
+      if (waitMs > 0) {
+        timer = setTimeout(checkDeadline, Math.min(2_147_483_647, waitMs));
+        return;
       }
-      if (until !== undefined && Date.now() * 1_000_000 >= until) {break;}
-      let timer: NodeJS.Timeout | undefined;
+      expired = true;
+      unsubscribe();
+      if (!blocked) {finish();}
+    }
+
+    function write(event: EngineEvent | string): void {
       try {
-        await new Promise<void>((resolve) => {
-          wake = resolve;
-          if (until !== undefined) {
-            const waitMs = Math.min(2_147_483_647, Math.max(0, (until - Date.now() * 1_000_000) / 1_000_000));
-            timer = setTimeout(resolve, waitMs);
-          }
-        });
-      } finally {
-        wake = undefined;
-        if (timer) {clearTimeout(timer);}
+        const line = typeof event === 'string' ? event : eventLine(event);
+        if (blocked) {
+          // Stop this stream on overflow so the reader can detect a gap and reconnect.
+          pendingBytes += Buffer.byteLength(line);
+          if (pendingBytes > MAX_PENDING_EVENT_BYTES) {response.destroy(); return;}
+          pending.push(line);
+        } else if (!response.write(line)) {
+          blocked = true;
+          response.once('drain', drain);
+        }
+      } catch (error) {
+        // A failed response must not throw back into the operation publishing the event.
+        finish(error instanceof Error ? error : new Error(String(error)));
       }
     }
-  } finally {
-    response.off('close', onClose);
-    unsubscribe();
-    if (!response.destroyed && !response.writableEnded) {response.end();}
-  }
+
+    function drain(): void {
+      blocked = false;
+      while (!blocked && !finished && history.length > 0) {write(history.shift()!);}
+      while (!blocked && !finished && pending.length > 0) {
+        const line = pending.shift()!;
+        pendingBytes -= Buffer.byteLength(line);
+        write(line);
+      }
+      if (expired && !blocked) {finish();}
+    }
+
+    const unsubscribe = events.subscribe((rawEvent) => {
+      if (response.destroyed || rawEvent.internal || (since !== undefined && rawEvent.timeNano < since)
+        || (until !== undefined && rawEvent.timeNano > until)) {return;}
+      const event = eventForApiVersion(rawEvent, includeRestarting);
+      if (eventMatches(event, filters)) {write(event);}
+    });
+    response.once('close', finish);
+    response.once('error', finish);
+    drain();
+    checkDeadline();
+  });
 }
 
-function eventForApiVersion(event: EngineEvent, apiVersion: string): EngineEvent {
-  if (compareApiVersions(apiVersion, '1.57') >= 0 || !Object.hasOwn(event.Actor.Attributes, 'restarting')) {return event;}
+function eventForApiVersion(event: EngineEvent, includeRestarting: boolean): EngineEvent {
+  if (includeRestarting || !Object.hasOwn(event.Actor.Attributes, 'restarting')) {return event;}
   const { restarting: _restarting, ...attributes } = event.Actor.Attributes;
   return { ...event, Actor: { ...event.Actor, Attributes: attributes } };
 }
@@ -1360,15 +1397,12 @@ async function sendSwarmLogs(
   }
 }
 
-async function writeEvent(response: ServerResponse, event: EngineEvent): Promise<void> {
-  if (response.destroyed) {return;}
+function eventLine(event: EngineEvent): string {
   const legacy = event.Type === 'container' || event.Type === 'image'
     ? { status: event.Action, id: event.Actor.ID, ...(event.Type === 'container' && event.Actor.Attributes.image
       ? { from: event.Actor.Attributes.image } : {}) }
     : {};
-  if (!response.write(JSON.stringify({ ...event, ...legacy }) + '\n')) {
-    await waitForStreamDrain(response);
-  }
+  return JSON.stringify({ ...event, ...legacy }) + '\n';
 }
 
 function decodeEventFilters(value: string | null): Readonly<Record<string, readonly string[]>> {
