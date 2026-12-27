@@ -2,6 +2,7 @@ import { once, setMaxListeners } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import { booleanQuery } from '../engine/boolean-query.js';
+import { multiplex } from '../engine/multiplex.js';
 import { type ContainerEngine } from '../containers/engine.js';
 import { ImageEngineError } from '../images/errors.js';
 import { type SwarmLogBroker } from '../swarm/log-broker.js';
@@ -107,9 +108,5 @@ export async function* swarmTaskLogs(
 }
 
 function errorFrame(message: string): Buffer {
-  const content = Buffer.from(message);
-  const header = Buffer.alloc(8);
-  header[0] = ERROR_STREAM;
-  header.writeUInt32BE(content.length, 4);
-  return Buffer.concat([header, content]);
+  return multiplex(ERROR_STREAM, Buffer.from(message));
 }

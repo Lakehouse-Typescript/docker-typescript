@@ -218,7 +218,10 @@ export class ContainerLogWriter implements OutputSource {
         const data = Buffer.isBuffer(chunk) ? Buffer.from(chunk) : Buffer.from(chunk, encoding);
         const published = this.publish(stream, data);
         const logged = this.log(stream, this.takeEntries(stream, data));
-        void Promise.all([published, this.config.mode === 'non-blocking' ? undefined : logged]).then(() => callback());
+        const saved = this.config.mode === 'non-blocking' ? undefined : logged;
+        const ready = published && saved ? Promise.all([published, saved]) : published ?? saved;
+        if (ready) {void ready.then(() => callback());}
+        else {callback();}
       },
       final: (callback) => {
         const rest = this.unfinished.get(stream);
@@ -256,10 +259,10 @@ export class ContainerLogWriter implements OutputSource {
     for (const resolve of waiting ?? []) {resolve();}
   }
 
-  private publish(stream: ContainerLogStream, data: Buffer): Promise<void> {
+  private publish(stream: ContainerLogStream, data: Buffer): Promise<void> | undefined {
     const published = publishLiveOutput(this.paths.stdoutPath, stream, data);
     const { waiting } = this;
-    if (!waiting) {return Promise.resolve();}
+    if (!published || !waiting) {return undefined;}
     this.waitCheck ??= setInterval(() => {void this.checkWaiting();}, WAIT_CHECK_INTERVAL).unref();
     return new Promise((resolve) => {
       waiting.add(resolve);

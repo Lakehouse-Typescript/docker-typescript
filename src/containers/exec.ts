@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { type Socket } from 'node:net';
 import { type Readable, type Writable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
+import { multiplex } from '../engine/multiplex.js';
 import { ImageEngineError } from '../images/errors.js';
 import { ContainerStore, isJsonObject } from './store.js';
 import { settleBeforeTimeout } from './timeout.js';
@@ -676,16 +677,6 @@ export class ExecManager {
       throw new ImageEngineError(400, 'Exec Tty setting must match the exec configuration');
     }
   }
-}
-
-function multiplex(stream: 1 | 2, payload: Buffer): Buffer {
-  const header = Buffer.allocUnsafe(8);
-  header[0] = stream;
-  header[1] = 0;
-  header[2] = 0;
-  header[3] = 0;
-  header.writeUInt32BE(payload.length, 4);
-  return Buffer.concat([header, payload]);
 }
 
 function stringArray(value: JsonObject, key: string): readonly string[] {

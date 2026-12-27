@@ -42,11 +42,15 @@ export function openLiveOutput(path: string, source: OutputSource): () => void {
   };
 }
 
-/** Passes output on to all listeners, and waits for the slowest. One that fails gets nothing more. */
-export async function publishLiveOutput(path: string, stream: ContainerLogStream, data: Buffer): Promise<void> {
+/** Returns a wait for the slowest listener, or nothing when nobody is listening. */
+export function publishLiveOutput(path: string, stream: ContainerLogStream, data: Buffer): Promise<unknown> | undefined {
   const subscribed = subscriptions.get(path);
-  await Promise.all([...subscribed ?? []].map(async (subscription) => {
-    try {await subscription.data(stream, data);} catch {subscribed!.delete(subscription);}
+  if (!subscribed?.size) {return undefined;}
+  return Promise.all([...subscribed].map(async (subscription) => {
+    try {await subscription.data(stream, data);} catch {
+      subscribed.delete(subscription);
+      if (!subscribed.size && subscriptions.get(path) === subscribed) {subscriptions.delete(path);}
+    }
   }));
 }
 
@@ -145,7 +149,7 @@ export async function storedOutput(paths: LogPaths): Promise<EarlierOutput> {
           const { stream } = chunks[start]!;
           let next = start + 1;
           while (chunks[next]?.stream === stream) {next++;}
-          const data = Buffer.concat(chunks.slice(start, next).map(({ content }) => content));
+          const data = next === start + 1 ? chunks[start]!.content : Buffer.concat(chunks.slice(start, next).map(({ content }) => content));
           if (data.length) {yield { stream, data };}
           start = next;
         }

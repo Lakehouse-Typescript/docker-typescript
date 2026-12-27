@@ -1,5 +1,6 @@
 import { type Readable, Transform } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
+import { multiplex } from '../engine/multiplex.js';
 import { ImageEngineError } from '../images/errors.js';
 import { type ContainerStore } from './store.js';
 import { type RuncRuntime } from './runtime.js';
@@ -59,30 +60,36 @@ export async function prepareContainerAttach(
   return {
     contentType: options.tty ? 'application/vnd.docker.raw-stream' : 'application/vnd.docker.multiplexed-stream',
     run: async (input, write, signal, onDetach) => {
+      if (signal.aborted) {return;}
+      const over = new AbortController();
       const streamStdout = options.stdout || (options.tty && options.stderr);
       const streamStderr = options.stderr && !options.tty;
-      let stdinConnected = false;
+      let disconnectStdin: (() => void) | undefined;
       const connectStdin = (): void => {
-        const stdin = options.stdin && !stdinConnected ? runtime.stdin(container.id) : undefined;
+        if (!options.stdin || disconnectStdin || over.signal.aborted) {return;}
+        const stdin = runtime.stdin(container.id);
         if (!stdin) {return;}
         const decoder = detachKeyTransform(options.detachKeys, onDetach);
-        const detachInput = (): void => {
+        const disconnect = (): void => {
+          stdin.off('error', closed);
+          stdin.off('close', closed);
           input.unpipe(decoder);
           decoder.unpipe(stdin);
+          decoder.destroy();
+        };
+        const closed = (): void => {
+          disconnect();
           input.resume();
         };
-        stdin.once('error', detachInput);
-        stdin.once('close', detachInput);
-        signal.addEventListener('abort', () => {
-          stdin.off('error', detachInput);
-          stdin.off('close', detachInput);
-        }, { once: true });
-        input.pipe(decoder).pipe(stdin, { end: options.stdinOnce });
-        stdinConnected = true;
+        disconnectStdin = disconnect;
+        stdin.once('error', closed);
+        stdin.once('close', closed);
+        decoder.pipe(stdin, { end: options.stdinOnce });
+        input.pipe(decoder);
       };
       if (!options.stdin) {input.resume();}
-      else {connectStdin();}
 
+      let writeFailure: { error: unknown } | undefined;
       const send = async (stream: 1 | 2, content: Buffer): Promise<void> => {
         if (signal.aborted || (stream === 1 ? !streamStdout : !streamStderr)) {return;}
         let abort = (): void => {};
@@ -91,7 +98,11 @@ export async function prepareContainerAttach(
           signal.addEventListener('abort', abort, { once: true });
         });
         try {await Promise.race([write(options.tty ? content : multiplex(stream, content)), cancelled]);}
-        finally {signal.removeEventListener('abort', abort);}
+        catch (error) {
+          writeFailure = { error };
+          over.abort();
+          throw error;
+        } finally {signal.removeEventListener('abort', abort);}
       };
       const openLog = options.logs ? containerLog(container, runtime) : undefined;
       if (!options.stream || (!options.stdout && !options.stderr && !options.stdin)) {
@@ -102,20 +113,20 @@ export async function prepareContainerAttach(
             if (signal.aborted) {return;}
           }
         } finally {await log?.close();}
-        if (options.stdin && !stdinConnected) {input.resume();}
         return;
       }
 
-      const over = new AbortController();
       // This subscribes at once. The client can start the container as soon as it has the answer to its request.
       const output = joinLiveOutput(container.stdoutPath, send, openLog, () => over.abort());
       const leave = (): void => {
         output.leave();
         over.abort();
+        disconnectStdin?.();
       };
       signal.addEventListener('abort', leave, { once: true });
-      if (signal.aborted) {leave();}
       try {
+        if (signal.aborted) {leave();}
+        connectStdin();
         await output.replayed;
         const initialStartedAt = container.state.startedAt;
         let current = container;
@@ -129,9 +140,10 @@ export async function prepareContainerAttach(
             if (!awaitingStart && !current.state.running && current.state.status !== 'created') {break;}
           }
           connectStdin();
-          await delay(options.stdin && !stdinConnected ? STDIN_INTERVAL : STATE_INTERVAL, undefined, { signal: over.signal }).catch(() => undefined);
+          await delay(options.stdin && !disconnectStdin ? STDIN_INTERVAL : STATE_INTERVAL, undefined, { signal: over.signal }).catch(() => undefined);
         }
         await output.delivered();
+        if (writeFailure) {throw writeFailure.error;}
       } finally {
         leave();
         signal.removeEventListener('abort', leave);
@@ -175,13 +187,6 @@ function attachOptions(container: StoredContainer, query: URLSearchParams): Atta
   };
 }
 
-function multiplex(streamId: 1 | 2, content: Buffer): Buffer {
-  const header = Buffer.alloc(8);
-  header[0] = streamId;
-  header.writeUInt32BE(content.length, 4);
-  return Buffer.concat([header, content]);
-}
-
 function detachKeyTransform(keys: Buffer, onDetach: () => void): Transform {
   // On a mismatch, keep the longest suffix that can still start a detach sequence.
   // For example, x,x,x can still become x,x,y starting at the second byte.
@@ -207,7 +212,6 @@ function detachKeyTransform(keys: Buffer, onDetach: () => void): Transform {
         if (matched === keys.length) {
           end = i + 1;
           detached = true;
-          onDetach();
           break;
         }
       }
@@ -216,6 +220,7 @@ function detachKeyTransform(keys: Buffer, onDetach: () => void): Transform {
       if (length > 0) {
         this.push(previous ? Buffer.concat([keys.subarray(0, previous), chunk], length) : chunk.subarray(0, length));
       }
+      if (detached) {onDetach();}
       callback();
     },
     flush(callback) {

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { once } from 'node:events';
+import { getEventListeners, once } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -164,6 +164,55 @@ test('Attach replays logs and handles detach keys across input chunks', { timeou
   assert.equal(detached, true);
   assert.equal(Buffer.concat(received).toString(), 'hello');
   input.destroy();
+});
+
+test('Attach releases stdin on cancellation, detach, and normal completion', { timeout: 10_000 }, async (t) => {
+  const { container, engine, writer, stdin } = await fixture(t);
+  container.config.StdinOnce = true;
+  const session = await engine.prepareAttach(container.id, new URLSearchParams('stream=1&stdin=1&stdout=1'));
+  const received = [];
+  stdin.on('data', (chunk) => received.push(chunk));
+  const listeners = () => ['close', 'error', 'finish', 'unpipe'].map((event) => stdin.listenerCount(event));
+  const initial = listeners();
+  for (const reason of ['cancel', 'already cancelled', 'detach', 'exit']) {
+    const controller = new AbortController();
+    const input = new PassThrough();
+    if (reason === 'already cancelled') {controller.abort();}
+    const running = session.run(input, async () => {}, controller.signal, () => controller.abort());
+    if (reason === 'detach') {
+      input.write('before\x10\x11ignored');
+    } else if (reason === 'exit') {
+      container.state.running = false;
+      await writer.close();
+    } else {
+      controller.abort();
+    }
+    if (reason !== 'exit') {input.write('after');}
+    await running;
+    assert.equal(input.listenerCount('data'), 0, reason);
+    assert.deepEqual(listeners(), initial, reason);
+    assert.equal(getEventListeners(controller.signal, 'abort').length, 0, reason);
+    assert.equal(stdin.writableEnded, false, reason);
+    input.end();
+  }
+  assert.equal(Buffer.concat(received).toString(), 'before');
+});
+
+test('A failed attach writer ends its session while other clients keep receiving output', { timeout: 10_000 }, async (t) => {
+  const { container, engine, write } = await fixture(t);
+  const session = await engine.prepareAttach(container.id, new URLSearchParams('stream=1&stdout=1'));
+  const controller = new AbortController();
+  t.after(() => controller.abort());
+  const good = [];
+  const listening = session.run(new PassThrough(), async (data) => {good.push(data);}, controller.signal, () => {});
+  const failure = new Error('cannot write to client');
+  const stopped = assert.rejects(session.run(new PassThrough(), async () => {throw failure;}, controller.signal, () => {}), failure);
+  await write('stdout', 'first');
+  await write('stdout', 'second');
+  assert.equal(container.state.running, true);
+  controller.abort();
+  await Promise.all([stopped, listening]);
+  assert.deepEqual(frames(good), [[1, 'first'], [1, 'second']]);
 });
 
 test('Container engine forwards resize, attach and stdin operations', async (t) => {
