@@ -39,7 +39,7 @@ Install the package and start the daemon on a local Unix socket:
 
 ```sh
 npm install --global docker-typescript
-dockerd --host unix:///tmp/docker-typescript.sock
+dockerd-ts --host unix:///tmp/docker-typescript.sock
 ```
 
 In another terminal, connect the Docker CLI:
