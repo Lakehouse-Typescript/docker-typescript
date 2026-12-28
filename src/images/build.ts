@@ -26,7 +26,7 @@ import { addOwnershipChanges, carryOwnership, filesystemChanges, indexFilesystem
 import { saveFilesystemChanges, saveFilesystemDiff } from './layer-diff.js';
 import { applyArchiveOwnership, copyOwnership, readOwnership, removeOwnershipFile,
   rootlessOwnership, setOwnership, writeOwnership, type Ownership } from './root-ownership.js';
-import { digestFile, fingerprintTree } from './content-fingerprint.js';
+import { digestFile, fingerprintBuildContext, fingerprintTree } from './content-fingerprint.js';
 import { type FileOwner } from './tar-metadata.js';
 import { describeExtendedAttributes } from '../containers/xattrs.js';
 import { ImageStore } from './store.js';
@@ -42,7 +42,7 @@ import { readRootfsFile } from '../containers/container-directories.js';
 import { lstatOrUndefined, resolveRootfsPath, rootfsRelative } from '../containers/rootfs-path.js';
 import { parseCopyMode, type CopyMode } from './copy-mode.js';
 import { copyFiles, createCopyDirectory } from './file-copy.js';
-import { globRegex, hasWildcard, pathMatcher } from './path-patterns.js';
+import { globRegex, hasWildcard, isIgnored, pathMatcher } from './path-patterns.js';
 import { buildEmulatorTarget, nativeBuildArchitecture, prepareBuildEmulator } from '../containers/build-platform.js';
 import { canChangeOwners } from '../engine/privileges.js';
 import { mountFields, parseRunMount, type RunMount } from './run-mounts.js';
@@ -161,7 +161,7 @@ function matchesBuildStage(stage: Pick<BuildStage, 'name' | 'index'>, reference:
   return reference !== undefined && ((!!stage.name && stage.name === reference.toLowerCase()) || String(stage.index) === reference);
 }
 type BuildIgnorePattern = Readonly<{ pattern: string; excluded: boolean; regex: RegExp }>;
-type BuildContext = Readonly<{ root: string; ignored: readonly BuildIgnorePattern[]; fingerprint: string; cleanup: () => Promise<void>; complete?: () => Promise<void> }>;
+type BuildContext = Readonly<{ root: string; ignored: readonly BuildIgnorePattern[]; cleanup: () => Promise<void>; complete?: () => Promise<void> }>;
 type ParsedFrom = Readonly<{ image: string; name?: string; platform?: string }>;
 type BuildCacheMetadata = Readonly<{
   version: 1;
@@ -384,7 +384,7 @@ async function buildImageWithStages(
     };
     let cacheKey = Object.keys(options.namedContexts ?? {}).length || (stagePlan && !options.remoteCache && !options.exportBuildCache)
       ? undefined
-      : await buildImageCacheKey(images, stagePlan ?? instructions, globalArgs, context.fingerprint, options, engineConfig, stageIndices, !!stagePlan)
+      : await buildImageCacheKey(images, stagePlan ?? instructions, globalArgs, context.root, options, engineConfig, stageIndices, !!stagePlan)
         // The step with the mistake reports it, after the steps before it.
         .catch((error: unknown) => {
           if (error instanceof DockerfileError || error instanceof InvalidImageReferenceError) {return undefined;}
@@ -2723,7 +2723,7 @@ async function buildImageCacheKey(
   images: ImageStore,
   instructions: readonly DockerInstruction[],
   globalArgs: Map<string, string>,
-  contextFingerprint: string,
+  contextRoot: string,
   options: BuildImageOptions,
   engineConfig: EngineConfig,
   stageIndices: ReadonlyMap<DockerInstruction, number>,
@@ -2783,10 +2783,13 @@ async function buildImageCacheKey(
       }
     }
   }
+  // Only a whole-image cache key needs every file. Step keys fingerprint their own inputs.
+  const fingerprint = await fingerprintBuildContext(contextRoot);
   const input = {
     format: 'layered-build-v4',
     instructions: instructions.map(({ name, value, heredocs }) => [name, value, heredocs ?? []]),
-    contextFingerprint,
+    contextFingerprint: options.dockerignoreContent === undefined ? fingerprint
+      : createHash('sha256').update(fingerprint).update(options.dockerignoreContent).digest('hex'),
     baseImages,
     copySourceImages,
     buildArgs: [...globalArgs].sort(([left], [right]) => left.localeCompare(right)),
@@ -2952,10 +2955,7 @@ async function readBuildContext(images: ImageStore, source: BuildContextSource, 
       if (isMissing(error)) {return '';}
       throw error;
     }));
-    const fingerprint = await fingerprintBuildContext(root);
-    return { root, ignored, fingerprint: dockerignoreContent === undefined ? fingerprint
-      : createHash('sha256').update(fingerprint).update(dockerignoreContent).digest('hex'),
-      cleanup, ...('directory' in source && source.complete ? { complete: source.complete } : {}) };
+    return { root, ignored, cleanup, ...('directory' in source && source.complete ? { complete: source.complete } : {}) };
   } catch (error) {
     await cleanup();
     throw error;
@@ -2988,30 +2988,6 @@ export async function extractBuildContext(archive: string, root: string, signal?
   tar.stderr?.on('data', (chunk: Buffer) => errors.push(Buffer.from(chunk)));
   const code = await waitForChild(tar);
   if (code !== 0) {throw new ImageEngineError(400, Buffer.concat(errors).toString('utf8').trim() || 'Build context is not a valid tar archive');}
-}
-
-async function fingerprintBuildContext(root: string): Promise<string> {
-  const hash = createHash('sha256');
-  const visit = async (directory: string, parent = ''): Promise<void> => {
-    const entries = (await readdir(directory)).sort((left, right) => left.localeCompare(right));
-    for (const name of entries) {
-      const path = join(directory, name);
-      const relativePath = parent ? parent + '/' + name : name;
-      const info = await lstat(path);
-      const kind = info.isDirectory() ? 'directory' : info.isSymbolicLink() ? 'symlink' : info.isFile() ? 'file' : 'special';
-      hash.update(JSON.stringify([relativePath, kind, info.mode & 0o7777, info.size, info.mtimeMs]));
-      if (info.isSymbolicLink()) {hash.update(await readlink(path));}
-      else if (info.isFile()) {
-        for await (const chunk of createReadStream(path)) {hash.update(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));}
-      } else if (info.isDirectory()) {
-        await visit(path, relativePath);
-      } else {
-        hash.update(String(info.rdev));
-      }
-    }
-  };
-  await visit(root);
-  return hash.digest('hex');
 }
 
 async function checkArchiveEntries(archive: string): Promise<void> {
@@ -4133,39 +4109,46 @@ async function expandContextPattern(root: string, source: string, ignored: reado
   // The context is the root directory of its files, so `..` cannot lead out of it.
   const pattern = normalize('/' + source).replace(/^\/+/, '').replace(/\/+$/, '');
   if (pattern === '' || pattern === '.') {return [root];}
-  const candidates: Array<Readonly<{ path: string; contextPath: string; directory: boolean }>> = [];
-  await walk(root, async (path, relativePath, directory) => {
-    candidates.push({ path, contextPath: relativePath, directory });
-  });
   const matcher = globRegex(pattern);
-  const includedDescendants = new Set<string>();
-  for (const candidate of candidates) {
-    if (isIgnored(candidate.contextPath, ignored)) {continue;}
-    const components = candidate.contextPath.split('/');
-    components.pop();
-    while (components.length > 0) {
-      includedDescendants.add(components.join('/'));
-      components.pop();
+  const canReinclude = ignored.some((rule) => !rule.excluded);
+  const hasIncludedChild = async (directory: string): Promise<boolean> => {
+    for (const entry of await readdir(join(root, directory), { withFileTypes: true })) {
+      const path = directory + '/' + entry.name;
+      if (!isIgnored(path, ignored) || (entry.isDirectory() && await hasIncludedChild(path))) {return true;}
     }
+    return false;
+  };
+  const included = async (path: string, directory: boolean): Promise<boolean> =>
+    !isIgnored(path, ignored) || (directory && canReinclude && await hasIncludedChild(path));
+
+  // Look up literal components directly. As in a directory walk, never descend through a link.
+  const parts = pattern.split('/');
+  let base = '';
+  let depth = 0;
+  for (const part of parts) {
+    if (/[*?[\\]/.test(part)) {break;}
+    base = base ? base + '/' + part : part;
+    const path = join(root, base);
+    const info = await lstatOrUndefined(path);
+    if (!info) {return [];}
+    depth += 1;
+    if (depth === parts.length) {return await included(base, info.isDirectory()) ? [path] : [];}
+    if (!info.isDirectory()) {return [];}
   }
-  const matching = candidates.filter((candidate) => matcher.test(candidate.contextPath)
-    && (!isIgnored(candidate.contextPath, ignored)
-      || (candidate.directory && includedDescendants.has(candidate.contextPath))));
-  const selected: string[] = [];
-  const selectedDirectories = new Set<string>();
-  for (const item of matching.sort((left, right) => left.contextPath.localeCompare(right.contextPath))) {
-    const components = item.contextPath.split('/');
-    let parent = '';
-    let coveredByDirectory = false;
-    for (const component of components.slice(0, -1)) {
-      parent = parent ? parent + '/' + component : component;
-      if (selectedDirectories.has(parent)) {coveredByDirectory = true; break;}
+
+  const matches: string[] = [];
+  const recursive = pattern.includes('**');
+  const visit = async (directory: string, level: number): Promise<void> => {
+    for (const entry of await readdir(join(root, directory), { withFileTypes: true })) {
+      const path = directory ? directory + '/' + entry.name : entry.name;
+      // A matching directory already covers all selected entries below it.
+      if (matcher.test(path)) {
+        if (await included(path, entry.isDirectory())) {matches.push(path);}
+      } else if (entry.isDirectory() && (recursive || level < parts.length)) {await visit(path, level + 1);}
     }
-    if (coveredByDirectory) {continue;}
-    selected.push(item.path);
-    if (item.directory) {selectedDirectories.add(item.contextPath);}
-  }
-  return selected;
+  };
+  await visit(base, depth + 1);
+  return matches.sort((a, b) => a.localeCompare(b)).map((path) => join(root, path));
 }
 
 /** Copies an entry of the context for a mount. Returns false when `.dockerignore` leaves nothing of it. */
@@ -4216,16 +4199,6 @@ async function expandImagePattern(root: string, source: string): Promise<readonl
     sources.push({ path, relativePath });
   }
   return sources;
-}
-
-async function walk(root: string, visit: (path: string, relativePath: string, directory: boolean) => Promise<void>, current = ''): Promise<void> {
-  const directory = current ? join(root, current) : root;
-  for (const entry of await readdir(directory, { withFileTypes: true })) {
-    const path = join(directory, entry.name);
-    const relativePath = current ? current + '/' + entry.name : entry.name;
-    await visit(path, relativePath, entry.isDirectory());
-    if (entry.isDirectory()) {await walk(root, visit, relativePath);}
-  }
 }
 
 async function copyTree(source: string, destination: string, preserveOwnership = false): Promise<void> {
@@ -4297,19 +4270,6 @@ function parseIgnorePatterns(value: string): BuildIgnorePattern[] {
     pattern = posix.normalize(pattern).replace(/(?<=.)\/+$/, '').replace(/^\/(?=.)/, '');
     return [{ pattern, excluded, regex: globRegex(pattern) }];
   });
-}
-
-function isIgnored(path: string, patterns: readonly BuildIgnorePattern[]): boolean {
-  let ignored = false;
-  const components = path.split('/');
-  for (const pattern of patterns) {
-    let matched = false;
-    for (let index = 0; index < components.length; index += 1) {
-      if (pattern.regex.test(components.slice(0, index + 1).join('/'))) {matched = true; break;}
-    }
-    if (matched) {ignored = pattern.excluded;}
-  }
-  return ignored;
 }
 
 /** Reads a file of a build context. Links lead to other files of the context, never to files of the host. */

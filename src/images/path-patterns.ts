@@ -10,17 +10,21 @@ export function pathMatcher(patterns: readonly string[]): (path: string) => bool
     const negative = pattern.trim().startsWith('!');
     const path = pattern.trim().slice(negative ? 1 : 0);
     if (!path) {throw new ImageEngineError(400, 'illegal exclusion pattern: "!"');}
-    return { negative, expression: globRegex(posix.normalize(path.replace(/^\/+|\/+$/g, ''))) };
+    return { excluded: !negative, regex: globRegex(posix.normalize(path.replace(/^\/+|\/+$/g, ''))) };
   });
-  return (path) => {
-    const parts = path.split('/');
-    const parents = parts.map((_, index) => parts.slice(0, index + 1).join('/'));
-    let matched = false;
-    for (const { negative, expression } of compiled) {
-      if (matched === negative && parents.some((parent) => expression.test(parent))) {matched = !negative;}
-    }
-    return matched;
-  };
+  return (path) => isIgnored(path, compiled);
+}
+
+/** The last match wins, whether it names the entry itself or an ancestor. */
+export function isIgnored(path: string, patterns: readonly Readonly<{ excluded: boolean; regex: RegExp }>[]): boolean {
+  if (!patterns.length) {return false;}
+  const parents = [path];
+  for (let end = path.indexOf('/'); end >= 0; end = path.indexOf('/', end + 1)) {parents.push(path.slice(0, end));}
+  for (let i = patterns.length - 1; i >= 0; i--) {
+    const rule = patterns[i]!;
+    for (const parent of parents) {if (rule.regex.test(parent)) {return rule.excluded;}}
+  }
+  return false;
 }
 
 /** Tells whether a path names files by a pattern. A character after a backslash stands for itself. */

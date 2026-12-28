@@ -63,6 +63,19 @@ node scripts/benchmark-listings.mjs --records 1000
 node scripts/benchmark-listings.mjs --baseline /path/to/previous/dist --only Running --only "Latest 10"
 ```
 
+## Build context benchmarks
+
+Run `node scripts/benchmark-build-context.mjs` after building. Pass
+`--baseline /path/to/previous/dist` to alternate between two builds on
+the same directory. Use `--files 10000` for a larger context.
+
+The default context has 2,000 unrelated 1 KiB files. The benchmark measures
+whole-image cache hits and uncached builds that copy two files. It also
+tests literal names and a wildcard when BuildKit skips an unused stage.
+It checks the output files and compares cache keys outside the timed
+section. Times are medians over 11 runs after two warmups. They exclude
+context transfer and extraction.
+
 ## Stream benchmarks
 
 After building, run `node scripts/benchmark-streams.mjs` to measure attached
