@@ -12,7 +12,7 @@
     "type": "git",
     "url": "git+https://github.com/Lakehouse-Typescript/docker-typescript.git"
   },
-  "homepage": "https://github.com/Lakehouse-Typescript/docker-typescript",
+  "homepage": "https://github.com/Lakehouse-Typescript/docker-typescript#readme",
   "bugs": {
     "url": "https://github.com/Lakehouse-Typescript/docker-typescript/issues"
   },
@@ -27,6 +27,7 @@
     "spec",
     "docs",
     "README.md",
+    "FEATURES.md",
     "LICENSE",
     "THIRD_PARTY_NOTICES"
   ],

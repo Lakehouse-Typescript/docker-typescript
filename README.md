@@ -2,7 +2,7 @@
 
 Run Linux containers through a Docker Engine API daemon written in TypeScript. Use the Docker CLI or the Node.js client to connect over a Unix socket. The daemon supports API versions 1.40 through 1.57.
 
-[`docker-typescript` on npm](https://www.npmjs.com/package/docker-typescript) · [Features](https://github.com/Lakehouse-Typescript/docker-typescript/blob/main/FEATURES.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs)
+Node.js 22.15+ · [`docker-typescript` on npm](https://www.npmjs.com/package/docker-typescript) · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/docker-typescript/blob/main/FEATURES.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
 ## Quick start
 
@@ -37,5 +37,3 @@ console.log((await docker.version()).ApiVersion);
 ```
 
 [Client](docs/client.md) · [Daemon](docs/daemon.md) · [API contract](spec/engine-api-v1.57.yaml) · [Development](docs/development.md) · [Third-party notices](THIRD_PARTY_NOTICES)
-
-[Apache 2.0](LICENSE)
