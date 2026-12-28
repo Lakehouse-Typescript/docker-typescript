@@ -248,3 +248,8 @@ docker volume create \
 
 For a temporary filesystem volume, use `type=tmpfs`, `device=tmpfs`, and mount options
 such as `o=size=64m,mode=1777`.
+
+## Close an embedded daemon
+
+For an embedded daemon, `await using engine = await startEngine(config)` scopes
+the engine to its block. Explicit `engine.close()` and disposal share one shutdown promise.

@@ -87,3 +87,14 @@ and container startup.
 The write benchmark sends an 8 MiB line in two writes. The first 16 KiB
 starts a partial line. Timing covers opening the writer, writing both parts
 and closing it. The benchmark reads back every byte after timing each run.
+
+## Recover a local log
+
+The recovery fixtures reopen a log with a torn final frame. They verify the
+complete prefix and distinguish a partial tail from damage between two
+complete records.
+
+```sh
+npm run build
+node --test test/log-recovery.test.mjs
+```
