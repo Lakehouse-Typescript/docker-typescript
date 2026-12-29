@@ -90,6 +90,9 @@ function printHelp(): void {
     '  -h, --help                                Show this help',
     '      --version                             Print version',
     '',
+    'Example:',
+    `  ${cliName} --host unix:///tmp/engine.sock --data-root ./engine-data`,
+    '',
   ].join('\n'));
 }
 
@@ -98,6 +101,10 @@ function errorMessage(error: unknown): string {
 }
 
 void main(process.argv.slice(2)).catch((error: unknown) => {
-  process.stderr.write(`${cliName}: ` + errorMessage(error) + '\n');
+  const message = errorMessage(error);
+  process.stderr.write(`${cliName}: ${message}\n`);
+  if (message.startsWith('Unknown option:')) {
+    process.stderr.write(`Run ${cliName} --help for usage.\n`);
+  }
   process.exitCode = 1;
 });

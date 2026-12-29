@@ -1,14 +1,14 @@
-# Docker TypeScript — Docker Engine API and Linux containers
+# Docker TypeScript
 
-Run Linux containers through a Docker Engine API daemon written in TypeScript. Use the Docker CLI or the Node.js client to connect over a Unix socket. The daemon supports API versions 1.40 through 1.57.
+Run Linux containers with a TypeScript daemon that speaks Docker Engine API versions 1.40–1.57. Connect the Docker CLI or a Node.js client through a Unix socket.
 
 Node.js 22.15+ · [`docker-typescript` on npm](https://www.npmjs.com/package/docker-typescript) · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/docker-typescript/blob/main/FEATURES.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
 ## Quick start
 
-Use Linux, Node.js 22.15+, the Docker CLI and `runc`. For bridge networking, install `iproute2`. Check the [host requirements](docs/daemon.md#requirements) for your setup.
+You’ll need Linux, Node.js 22.15+, the Docker CLI and `runc`. The [host requirements](docs/daemon.md#requirements) list the system tools for each setup, including `iproute2` for bridge networks.
 
-Install the package and start the daemon. The `dockerd-ts` alias selects the TypeScript implementation alongside a system Docker installation.
+In one terminal, install and start the daemon. Use the `dockerd-ts` alias to select the TypeScript version if you also have Docker installed.
 
 ```sh
 npm install --global docker-typescript
@@ -18,10 +18,11 @@ dockerd-ts --host unix:///tmp/docker-typescript.sock
 In a second terminal, connect the Docker CLI to the same socket.
 
 ```sh
-DOCKER_HOST=unix:///tmp/docker-typescript.sock docker version
+export DOCKER_HOST=unix:///tmp/docker-typescript.sock
+docker version
 ```
 
-The `Server` section lists the daemon and API versions. Keep the same `DOCKER_HOST` setting to [build a local image](docs/builds.md#build-a-local-image).
+Check the `Server` section for the daemon and API versions. In this terminal, `DOCKER_HOST` points both the Docker CLI and the Node.js example below at the same daemon. You can also [build a local image](docs/builds.md#build-a-local-image) here.
 
 ## Connect to an existing daemon
 
