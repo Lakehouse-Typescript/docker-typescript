@@ -71,24 +71,48 @@
     "coverage:check": "npm run build && node --test --test-concurrency=4 --experimental-test-coverage --test-coverage-include='dist/**/*.js' --test-coverage-lines=99"
   },
   "devDependencies": {
-    "@babel/parser": ">=7.29.21",
-    "@types/node": ">=22.20.8",
-    "typescript": ">=5.9.3"
-  },
-  "dependencies": {
     "@aws-sdk/client-cloudwatch-logs": ">=3.1190.0",
     "@aws-sdk/credential-provider-http": ">=3.973.0",
     "@aws-sdk/credential-provider-imds": ">=3.370.0",
+    "@babel/parser": ">=7.29.21",
+    "@types/node": ">=22.20.8",
+    "gcp-metadata": ">=9.3.0",
+    "google-auth-library": ">=11.4.1",
+    "typescript": ">=5.9.3"
+  },
+  "dependencies": {
     "@grpc/grpc-js": ">=1.14.7",
     "@grpc/proto-loader": ">=0.8.1",
     "@msgpack/msgpack": ">=3.1.3",
     "@peculiar/x509": ">=1.14.3",
     "@promptctl/go-template-js": ">=0.16.0",
     "dbus-native": ">=0.16.3",
-    "gcp-metadata": ">=9.3.0",
-    "google-auth-library": ">=11.4.1",
     "re2js": ">=2.0.0",
     "reflect-metadata": ">=0.2.2",
     "yaml": ">=2.9.1"
+  },
+  "peerDependencies": {
+    "@aws-sdk/client-cloudwatch-logs": ">=3.1190.0",
+    "@aws-sdk/credential-provider-http": ">=3.973.0",
+    "@aws-sdk/credential-provider-imds": ">=3.370.0",
+    "gcp-metadata": ">=9.3.0",
+    "google-auth-library": ">=11.4.1"
+  },
+  "peerDependenciesMeta": {
+    "@aws-sdk/client-cloudwatch-logs": {
+      "optional": true
+    },
+    "@aws-sdk/credential-provider-http": {
+      "optional": true
+    },
+    "@aws-sdk/credential-provider-imds": {
+      "optional": true
+    },
+    "gcp-metadata": {
+      "optional": true
+    },
+    "google-auth-library": {
+      "optional": true
+    }
   }
 }

@@ -93,6 +93,24 @@ type LogTransport = {
 };
 type LogContext = Readonly<{ client?: LogPluginClient; container: StoredContainer }>;
 
+const cloudDrivers = {
+  awslogs: ['@aws-sdk/client-cloudwatch-logs', '@aws-sdk/credential-provider-http', '@aws-sdk/credential-provider-imds'],
+  gcplogs: ['google-auth-library', 'gcp-metadata'],
+};
+
+async function loadCloudDriver<T>(name: keyof typeof cloudDrivers, module: Promise<T>): Promise<T> {
+  try {
+    return await module;
+  } catch (error) {
+    const packages = cloudDrivers[name];
+    if (error instanceof Error && 'code' in error && error.code === 'ERR_MODULE_NOT_FOUND' &&
+        packages.some((pkg) => error.message.includes(`package '${pkg}'`))) {
+      throw new Error(`For ${name}, run npm install ${packages.join(' ')} alongside docker-typescript`, { cause: error });
+    }
+    throw error;
+  }
+}
+
 async function openLogTransport(config: LogConfig, attributes: Readonly<Record<string, string>>, defaultTag: string,
   context?: LogContext): Promise<LogTransport | undefined> {
   const container = context?.container;
@@ -112,8 +130,8 @@ async function openLogTransport(config: LogConfig, attributes: Readonly<Record<s
         case 'journald': return JournalTransport.open(container, attributes.tag ?? defaultTag, attributes);
         case 'gelf': return GelfTransport.open(config.options, container, attributes, defaultTag);
         case 'fluentd': return FluentTransport.open(config.options, container, attributes, defaultTag);
-        case 'awslogs': return (await import('./awslogs.js')).AwsLogsTransport.open(config.options, container, attributes, config.mode === 'non-blocking');
-        case 'gcplogs': return (await import('./gcplogs.js')).GcpLogsTransport.open(config.options, container, attributes);
+        case 'awslogs': return (await loadCloudDriver('awslogs', import('./awslogs.js'))).AwsLogsTransport.open(config.options, container, attributes, config.mode === 'non-blocking');
+        case 'gcplogs': return (await loadCloudDriver('gcplogs', import('./gcplogs.js'))).GcpLogsTransport.open(config.options, container, attributes);
       }
     default: return undefined;
   }

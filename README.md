@@ -24,6 +24,17 @@ docker version
 
 Check the `Server` section for the daemon and API versions. In this terminal, `DOCKER_HOST` points both the Docker CLI and the Node.js example below at the same daemon. You can also [build a local image](docs/builds.md#build-a-local-image) here.
 
+## Cloud logging
+
+The daemon loads each cloud SDK when a container selects its log driver.
+Install the matching packages alongside `docker-typescript`. For a global
+daemon, add `--global` to the install command.
+
+| Log driver | Install command |
+| --- | --- |
+| `awslogs` | `npm install @aws-sdk/client-cloudwatch-logs @aws-sdk/credential-provider-http @aws-sdk/credential-provider-imds` |
+| `gcplogs` | `npm install google-auth-library gcp-metadata` |
+
 ## Connect to an existing daemon
 
 Install the client with `npm install docker-typescript`. Save this as `version.mjs` and run `node version.mjs`. The script prints the API version from `DOCKER_HOST` or the default socket at `/var/run/docker.sock`.
