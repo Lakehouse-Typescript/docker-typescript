@@ -2,7 +2,7 @@
 
 Run Linux containers with a TypeScript daemon that speaks Docker Engine API versions 1.40–1.57. Connect the Docker CLI or a Node.js client through a Unix socket.
 
-Node.js 22.15+ · [`docker-typescript` on npm](https://www.npmjs.com/package/docker-typescript) · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/docker-typescript/blob/main/FEATURES.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
+Node.js 22.15+ · [`docker-typescript` on npm](https://www.npmjs.com/package/docker-typescript) · [Quick start](#quick-start) · [CLI](#command-line) · [Features](https://github.com/Lakehouse-Typescript/docker-typescript/blob/main/FEATURES.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
 ## Quick start
 
@@ -47,5 +47,11 @@ const docker = new DockerClient(
 );
 console.log((await docker.version()).ApiVersion);
 ```
+
+## Command line
+
+Use `dockerd-ts --help` for options and `dockerd-ts --version` to check the installed version.
+
+Use the `dockerd-ts` alias when you have another Docker daemon on your path. Check the socket and data directory options before starting a second instance. [Containerd](https://github.com/Lakehouse-Typescript/containerd-typescript) shows how content is organized by namespace.
 
 [Client](docs/client.md) · [Daemon](docs/daemon.md) · [API contract](spec/engine-api-v1.57.yaml) · [Development](docs/development.md) · [Third-party notices](THIRD_PARTY_NOTICES)
