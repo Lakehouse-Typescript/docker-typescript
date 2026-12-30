@@ -58,7 +58,9 @@
     "./package.json": "./package.json"
   },
   "scripts": {
-    "lint": "npm run lint:errors",
+    "lint": "node scripts/lint.mjs && npm run lint:errors",
+    "lint:folders": "node scripts/lint.mjs --folders",
+    "lint:code": "oxlint . --disable-nested-config --format unix",
     "lint:errors": "node scripts/check-error-contracts.mjs",
     "prepack": "npm run build -- --sourceMap false --declarationMap false",
     "build": "tsc -p tsconfig.json",
@@ -78,6 +80,7 @@
     "@types/node": ">=22.20.8",
     "gcp-metadata": ">=9.3.0",
     "google-auth-library": ">=11.4.1",
+    "oxlint": ">=1.95.0",
     "typescript": ">=5.9.3"
   },
   "dependencies": {
