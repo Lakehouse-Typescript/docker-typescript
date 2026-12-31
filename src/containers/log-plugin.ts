@@ -120,23 +120,65 @@ export async function* readPluginLogs(
     req.once('error', reject);
     req.end(body);
   });
-  let pending = Buffer.alloc(0);
+  const frames = new PluginLogFrames();
   try {
     for await (const chunk of response) {
-      pending = Buffer.concat([pending, chunk as Buffer]);
-      while (pending.length >= 4) {
-        const size = pending.readUInt32BE(0);
-        if (size > 16 * 1024 * 1024) {throw new ImageEngineError(502, 'Logging plugin record exceeds size limit');}
-        if (pending.length < size + 4) {break;}
-        const entry = decodePluginLog(pending.subarray(4, size + 4));
-        pending = pending.subarray(size + 4);
+      for (const record of frames.append(chunk as Buffer)) {
+        const entry = decodePluginLog(record);
         if (options.since !== undefined && entry.time < options.since) {continue;}
         if (until !== undefined && entry.time > until) {return;}
         yield entry;
       }
     }
-    if (pending.length) {throw new ImageEngineError(502, 'Logging plugin returned a truncated record');}
+    frames.finish();
   } finally {response.destroy();}
+}
+
+/** A response can split a length or payload anywhere, or carry many complete records. */
+class PluginLogFrames {
+  private readonly header = Buffer.allocUnsafe(4);
+  private headerBytes = 0;
+  private size = 0;
+  private received = 0;
+  private partial: Buffer | undefined;
+
+  *append(bytes: Buffer): Generator<Buffer> {
+    for (let offset = 0; offset < bytes.length;) {
+      if (this.headerBytes < this.header.length) {
+        const copied = bytes.copy(this.header, this.headerBytes, offset);
+        offset += copied;
+        this.headerBytes += copied;
+        if (this.headerBytes < this.header.length) {return;}
+        this.size = this.header.readUInt32BE(0);
+        if (this.size > 16 * 1024 * 1024) {throw new ImageEngineError(502, 'Logging plugin record exceeds size limit');}
+      }
+      const count = Math.min(bytes.length - offset, this.size - this.received);
+      if (count === this.size) {
+        yield bytes.subarray(offset, offset + count);
+        offset += count;
+      } else {
+        // Grow with received bytes instead of copying the entire prefix on every read.
+        const needed = this.received + count;
+        if (!this.partial || needed > this.partial.length) {
+          const capacity = Math.min(this.size, Math.max(needed, this.received * 2));
+          const grown = Buffer.allocUnsafe(capacity);
+          this.partial?.copy(grown, 0, 0, this.received);
+          this.partial = grown;
+        }
+        bytes.copy(this.partial, this.received, offset, offset + count);
+        offset += count;
+        this.received = needed;
+        if (this.received < this.size) {return;}
+        yield this.partial;
+      }
+      this.headerBytes = this.received = 0;
+      this.partial = undefined;
+    }
+  }
+
+  finish(): void {
+    if (this.headerBytes) {throw new ImageEngineError(502, 'Logging plugin returned a truncated record');}
+  }
 }
 
 function decodePluginLog(bytes: Buffer): PluginLogChunk {
@@ -177,6 +219,11 @@ function decodePluginLog(bytes: Buffer): PluginLogChunk {
     } else {throw new ImageEngineError(502, 'Invalid logging plugin protobuf');}
   }
   if (source !== 'stdout' && source !== 'stderr') {throw new ImageEngineError(502, 'Invalid logging plugin stream');}
-  if (!partial || last) {content = Buffer.concat([content, Buffer.from('\n')]);}
+  if (!partial || last) {
+    const line = Buffer.allocUnsafe(content.length + 1);
+    content.copy(line);
+    line[content.length] = 0x0a;
+    content = line;
+  }
   return { stream: source === 'stdout' ? 1 : 2, time, content };
 }

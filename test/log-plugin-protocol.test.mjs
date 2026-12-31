@@ -8,6 +8,7 @@ import test from 'node:test';
 import { encodePluginLog } from '../dist/containers/log-format.js';
 import { parseLogConfig } from '../dist/containers/log-config.js';
 import { readPluginLogs } from '../dist/containers/log-plugin.js';
+import { readContainerLogs } from '../dist/containers/log-reader.js';
 
 async function fixture(t) {
   const root = await mkdtemp(join(tmpdir(), 'docker-ts-log-protocol-'));
@@ -37,7 +38,8 @@ async function fixture(t) {
     for await (const entry of readPluginLogs(client, container, config, options)) {result.push(entry);}
     return result;
   };
-  return { state, read };
+  const runtime = { readPluginLogs: (_container, options) => readPluginLogs(client, container, config, options) };
+  return { state, read, runtime };
 }
 
 test('Plugin log reads preserve partial lines and apply time bounds', async (t) => {
@@ -54,14 +56,30 @@ test('Plugin log reads preserve partial lines and apply time bounds', async (t) 
   assert.deepEqual(state.requests[0].ReadConfig, { Since: new Date(2000).toISOString(), Until: new Date(3000).toISOString(), Tail: -1, Follow: false });
 });
 
+test('A native plugin tail preserves a fragmented binary line and its timestamp', async (t) => {
+  const { state, runtime } = await fixture(t);
+  const line = Buffer.alloc(1024 * 1024, 0xff);
+  const bytes = Buffer.concat([
+    encodePluginLog(1, line, 1234, { id: 'large', ordinal: 1, last: false }),
+    encodePluginLog(1, Buffer.from('end\n'), 1234, { id: 'large', ordinal: 2, last: true }),
+  ]);
+  for (let start = 0; start < bytes.length; start += 8191) {state.frames.push(bytes.subarray(start, start + 8191));}
+  const container = { hostConfig: { LogConfig: { Type: 'example' } }, logPluginRead: true };
+  const output = await readContainerLogs(container, runtime, { streams: [1], tail: 1, timestamps: true, tty: true });
+  assert.ok(output.equals(Buffer.concat([Buffer.from('1970-01-01T00:00:01.234000000Z '), line, Buffer.from('end\n')])));
+  assert.equal(state.requests[0].ReadConfig.Tail, 1);
+});
+
 test('Plugin log reads report failed responses and incomplete records', async (t) => {
   const { state, read } = await fixture(t);
   const options = { tail: 5, follow: false };
   state.status = 503;
   await assert.rejects(read(options), { statusCode: 500 });
   state.status = 200;
-  state.frames = [Buffer.from([0, 0, 0, 4, 0x0a])];
-  await assert.rejects(read(options), /truncated record/);
+  for (const length of [1, 2, 3, 4, 5]) {
+    state.frames = [Buffer.from([0, 0, 0, 4, 0x0a]).subarray(0, length)];
+    await assert.rejects(read(options), /truncated record/);
+  }
   state.frames = [Buffer.from([1, 0, 0, 1])];
   await assert.rejects(read(options), /exceeds size limit/);
   state.frames = [Buffer.from([0, 0, 0, 1, 0x08])];

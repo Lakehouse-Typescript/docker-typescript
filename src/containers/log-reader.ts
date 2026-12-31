@@ -110,9 +110,9 @@ export async function* streamContainerLogs(
 ): AsyncGenerator<Buffer, void, void> {
   const { storageType } = containerLogConfig(container);
   const assembler = new ContainerLogLineAssembler();
-  const lines = storageType ? storedLogLines(container, runtime, options, assembler, signal)
-    : options.follow ? followedLogLines(container, runtime, options, assembler, signal) : readLogLines(container, runtime, options, assembler);
-  for await (const batch of lines) {
+  const external = options.follow ? followedLogLines : readLogLines;
+  const read = storageType ? storedLogLines : external;
+  for await (const batch of read(container, runtime, options, assembler, signal)) {
     if (signal.aborted) {return;}
     if (batch.length) {yield encodeContainerLogLines(batch, options);}
   }
@@ -235,22 +235,76 @@ async function* readLogTail(files: LogFiles, options: ContainerLogOptions, assem
   }
 }
 
-/** Lines that another program keeps, until now. */
-async function* readLogLines(container: StoredContainer, runtime: RuncRuntime, options: ContainerLogOptions,
-  assembler: ContainerLogLineAssembler): AsyncGenerator<readonly ContainerLogLine[], void, void> {
-  let lines: ContainerLogLine[] = [];
-  for await (const chunk of externalLog(container, runtime, { ...options, follow: false })) {
-    if (!options.streams.includes(chunk.stream)) {continue;}
-    const read = filterContainerLogLines(assembler.append([chunk]), options);
-    if (options.tail === Infinity) {yield read;}
-    else {
-      lines.push(...read);
-      lines = keepLastLines(lines, options.tail);
+type TailPiece = { line: ContainerLogLine; order: number; previous: TailPiece | undefined };
+
+/** External logs cannot rewind. Keep the last complete lines and one unfinished line per stream. */
+class ExternalLogTail {
+  private readonly pending = new Map<ContainerLogStream, TailPiece>();
+  private readonly complete: TailPiece[] = [];
+  private next = 0;
+  private order = 0;
+
+  constructor(private readonly limit: number) {}
+
+  append(lines: readonly ContainerLogLine[]): void {
+    for (const line of lines) {
+      const piece = { line, order: this.order++, previous: this.pending.get(line.stream) };
+      if (line.more) {
+        this.pending.set(line.stream, piece);
+      } else {
+        this.pending.delete(line.stream);
+        this.complete[this.next] = piece;
+        this.next = (this.next + 1) % this.limit;
+      }
     }
   }
-  if (options.tail === Infinity) {return;}
-  lines.push(...filterContainerLogLines(assembler.flush(), options));
-  yield selectContainerLogTail(lines, options.tail);
+
+  *batches(): Generator<ContainerLogLine[]> {
+    // At EOF an exact multiple of MAX_LINE has no final piece. Rank each line
+    // by its last bytes, then restore the original ordering of all its pieces.
+    const byOrder = (a: TailPiece, b: TailPiece) => a.order - b.order;
+    const pieces = [...this.complete, ...this.pending.values()].sort(byOrder);
+    if (pieces.length > this.limit) {pieces.splice(0, pieces.length - this.limit);}
+    const lines = pieces.length;
+    for (let i = 0; i < lines; i++) {
+      for (let part = pieces[i]!.previous; part; part = part.previous) {pieces.push(part);}
+    }
+    if (pieces.length > lines) {pieces.sort(byOrder);}
+    let batch: ContainerLogLine[] = [];
+    let size = 0;
+    for (const { line } of pieces) {
+      if (size && size + line.content.length > MAX_LINE) {
+        yield batch;
+        batch = [];
+        size = 0;
+      }
+      batch.push(line);
+      size += line.content.length;
+    }
+    if (batch.length) {yield batch;}
+  }
+}
+
+/** Lines that another program keeps, until now. */
+async function* readLogLines(container: StoredContainer, runtime: RuncRuntime, options: ContainerLogOptions,
+  assembler: ContainerLogLineAssembler, signal: AbortSignal): AsyncGenerator<readonly ContainerLogLine[], void, void> {
+  if (!options.tail || signal.aborted) {return;}
+  const tail = options.tail === Infinity ? undefined : new ExternalLogTail(options.tail);
+  try {
+    for await (const chunk of externalLog(container, runtime, { ...options, follow: false, signal })) {
+      if (signal.aborted) {return;}
+      if (!options.streams.includes(chunk.stream)) {continue;}
+      const read = filterContainerLogLines(assembler.append([chunk]), options);
+      if (tail) {tail.append(read);}
+      else {yield read;}
+    }
+  } catch (error) {
+    if (!signal.aborted) {throw error;}
+  }
+  if (tail && !signal.aborted) {
+    tail.append(filterContainerLogLines(assembler.flush(), options));
+    yield* tail.batches();
+  }
 }
 
 /** Lines that another program keeps, as they come. */

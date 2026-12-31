@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readDriverLog } from '../dist/containers/log-driver-reader.js';
 import { encodeDriverLog } from '../dist/containers/log-format.js';
-import { readContainerLogs } from '../dist/containers/log-reader.js';
+import { readContainerLogs, streamContainerLogs } from '../dist/containers/log-reader.js';
 
 function fixture(format, bytes, step) {
   const handle = {
@@ -33,6 +33,24 @@ for (const format of ['json-file', 'local']) {
       assert.deepEqual(await read(file), ['last\n']);
       assert.equal(file.position, bytes.length);
     }
+  });
+
+  test(format + ' preserves binary lines and changing microsecond times across filtered records', async () => {
+    const time = 1_700_000_000_123.456;
+    const times = [0, time, time, time + 0.001, time, 1, 0];
+    const lengths = [0, 1, 127, 128, 16383, 16384, 17];
+    const messages = lengths.map((n) => Buffer.concat([Buffer.alloc(n, 0xff), Buffer.from('\n')]));
+    const record = (stream, content, at) => encodeDriverLog({ type: format }, stream, content, at, { app: 'worker' });
+    const bytes = Buffer.concat(times.flatMap((at, i) => [
+      record(1, Buffer.from('skip\n'), at + 100),
+      record(2, messages[i], at),
+    ]));
+    const file = fixture(format, bytes, 4093);
+    const entries = [];
+    for await (const batch of readDriverLog(file, [2], bytes.length)) {entries.push(...batch);}
+    assert.deepEqual(entries.map((entry) => entry.time), times);
+    assert.deepEqual(entries.map((entry) => entry.content), messages);
+    assert.equal(file.position, file.limit);
   });
 }
 
@@ -74,4 +92,63 @@ test('A prefix can fill a frame and split a UTF-8 character across frames', asyn
   assert.deepEqual(output.subarray(0, 8), Buffer.from([2, 0, 0, 0, 0, 0, 128, 0]));
   assert.deepEqual(output.subarray(32776, 32784), Buffer.from([2, 0, 0, 0, 0, 0, 0, 5]));
   assert.deepEqual(Buffer.concat([output.subarray(8, 32776), output.subarray(32784)]), Buffer.from(details + ' ok\n'));
+});
+
+test('A plugin tail counts split lines once and keeps the order of both streams', async () => {
+  const container = { hostConfig: { LogConfig: { Type: 'example-plugin' } }, logPluginRead: true };
+  const first = Buffer.alloc(1024 * 1024, 0xff);
+  const second = Buffer.alloc(1024 * 1024, 0xfe);
+  const runtime = { async *readPluginLogs() {
+    yield { stream: 1, time: 0, content: first };
+    yield { stream: 2, time: 1, content: Buffer.from('old\n'.repeat(200)) };
+    yield { stream: 2, time: 2, content: second };
+    yield { stream: 1, time: 3, content: Buffer.from('end\n') };
+    yield { stream: 2, time: 4, content: Buffer.from('last') };
+  } };
+  const options = { streams: [1, 2], timestamps: true, tty: true };
+  const prefix = (n) => Buffer.from('1970-01-01T00:00:00.00' + n + '000000Z ');
+  const readTail = (tail) => readContainerLogs(container, runtime, { ...options, tail });
+  assert.equal((await readTail(0)).length, 0);
+  assert.ok((await readTail(1)).equals(Buffer.concat([prefix(2), second, Buffer.from('last')])));
+  const chunks = await Array.fromAsync(streamContainerLogs(container, runtime, { ...options, tail: 2 }, new AbortController().signal));
+  assert.ok(Buffer.concat(chunks).equals(Buffer.concat([prefix(0), first, prefix(2), second, Buffer.from('end\nlast')])));
+  assert.ok(chunks.every((chunk) => chunk.length <= first.length + 64));
+});
+
+test('A plugin tail ranks an exact MiB by its last nonempty piece', async () => {
+  const container = { hostConfig: { LogConfig: { Type: 'example-plugin' } }, logPluginRead: true };
+  const line = Buffer.alloc(1024 * 1024, 'x');
+  const runtime = { async *readPluginLogs() {
+    yield { stream: 1, content: line };
+    yield { stream: 2, content: Buffer.from('later\n') };
+  } };
+  const options = { streams: [1, 2], tty: true };
+  assert.equal((await readContainerLogs(container, runtime, { ...options, tail: 1 })).toString(), 'later\n');
+  assert.ok((await readContainerLogs(container, runtime, { ...options, tail: 2 })).equals(Buffer.concat([line, Buffer.from('later\n')])));
+});
+
+test('A plugin can return many lines in one record for a small tail', async () => {
+  const container = { hostConfig: { LogConfig: { Type: 'example-plugin' } }, logPluginRead: true };
+  const runtime = { async *readPluginLogs() {
+    yield { stream: 1, content: Buffer.from('x\n'.repeat(150_000) + 'last\n') };
+  } };
+  const output = await readContainerLogs(container, runtime, { streams: [1], tail: 2, tty: true });
+  assert.equal(output.toString(), 'x\nlast\n');
+});
+
+test('Cancelling a plugin snapshot stops the reader while it is collecting the tail', async () => {
+  const container = { hostConfig: { LogConfig: { Type: 'example-plugin' } }, logPluginRead: true };
+  const controller = new AbortController();
+  let closed = false;
+  const runtime = { async *readPluginLogs(_container, { signal }) {
+    assert.equal(signal, controller.signal);
+    try {
+      yield { stream: 1, content: Buffer.from('first\n') };
+      controller.abort();
+      signal.throwIfAborted();
+    } finally {closed = true;}
+  } };
+  const output = streamContainerLogs(container, runtime, { streams: [1], tail: 1, tty: true }, controller.signal);
+  assert.deepEqual(await Array.fromAsync(output), []);
+  assert.ok(closed);
 });

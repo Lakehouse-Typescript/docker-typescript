@@ -7,6 +7,7 @@ import { logTimeFromNanoseconds, parseLogTime } from './log-time.js';
 import { type ContainerLogStream } from './log-writer.js';
 
 type LogDriver = 'json-file' | 'local';
+type JsonLogTime = { text: string; value: number | undefined };
 /** A log file and how far it has been read. A compressed one is only read as a whole. */
 export type DriverLogFile = { readonly format: LogDriver; readonly handle: FileHandle; readonly compressed: boolean; position: number; limit: number; records?: number };
 
@@ -83,6 +84,7 @@ async function countRecords(file: DriverLogFile): Promise<number> {
 /** Decodes the records that are complete with each piece of a log file, and tells how long they are. */
 function recordDecoder(driver: LogDriver, streams: readonly ContainerLogStream[]) {
   const parts: Buffer[] = [];
+  const jsonTime: JsonLogTime = { text: '', value: undefined };
   let pending = 0;
   let size = 0;
   return (bytes: Buffer): Readonly<{ chunks: LogChunk[]; length: number }> => {
@@ -117,8 +119,9 @@ function recordDecoder(driver: LogDriver, streams: readonly ContainerLogStream[]
         stop = record.length;
       }
       if (driver === 'local' && record.readUInt32BE(stop - 4) !== size) {throw new Error('Invalid local log record boundary');}
-      const entry = driver === 'json-file' ? decodeJson(record.subarray(start, stop - 1)) : decodeLocal(record.subarray(start + 4, stop - 4));
-      if (entry && streams.includes(entry.stream)) {chunks.push(entry);}
+      const entry = driver === 'json-file' ? decodeJson(record.subarray(start, stop - 1), streams, jsonTime)
+        : decodeLocal(record.subarray(start + 4, stop - 4), streams);
+      if (entry) {chunks.push(entry);}
       offset = end;
     }
     if (offset < bytes.length) {
@@ -242,50 +245,82 @@ function logChunk(stream: ContainerLogStream, content: Buffer, time: number | un
   return { stream, content, continues, ...(time !== undefined ? { time } : {}), ...(ends ? { ends } : {}) };
 }
 
-function decodeJson(bytes: Buffer): LogChunk | undefined {
+function decodeJson(bytes: Buffer, streams: readonly ContainerLogStream[], time: JsonLogTime): LogChunk | undefined {
   try {
     const value = JSON.parse(bytes.toString('utf8')) as { stream?: unknown; log?: unknown; time?: unknown; logBytes?: unknown; continues?: unknown };
     if ((value.stream !== 'stdout' && value.stream !== 'stderr') || typeof value.log !== 'string' || typeof value.time !== 'string') {return undefined;}
-    return logChunk(value.stream === 'stdout' ? 1 : 2, typeof value.logBytes === 'string' ? Buffer.from(value.logBytes, 'base64') : Buffer.from(value.log),
-      parseLogTime(value.time), value.continues === true);
+    const stream = value.stream === 'stdout' ? 1 : 2;
+    if (!streams.includes(stream)) {return undefined;}
+    // A write batch uses the same timestamp for every line.
+    if (time.text !== value.time) {
+      time.text = value.time;
+      time.value = parseLogTime(value.time);
+    }
+    return logChunk(stream, typeof value.logBytes === 'string' ? Buffer.from(value.logBytes, 'base64') : Buffer.from(value.log),
+      time.value, value.continues === true);
   } catch {return undefined;}
 }
 
 /** Reads the fields of a protobuf message, or undefined if it has a type of field that a log does not have. */
-function decodeFields(bytes: Buffer): Map<number, bigint | Buffer> | undefined {
-  const fields = new Map<number, bigint | Buffer>();
+function decodeFields(bytes: Buffer): (bigint | Buffer | undefined)[] | undefined {
+  const fields: (bigint | Buffer | undefined)[] = [];
   let offset = 0;
   const readVarint = (): bigint => {
-    let result = 0n;
-    for (let shift = 0n; shift < 70n && offset < bytes.length; shift += 7n) {
+    // Seven groups of seven bits fit losslessly in a number. Only combine
+    // the two halves as bigints for large values such as nanosecond times.
+    let low = 0;
+    for (let scale = 1; scale < 2 ** 49 && offset < bytes.length; scale *= 128) {
       const byte = bytes[offset++]!;
-      result |= BigInt(byte & 127) << shift;
-      if (!(byte & 128)) {return result;}
+      low += (byte & 127) * scale;
+      if (!(byte & 128)) {return BigInt(low);}
+    }
+    let high = 0;
+    for (let shift = 0; shift < 21 && offset < bytes.length; shift += 7) {
+      const byte = bytes[offset++]!;
+      high |= (byte & 127) << shift;
+      if (!(byte & 128)) {return (BigInt(high) << 49n) | BigInt(low);}
     }
     throw new Error('Invalid local log record');
   };
+  const readNumber = (): number => bytes[offset]! < 128 ? bytes[offset++]! : Number(readVarint());
   while (offset < bytes.length) {
-    const tag = Number(readVarint());
+    const tag = readNumber();
+    const field = tag >>> 3;
     const wire = tag & 7;
-    if (wire === 0) {fields.set(tag >>> 3, readVarint());}
-    else if (wire === 2) {
-      const size = Number(readVarint());
+    // The log and its partial metadata use fields 1 through 5. Skip
+    // attributes and unknown fields without allocating views of their data.
+    if (wire === 0) {
+      const value = readVarint();
+      if (field <= 5) {fields[field] = value;}
+    } else if (wire === 2) {
+      const size = readNumber();
       if (!Number.isSafeInteger(size) || offset + size > bytes.length) {return undefined;}
-      fields.set(tag >>> 3, bytes.subarray(offset, offset + size));
+      if (field <= 5) {fields[field] = bytes.subarray(offset, offset + size);}
       offset += size;
     } else {return undefined;}
   }
   return fields;
 }
 
-function decodeLocal(bytes: Buffer): LogChunk | undefined {
+const STDOUT = Buffer.from('stdout');
+const STDERR = Buffer.from('stderr');
+
+function decodeLocal(bytes: Buffer, streams?: readonly ContainerLogStream[]): LogChunk | undefined {
   try {
     const fields = decodeFields(bytes);
-    const [source, time, line, partial, metadata] = [1, 2, 3, 4, 5].map((field) => fields?.get(field));
-    const stream = String(source) === 'stdout' ? 1 : String(source) === 'stderr' ? 2 : undefined;
-    if (!stream || !Buffer.isBuffer(line)) {return undefined;}
+    if (!fields) {return undefined;}
+    const [, source, time, line, partial, metadata] = fields;
+    if (!Buffer.isBuffer(source) || !Buffer.isBuffer(line)) {return undefined;}
+    let stream: ContainerLogStream;
+    if (source.equals(STDOUT)) {stream = 1;}
+    else if (source.equals(STDERR)) {stream = 2;}
+    else {return undefined;}
+    if (streams && !streams.includes(stream)) {return undefined;}
     const part = Buffer.isBuffer(metadata) ? decodeFields(metadata) : undefined;
-    const content = !partial || part?.get(1) === 1n ? Buffer.concat([line, Buffer.from('\n')]) : Buffer.from(line);
-    return logChunk(stream, content, typeof time === 'bigint' ? logTimeFromNanoseconds(time) : undefined, Number(part?.get(3) ?? 0) > 1);
+    const newline = !partial || part?.[1] === 1n;
+    const content = Buffer.allocUnsafe(line.length + Number(newline));
+    line.copy(content);
+    if (newline) {content[line.length] = 0x0a;}
+    return logChunk(stream, content, typeof time === 'bigint' ? logTimeFromNanoseconds(time) : undefined, Number(part?.[3] ?? 0) > 1);
   } catch {return undefined;}
 }
