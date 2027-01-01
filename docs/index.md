@@ -5,10 +5,10 @@ capabilities.
 
 ## Run the engine
 
-- [Run the daemon](daemon.md) — Install prerequisites, configure listeners, and work with volumes.
-- [Build images](builds.md) — Use Compose, Buildx, exports, and build caches.
+- [Run the daemon](daemon.md) · Install prerequisites, configure listeners, and work with volumes.
+- [Build images](builds.md) · Use Compose, Buildx, exports, and build caches.
 
 ## Reference
 
-- [Local development](development.md) — Run the project and integration checks.
-- [Capabilities](capabilities.md) — Review the supported Engine API and runtime behavior.
+- [Local development](development.md) · Run the project and integration checks.
+- [Capabilities](capabilities.md) · Review the supported Engine API and runtime behavior.

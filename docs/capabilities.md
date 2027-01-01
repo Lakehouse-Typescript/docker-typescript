@@ -40,14 +40,14 @@
   `GET /system/df?type=build-cache&verbose=1` lists cached build states, and
   `POST /build/prune` supports ID, parent, type, description, age, and usage
   filters, along with reserved, maximum-used, and minimum-free byte targets. A `label` filter on `docker system prune`
-  keeps the whole build cache, because cached states have no labels.
+  keeps the whole build cache, because cached states are unlabeled.
   Buildx reads and prunes the same cache through the BuildKit `DiskUsage` and `Prune` calls.
 - Export images as Docker-compatible tar archives with an OCI image layout, and
   load Docker or OCI archives into the local content store. OCI imports verify
   content digests and support multi-platform indexes and platform selection.
 - Report uncompressed image sizes and the sizes that images share. An image with several platforms has one entry for each
   tag. `docker system df` counts a shared layer once.
-- Run container processes as any user of the image, also [without root](daemon.md#run-without-root) when the daemon user has
+- Run container processes as any user of the image, including in [rootless mode](daemon.md#run-without-root) when the daemon user has
   subordinate IDs.
 - Create containers from image layers, mount local volumes, bind mounts, and
   tmpfs paths, and manage container start, stop, restart, kill, pause, unpause,
@@ -161,7 +161,7 @@
   default, while `tasks.<service>` and DNSRR return task addresses. Ingress
   published ports route to running tasks on every node, with dynamic published
   ports allocated from 30000 through 32767. `PublishMode=host` publishes a port
-  on the node running its task. The [daemon guide](daemon.md#swarm) lists what differs without root.
+  on the node running its task. The [daemon guide](daemon.md#swarm) describes rootless mode.
 - Encrypt Swarm secret payloads at rest and omit secret data from API inspection
   and listing responses.
 - Deliver Swarm secrets and configs into task containers as read-only files

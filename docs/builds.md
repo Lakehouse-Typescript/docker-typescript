@@ -82,8 +82,8 @@ Variables from `--build-arg` count in `FROM` only when an `ARG` before the first
 Clients send only the files that a build uses. A rebuild after a change of other files starts from the cache.
 
 A step runs again when something that it uses has changed: the files below it, its instruction, the variables in scope of a
-`RUN`, or the content, owners, and modes of its sources. Changed labels, commands, exposed ports, timestamps, and secrets do
-not run later steps again. `ADD <url>` downloads the file on every build and compares its content.
+`RUN`, or the content, owners, and modes of its sources. Changed labels, commands, exposed ports, timestamps, and secrets
+preserve the cache for later steps. `ADD <url>` downloads the file on every build and compares its content.
 
 Client proxy settings such as `HTTP_PROXY` and `NO_PROXY` reach `RUN` steps through the environment.
 They stay out of the image, and cached steps remain reusable when those settings change.
@@ -94,7 +94,7 @@ the image.
 
 ## Dockerfile checks
 
-`docker build --check .` reports problems without building. All other builds print them as warnings, also when the build
+`docker build --check .` checks the build definition only and reports any problems. All other builds print them as warnings, also when the build
 fails. The daemon knows the 22 checks of BuildKit, such as `UndefinedVar` and `SecretsUsedInArgOrEnv`.
 
 Choose checks at the top of a Dockerfile:

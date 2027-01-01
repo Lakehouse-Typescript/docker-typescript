@@ -5,7 +5,7 @@ On this page
 - [Requirements](#requirements)
 - [Start the daemon](#start-the-daemon)
 - [Read daemon events](#read-daemon-events)
-- [Run without root](#run-without-root)
+- [Run in rootless mode](#run-without-root)
 - [Networks and ports](#networks-and-ports)
 - [Swarm](#swarm)
 - [Native containerd snapshots](#native-containerd-snapshots)
@@ -63,7 +63,7 @@ with `--init-path`.
 Set the default logging driver with `--log-driver` and repeat `--log-opt
 key=value` to supply its options.
 
-The daemon reports a startup warning when the `ip` command is unavailable.
+The daemon reports a startup warning if the `ip` command is absent.
 Install `iproute2` and add `ip` to `PATH` to enable bridge networking.
 
 On shutdown, the daemon stops running containers. Containers with `always` or
@@ -78,14 +78,14 @@ The daemon tracks kernel OOM kills through Linux cgroup counters. Systemd 259
 and later retain scope counts through exit. On earlier systemd releases, the
 daemon uses a dedicated child slice to retain the hierarchical kernel count
 when cgroup v2 accounting is available. The slice is removed when the
-container exits. When slice creation is unavailable, the daemon continues
+container exits. If slice creation fails, the daemon continues
 tracking the live cgroup counter.
 
 Rootless system information reflects the controllers available to the daemon's
 cgroup. On systems using cgroupfs, a rootless daemon lets runc choose the
 default cgroup path. Set `--cgroup-parent` to select a delegated parent.
 Container creation and resource updates report Docker-compatible
-warnings when a requested memory limit or reservation is unavailable.
+warnings for requested memory limits or reservations outside the host’s capabilities.
 Memory limits and reservations start at 6 MiB. A swap limit can be supplied
 with a memory limit when creating a container or independently during an update.
 For a new container, the default combined memory and swap limit is twice the
@@ -118,7 +118,9 @@ The daemon also accepts `seccomp=unconfined`, `seccomp=<profile.json>`, `apparmo
 `host-gateway` in `--add-host` stands for the gateway of the default bridge network. A rootless daemon keeps containers
 away from services on the host's loopback and bridge addresses, so use another address of the host to reach them.
 
-## Run without root
+<a id="run-without-root"></a>
+
+## Run in rootless mode
 
 Start the daemon as an ordinary user. It creates a user namespace in which that user is root, so root in a
 container has the rights of the daemon user on the host.
@@ -136,7 +138,7 @@ If there are none, add a range and restart the daemon:
 sudo usermod --add-subuids 100000-165535 --add-subgids 100000-165535 "$(id -un)"
 ```
 
-Without subordinate IDs, or with `--no-subordinate-ids`, containers can only run as root, and the daemon says so when it
+When subordinate IDs are absent or `--no-subordinate-ids` is set, containers run only as root. The daemon reports this when it
 starts. It then keeps the file owners that an image asks for in a file next to each root filesystem. A data directory
 from such a daemon can move on to subordinate IDs. The other direction is refused, because the files already belong to
 subordinate users.
@@ -158,8 +160,8 @@ Use a rootful daemon for network driver plugins, a shared Swarm ingress network 
 
 ## Networks and ports
 
-Published ports accept ranges, such as `-p 8000-8010:80`, and IPv6 addresses, such as `-p '[::1]:8080:80'`. Without an
-address, a rootless daemon publishes on IPv4 and IPv6, and a rootful daemon on IPv4.
+Published ports accept ranges, such as `-p 8000-8010:80`, and IPv6 addresses, such as `-p '[::1]:8080:80'`. By
+default, a rootless daemon publishes on IPv4 and IPv6, and a rootful daemon on IPv4.
 
 `docker network rm` deletes only bridges that the daemon created. A bridge of your own that a network uses through
 `com.docker.network.bridge.name` stays. Networks that only stopped containers use count as unused for `docker network rm`
@@ -171,21 +173,21 @@ Containers can share the network of another container with `--network container:
 
 ## Swarm
 
-`docker swarm`, `docker service`, `docker stack`, `docker node`, `docker secret`, and `docker config` work with and without
-root. The manager is a single node, and other nodes join it as workers.
+`docker swarm`, `docker service`, `docker stack`, `docker node`, `docker secret`, and `docker config` work in both rootless and
+rootful modes. The manager is a single node, and other nodes join it as workers.
 
 - Updates and rollbacks follow `--update-*` and `--rollback-*`: a few tasks at a time, with a delay, a monitoring time, and
   the chosen action after a failure.
 - A failed or unhealthy task is replaced under its restart policy, and `docker service ps` shows the earlier ones.
-- Draining a node moves its tasks: each new task starts when the old one has ended. The tasks of a node that sends no
-  heartbeat for 15 seconds start on other nodes. A manager that restarts within that time finds the tasks of its workers
+- Draining a node moves its tasks: each new task starts when the old one has ended. After a 15-second gap in a node’s
+  heartbeats, its tasks start on other nodes. A manager that restarts within that time finds the tasks of its workers
   unchanged, and learns what happened to them meanwhile.
 - Workers receive the registry credentials of `--with-registry-auth`.
 - `docker service logs` collects logs from reachable nodes and names any unreachable ones.
   Nodes retain containers and logs for completed tasks while `docker service ps` lists those tasks.
 - Overlay networks take their subnets from `--default-addr-pool`, or from `10.0.0.0/8`.
 - `docker swarm init --force-new-cluster` keeps services, secrets, workers, and join tokens, and takes over new addresses.
-- With `--autolock`, a manager that restarts runs no tasks until `docker swarm unlock`.
+- With `--autolock`, a restarting manager pauses tasks until `docker swarm unlock`.
 - `docker swarm leave` removes the containers and networks of the swarm from the node.
 
 Services get a virtual IP address on each of their networks. Containers on another node reach it only when bridged traffic

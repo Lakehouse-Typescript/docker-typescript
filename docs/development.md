@@ -26,7 +26,7 @@ DOCKER_TYPESCRIPT_ROOTLESS_TEST=1 DOCKER_TYPESCRIPT_COMPOSE_TEST=1 npm test
 The second command also exercises Docker Compose when its CLI plugin is installed.
 
 The rootless checks with several users need subordinate IDs for your user, as described in
-[Run without root](daemon.md#run-without-root).
+[Run in rootless mode](daemon.md#run-without-root).
 
 To exercise native snapshots with a private containerd instance, run the following as an
 unprivileged Linux user with `containerd`, `ctr`, Docker Buildx, and BusyBox installed.
@@ -91,8 +91,8 @@ pass the other build's `dist` directory as the first argument. The script
 alternates the builds, checks the output bytes
 and reports median elapsed and CPU times over 11 runs after two warmups.
 
-The short-line workload replays 25,000 lines from a single write batch with
-and without timestamps. The 4 MiB case stresses a single record split across
+The short-line workload replays 25,000 lines from a single write batch in
+timestamped and plain formats. The 4 MiB case stresses a single record split across
 many reads. The engine normally splits long lines into smaller records.
 Both workloads include file reads and Docker framing. They exclude HTTP
 and container startup.
