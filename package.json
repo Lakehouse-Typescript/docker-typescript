@@ -98,7 +98,7 @@
     "@aws-sdk/client-cloudwatch-logs": ">=3.1190.0",
     "@aws-sdk/credential-provider-http": ">=3.973.0",
     "@aws-sdk/credential-provider-imds": ">=3.370.0",
-    "gcp-metadata": ">=9.3.0",
+    "gcp-metadata": ">=7.0.1",
     "google-auth-library": ">=11.4.1"
   },
   "peerDependenciesMeta": {

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { PassThrough, Readable } from 'node:stream';
+import { PassThrough, Readable, Writable } from 'node:stream';
 import test from 'node:test';
 import { createGunzip, gzipSync } from 'node:zlib';
 import { feedProcess } from '../dist/engine/process-input.js';
@@ -22,6 +22,23 @@ test('A process gets the whole stream', async () => {
   const packed = start('cat');
   await feedProcess(packed.child.stdin, Readable.from([gzipSync('content')]), { through: createGunzip() });
   assert.deepEqual(await packed.ended, { code: 0, output: 'content' });
+});
+
+test('A slow process gets every queued chunk after the source ends', async () => {
+  const received = [];
+  const input = new Writable({
+    write(chunk, _encoding, done) {
+      setImmediate(() => {
+        received.push(chunk.toString());
+        done();
+      });
+    },
+  });
+  const closed = once(input, 'close');
+  await feedProcess(input, Readable.from(['one', 'two', 'three']));
+  await closed;
+  assert.deepEqual(received, ['one', 'two', 'three']);
+  assert.equal(input.writableFinished, true);
 });
 
 test('A process that stops reading early tells with its exit status whether that is an error', async () => {

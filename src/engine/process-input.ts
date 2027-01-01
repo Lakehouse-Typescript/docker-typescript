@@ -21,8 +21,10 @@ export async function feedProcess(input: Writable, source: Readable | AsyncItera
   options: Readonly<{ through?: Duplex; signal?: AbortSignal | undefined }> = {}): Promise<void> {
   input.on('error', () => undefined);
   const write = async (chunks: AsyncIterable<Uint8Array>, transfer?: Readonly<{ signal: AbortSignal }>): Promise<void> => {
-    // Node aborts this signal for every reason that ends the pipeline early.
-    transfer?.signal.addEventListener('abort', () => input.destroy(), { once: true });
+    // Pipeline also aborts its internal signal on success. Let end() flush queued writes.
+    transfer?.signal.addEventListener('abort', () => {
+      if (!input.writableEnded) {input.destroy();}
+    }, { once: true });
     for await (const chunk of chunks) {
       if (input.destroyed) {return;}
       if (!input.write(chunk)) {await roomIn(input);}
