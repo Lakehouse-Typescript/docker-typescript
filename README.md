@@ -35,6 +35,8 @@ daemon, add `--global` to the install command.
 | `awslogs` | `npm install @aws-sdk/client-cloudwatch-logs @aws-sdk/credential-provider-http @aws-sdk/credential-provider-imds` |
 | `gcplogs` | `npm install google-auth-library gcp-metadata` |
 
+When sharing a project with MongoDB 7.10, install `google-auth-library` and `gcp-metadata@^7.0.1` for `gcplogs`. Google Auth can install its own newer metadata dependency. Docker TypeScript 0.5.0 required version 9.3 or later and conflicted with the MongoDB driver.
+
 ## Connect to an existing daemon
 
 Install the client with `npm install docker-typescript`. Save this as `version.mjs` and run `node version.mjs`. The script prints the API version from `DOCKER_HOST` or the default socket at `/var/run/docker.sock`.
