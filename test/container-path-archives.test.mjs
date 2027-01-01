@@ -438,3 +438,15 @@ test('Disconnecting an archive reader terminates its tar process', async (t) => 
     assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
   } finally {process.env.PATH = oldPath;}
 });
+
+test('A signalled tar cannot complete a partial export', async (t) => {
+  const { root, container } = await fixture(t);
+  await writeFile(join(root, 'tar'), '#!/bin/sh\nprintf partial\nkill -TERM $$\n', { mode: 0o700 });
+  const previous = process.env.PATH;
+  process.env.PATH = root;
+  try {
+    const archive = await exportContainer(container);
+    await assert.rejects(archiveBytes(archive), { statusCode: 500 });
+    await assert.rejects(archive.finished, { statusCode: 500 });
+  } finally {process.env.PATH = previous;}
+});

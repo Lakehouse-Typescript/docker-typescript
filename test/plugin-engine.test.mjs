@@ -670,6 +670,17 @@ test('Plugin upgrades restore the previous rootfs when the new rootfs cannot be 
     manifestDigest: 'sha256:' + 'b'.repeat(64), layers: [] });
   plugins.unpackPulledRootfs = async () => join(root, 'missing-rootfs');
 
+  const directory = join(engineConfig.dataRoot, 'plugins', plugin.Id);
+  const current = join(directory, 'rootfs');
+  const backup = join(directory, 'rootfs-upgrade-backup');
+  await rename(current, backup);
+  await assert.rejects(plugins.upgrade('rollback', 'demo:v2', []), { code: 'ENOENT' });
+  assert.equal(await readFile(installedFile, 'utf8'), 'fixture');
+
+  await rename(current, backup);
+  await mkdir(current);
+  await writeFile(installedFile, 'uncommitted');
+  await writeFile(join(directory, 'rootfs-upgrade-generation'), 'pending');
   await assert.rejects(plugins.upgrade('rollback', 'demo:v2', []), { code: 'ENOENT' });
   assert.equal(await readFile(installedFile, 'utf8'), 'fixture');
 });
@@ -1046,4 +1057,35 @@ test('Plugin startup rejects malformed persisted metadata', async (t) => {
     }
   }
   await writeFile(recordPath, JSON.stringify(original));
+});
+
+test('Plugin startup reconciles the filesystem swap with the committed generation', async (t) => {
+  const { plugins, archive, engineConfig, images, events } = await pluginFixture(t);
+  for (const committed of [false, true]) {
+    const name = committed ? 'committed' : 'interrupted';
+    await plugins.createFromArchive(name, Readable.from(archive));
+    const { Id } = await plugins.inspect(name);
+    const directory = join(engineConfig.dataRoot, 'plugins', Id);
+    const current = join(directory, 'rootfs');
+    await rename(current, join(directory, 'rootfs-upgrade-backup'));
+    await mkdir(current);
+    await writeFile(join(current, 'plugin'), 'replacement');
+    await writeFile(join(directory, 'rootfs-upgrade-generation'), 'new');
+    if (committed) {
+      const file = join(engineConfig.dataRoot, 'plugins', 'records', Id + '.json');
+      const record = JSON.parse(await readFile(file, 'utf8'));
+      await writeFile(file, JSON.stringify({ ...record, rootfsGeneration: 'new' }));
+    }
+  }
+  const restored = new PluginEngine(engineConfig, images, events);
+  await restored.initialize();
+  try {
+    for (const [name, expected] of [['interrupted', 'fixture'], ['committed', 'replacement']]) {
+      const { Id } = await restored.inspect(name);
+      const directory = join(engineConfig.dataRoot, 'plugins', Id);
+      assert.equal(await readFile(join(directory, 'rootfs', 'plugin'), 'utf8'), expected);
+      await assert.rejects(access(join(directory, 'rootfs-upgrade-backup')), { code: 'ENOENT' });
+      await assert.rejects(access(join(directory, 'rootfs-upgrade-generation')), { code: 'ENOENT' });
+    }
+  } finally {await restored.shutdown();}
 });

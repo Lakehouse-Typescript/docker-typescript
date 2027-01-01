@@ -313,7 +313,10 @@ test('pushing a complete multi-platform image publishes its index after its mani
     const shared = await store.find('example:multi', 'linux/amd64');
     const other = await createImageIndex(store, [shared, third]);
     await store.tag(other.id, host + '/example', 'other', true);
-    await pushImage(store, host + '/example', { tag: 'multi', insecureRegistries: [host] });
+    await assert.rejects(pushImage(store, host + '/example:multi', { tag: 'other' }), { statusCode: 400 });
+    await assert.rejects(pushImage(store, host + '/example@' + index.digest), { statusCode: 400 });
+    await pushImage(store, host + '/example:multi', { insecureRegistries: [host] });
+    assert.equal(uploads.some(entry => entry.path.endsWith('/manifests/other')), false);
     const manifestUploads = uploads.filter((entry) => entry.path.includes('/manifests/'));
     assert.deepEqual(new Set(manifestUploads.slice(0, -1).map((entry) => entry.digest)), new Set(manifests.map((entry) => entry.digest)));
     assert.equal(manifestUploads.at(-1).path, '/v2/example/manifests/multi');

@@ -6,7 +6,7 @@ Node.js 22.15+ · [`docker-typescript` on npm](https://www.npmjs.com/package/doc
 
 ## Quick start
 
-You’ll need Linux, Node.js 22.15+, the Docker CLI and `runc`. The [host requirements](docs/daemon.md#requirements) list the system tools for each setup, including `iproute2` for bridge networks.
+Connect the Docker CLI to a local daemon and check its API version. Use Linux, Node.js 22.15+, the Docker CLI and `runc`. The [host requirements](docs/daemon.md#requirements) list the system tools for each setup, including `iproute2` for bridge networks.
 
 In one terminal, install and start the daemon. Use the `dockerd-ts` alias to select the TypeScript version if you also have Docker installed.
 
@@ -50,7 +50,7 @@ console.log((await docker.version()).ApiVersion);
 
 ## Command line
 
-Use `dockerd-ts --help` for options and `dockerd-ts --version` to check the installed version.
+Run `dockerd-ts --help` to see available options. Run `dockerd-ts --version` to check the installed version.
 
 Use the `dockerd-ts` alias when you have another Docker daemon on your path. Check the socket and data directory options before starting a second instance. [Containerd](https://github.com/Lakehouse-Typescript/containerd-typescript) shows how content is organized by namespace.
 
@@ -58,7 +58,18 @@ Use the `dockerd-ts` alias when you have another Docker daemon on your path. Che
 
 ## Install from source
 
-From the repository root, install this checkout in a temporary project. The last command prints the version of the installed `dockerd-ts` CLI.
+### Run the local CLI
+
+After `npm install` and `npm run build` in the repository root, use these commands to see the options and version for `dockerd`.
+
+```sh
+npm run --silent cli -- --help
+npm run --silent cli -- --version
+```
+
+### Test the npm archive
+
+Pack the checkout and install the archive in a temporary project. The final command prints the version of `dockerd-ts` from that project.
 
 ```sh
 npm install

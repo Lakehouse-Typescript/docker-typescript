@@ -149,6 +149,7 @@ test('Attach replays logs and handles detach keys across input chunks', { timeou
     { statusCode: 409 });
   container.config.OpenStdin = true;
 
+  container.config.Tty = true;
   const attach = await prepareContainerAttach(store, engine.runtime, container.id,
     new URLSearchParams('stream=1&stdin=1&stdout=1&detachKeys=ctrl-p,ctrl-q'));
   const input = new PassThrough();
@@ -168,6 +169,7 @@ test('Attach replays logs and handles detach keys across input chunks', { timeou
 
 test('Attach releases stdin on cancellation, detach, and normal completion', { timeout: 10_000 }, async (t) => {
   const { container, engine, writer, stdin } = await fixture(t);
+  container.config.Tty = true;
   container.config.StdinOnce = true;
   const session = await engine.prepareAttach(container.id, new URLSearchParams('stream=1&stdin=1&stdout=1'));
   const received = [];
@@ -228,6 +230,7 @@ test('Container engine forwards resize, attach and stdin operations', async (t) 
 
 test('Attach accepts literal, control and DEL detach sequences', { timeout: 10000 }, async (t) => {
   const { container, store, engine } = await fixture(t);
+  container.config.Tty = true;
   for (const [keys, bytes, expected] of [
     ['a,!', [97, 33], 'before'],
     ['DEL', [127], 'before'],
@@ -262,6 +265,7 @@ test('Attach accepts literal, control and DEL detach sequences', { timeout: 1000
 
 test('Attach preserves binary stdin and overlapping detach prefixes at every split', { timeout: 10000 }, async (t) => {
   const { container, store, engine } = await fixture(t);
+  container.config.Tty = true;
   container.config.StdinOnce = true;
   const prefix = Buffer.from([0, 255, 128, 10]);
   const body = Buffer.from('ababababcignored');
@@ -366,6 +370,7 @@ test('Attach unpipes stdin after it closes and ignores input after detach', { ti
 
   const detachingStdin = new PassThrough();
   engine.runtime.stdin = () => detachingStdin;
+  container.config.Tty = true;
   const detaching = await prepareContainerAttach(store, engine.runtime, container.id,
     new URLSearchParams('stream=1&stdin=1&detachKeys=ctrl-p,ctrl-q'));
   const detachingInput = new PassThrough();
@@ -413,4 +418,20 @@ test('Following logs stops at the requested time and flushes a part of a long li
   const result = await next;
   assert.deepEqual(frames([result.value]), [[1, 'x'.repeat(16 * 1024)]]);
   assert.equal((await stream.next()).done, true);
+});
+
+test('Non-TTY attach preserves detach bytes across chunks', async (t) => {
+  const { container, engine, stdin } = await fixture(t);
+  const session = await engine.prepareAttach(container.id, new URLSearchParams('stream=1&stdin=1'));
+  const input = new PassThrough();
+  const controller = new AbortController();
+  const received = [];
+  stdin.on('data', chunk => received.push(chunk));
+  const running = session.run(input, async () => {}, controller.signal, () => assert.fail('unexpected detach'));
+  input.write(Buffer.from([97, 16]));
+  input.end(Buffer.from([17, 98]));
+  await once(input, 'end');
+  controller.abort();
+  await running;
+  assert.deepEqual(Buffer.concat(received), Buffer.from([97, 16, 17, 98]));
 });

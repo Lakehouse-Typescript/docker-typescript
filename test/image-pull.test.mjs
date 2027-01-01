@@ -246,3 +246,15 @@ test('Parses OCI documents and platform aliases with useful errors', () => {
   assert.equal(config.architecture, 'amd64');
   assert.deepEqual(config.history, [{ created: 'today', created_by: 'RUN', author: 'author', comment: 'note', empty_layer: true }]);
 });
+
+test('A missing zstd executable returns a layer verification error', async (t) => {
+  const empty = await mkdtemp(join(tmpdir(), 'docker-ts-no-zstd-'));
+  t.after(() => rm(empty, { recursive: true, force: true }));
+  const previous = process.env.PATH;
+  process.env.PATH = empty;
+  try {
+    await assert.rejects(layerDiffId({ blobPath: () => join(empty, 'blob') },
+      { mediaType: 'application/vnd.oci.image.layer.v1.tar+zstd', digest: 'layer' }),
+    (error) => error.statusCode === 502 && error.cause.code === 'ENOENT');
+  } finally {process.env.PATH = previous;}
+});

@@ -94,3 +94,28 @@ test('Remote Git contexts select branches and revisions and package subdirectori
   await failedPackage.cleanup();
   assert.deepEqual((await readdir(root)).filter((entry) => entry.startsWith('.remote-build-')), []);
 });
+
+test('Remote Git contexts read an older pinned commit', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'docker-ts-pin-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const repo = join(root, 'repo');
+  const git = (...args) => execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=test@example.org',
+    '-c', 'commit.gpgsign=false', ...args], { cwd: repo, encoding: 'utf8' }).trim();
+  await mkdir(repo);
+  git('init', '-q');
+  for (const value of ['first', 'second']) {
+    await writeFile(join(repo, 'value'), value);
+    git('add', 'value');
+    git('commit', '-qm', value);
+  }
+  const url = 'https://example.invalid/build.git';
+  const env = { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'url.file://' + repo + '.insteadOf', GIT_CONFIG_VALUE_0: url };
+  for (const [key, value] of Object.entries(env)) {
+    const previous = process.env[key];
+    t.after(() => {if (previous === undefined) {delete process.env[key];} else {process.env[key] = previous;}});
+    process.env[key] = value;
+  }
+  const context = await openRemoteBuildContext(root, url + '#' + git('rev-parse', 'HEAD^'));
+  const bytes = await consume(context);
+  assert.equal(execFileSync('tar', ['-xOf', '-', './value'], { input: bytes }).toString(), 'first');
+});

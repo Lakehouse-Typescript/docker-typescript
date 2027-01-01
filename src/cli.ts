@@ -88,7 +88,7 @@ function printHelp(): void {
     '      --containerd-address <path>             Use a containerd native snapshotter',
     '      --ctr-binary <path>                     Containerd client executable',
     '  -h, --help                                Show this help',
-    '      --version                             Print version',
+    '      --version                             Print the installed version',
     '',
     'Example:',
     `  ${cliName} --host unix:///tmp/engine.sock --data-root ./engine-data`,

@@ -998,11 +998,13 @@ export async function openRemoteBuildContext(dataRoot: string, remote: string, s
     if (looksLikeGit(remoteAddress)) {
       const repository = join(transfer, 'repository');
       const [reference, subdirectory] = fragment.split(':', 2);
-      const args = ['clone', '--depth=1'];
-      if (reference && !/^[a-f0-9]{7,40}$/i.test(reference)) {args.push('--branch', reference);}
+      // A commit can be older than the branch tip or belong to another branch.
+      const pinned = reference && /^[a-f0-9]{7,40}$/i.test(reference);
+      const args = pinned ? ['clone', '--no-checkout'] : ['clone', '--depth=1'];
+      if (reference && !pinned) {args.push('--branch', reference);}
       args.push(remoteAddress.replace(/^git\+/, ''), repository);
       await runCommand(args, signal);
-      if (reference && /^[a-f0-9]{7,40}$/i.test(reference)) {await runCommand(['-C', repository, 'checkout', reference], signal);}
+      if (reference && pinned) {await runCommand(['-C', repository, 'checkout', reference], signal);}
       const context = subdirectory ? safeContextName(subdirectory) : '';
       const contextRoot = context ? resolve(repository, context) : repository;
       if (contextRoot !== repository && !contextRoot.startsWith(repository + sep)) {throw new ImageEngineError(400, 'Remote Git context path escapes its repository');}
@@ -1288,7 +1290,9 @@ async function applyBuildInstructionWithCache(
       if (instructionChangesRootfs(instruction.name) && !(instruction.name === 'WORKDIR' && stage.config.WorkingDir === '/')) {delete stage.nativeNodes;}
     }
     if (stage.nativeEnvironment && instruction.name === 'ENV') {
-      for (const [name, value] of stage.environment) {stage.nativeEnvironment.set(name, value);}
+      for (const [name, value] of stage.environment) {
+        if (!stage.argsAfterEnvironment.has(name)) {stage.nativeEnvironment.set(name, value);}
+      }
     } else if (stage.nativeEnvironment && instruction.name === 'ARG') {
       for (const { name } of parseArguments(instruction)) {
         const value = stage.buildArgs.get(name);
@@ -2275,7 +2279,7 @@ async function prepareRunMounts(
   const temporaryRoots: string[] = [];
   const sshCleanups: Array<() => Promise<void>> = [];
   const releaseLocks: Array<() => void> = [];
-  const lockedCaches = new Set<string>();
+  const cacheRoot = join(images.dataRoot, 'build-cache-v2', 'run-mounts');
   let sensitive = false;
   let sshMountIndex = 0;
   const cleanup = async (): Promise<void> => {
@@ -2284,6 +2288,9 @@ async function prepareRunMounts(
     for (const path of temporaryRoots.reverse()) {await rm(path, { recursive: true, force: true }).catch(() => undefined);}
   };
   try {
+    const locked = mounts.flatMap((mount) => mount.type === 'cache' && mount.sharing === 'locked'
+      ? [mount.id ?? mount.target] : []);
+    releaseLocks.push(await lockRunCaches(cacheRoot, locked, options.signal));
     for (const mount of mounts) {
       if (mount.type === 'secret') {
         sensitive = true;
@@ -2352,15 +2359,8 @@ async function prepareRunMounts(
       if (mount.type === 'cache') {
         const id = mount.id ?? mount.target;
         const key = mount.sharing === 'private' ? stage.buildId + '\0' + id : id;
-        const cacheRoot = join(images.dataRoot, 'build-cache-v2', 'run-mounts');
         await mkdir(cacheRoot, { recursive: true, mode: 0o700 });
-        const cacheHash = createHash('sha256').update(key).digest('hex');
-        const cachePath = join(cacheRoot, cacheHash);
-        // Two mounts of one instruction can share a cache that is locked for others.
-        if (mount.sharing === 'locked' && !lockedCaches.has(cachePath)) {
-          releaseLocks.push(await acquireRunCacheMountLock(cachePath, options.signal));
-          lockedCaches.add(cachePath);
-        }
+        const cachePath = runCachePath(cacheRoot, key);
         if (mount.sharing === 'private') {
           let privatePaths = privateRunCacheMounts.get(stage.buildId);
           if (!privatePaths) {privatePaths = new Set<string>(); privateRunCacheMounts.set(stage.buildId, privatePaths);}
@@ -2495,6 +2495,25 @@ async function measureRunCacheMount(root: string): Promise<Readonly<{ size: numb
   };
   await visit(root);
   return { size, modifiedAt };
+}
+
+export function runCachePath(root: string, key: string): string {
+  return join(root, createHash('sha256').update(key).digest('hex'));
+}
+
+// Take all locks in one order while preserving the original mount order.
+export async function lockRunCaches(root: string, ids: string[], signal?: AbortSignal): Promise<() => void> {
+  const releases: Array<() => void> = [];
+  const release = (): void => {for (const unlock of releases) {unlock();}};
+  try {
+    for (const id of [...new Set(ids)].sort()) {
+      releases.push(await acquireRunCacheMountLock(runCachePath(root, id), signal));
+    }
+    return release;
+  } catch (error) {
+    release();
+    throw error;
+  }
 }
 
 export async function acquireRunCacheMountLock(key: string, signal?: AbortSignal): Promise<() => void> {

@@ -58,6 +58,7 @@
     "./package.json": "./package.json"
   },
   "scripts": {
+    "cli": "node dist/cli.js",
     "lint": "node scripts/lint.mjs && npm run lint:errors",
     "lint:folders": "node scripts/lint.mjs --folders",
     "lint:code": "oxlint . --disable-nested-config --format unix",

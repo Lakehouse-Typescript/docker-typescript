@@ -187,6 +187,6 @@ function startTar(part: ArchivePart, errors: Buffer[]): Readonly<{ process: Retu
 function waitForChild(child: ReturnType<typeof spawn>): Promise<number> {
   return new Promise((resolveCode, reject) => {
     child.once('error', reject);
-    child.once('close', (code) => resolveCode(code ?? 1));
+    child.once('close', (code) => resolveCode(code ?? 2));
   });
 }

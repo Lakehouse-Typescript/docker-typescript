@@ -1,5 +1,7 @@
 # Capabilities
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](index.md)
+
 - Pull and push OCI and Docker images through registries, including authenticated
   pulls and pushes, platform selection, digest verification, image inspection,
   multi-platform manifest summaries, in-toto build attestation inspection,

@@ -289,6 +289,8 @@ export async function layerDiffId(store: ImageStore, layer: OciDescriptor, algor
       const errors: Buffer[] = [];
       decoder.stderr?.on('data', (chunk: Buffer) => errors.push(Buffer.from(chunk)));
       const decoderClosed = waitForChild(decoder);
+      // A spawn failure can precede the end of the stdout pipeline.
+      decoderClosed.catch(() => undefined);
       try {
         await pipeline(decoder.stdout!, meter, signal ? { signal } : {});
       } catch (error) {

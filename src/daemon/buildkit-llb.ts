@@ -23,7 +23,7 @@ import { setAsideManagedPaths } from '../containers/managed-paths.js';
 import { saveLayeredBuildImage, type BuildImageLayer } from '../images/create.js';
 import { carryOwnership, filesystemChanges, indexFilesystem } from '../images/filesystem-index.js';
 import { saveFilesystemDiff } from '../images/layer-diff.js';
-import { acquireRunCacheMountLock, activateRunCacheMount, isRunCacheMountActive } from '../images/build.js';
+import { acquireRunCacheMountLock, activateRunCacheMount, isRunCacheMountActive, lockRunCaches, runCachePath } from '../images/build.js';
 import { dispositionFileName, urlFileName } from '../images/download-name.js';
 import { BuildCommandError, ImageEngineError } from '../images/errors.js';
 import { applyArchiveOwnership, copyOwnership, readOwnership, removeOwnership, removeOwnershipFile, rootlessOwnership, setOwnership,
@@ -576,7 +576,7 @@ async function executeOp(context: Context, op: Op, inputs: string[], destination
   const hostMounts: Array<Record<string, unknown>> = [];
   const tmpfs: Record<string, string> = {};
   const cleanups: Array<() => void | Promise<void>> = [];
-  const lockedCaches = new Set<string>();
+  const cacheRoot = join(context.images.dataRoot, 'build-cache-v2', 'run-mounts');
   let emulator: Awaited<ReturnType<typeof prepareBuildEmulator>>;
   const secret = async (id: string, optional?: boolean): Promise<Buffer | undefined> => {
     if (!id) {return invalid('BuildKit secret requires an ID');}
@@ -597,6 +597,9 @@ async function executeOp(context: Context, op: Op, inputs: string[], destination
         try {env.push(item.name + '=' + value.toString('utf8'));} finally {value.fill(0);}
       }
     }
+    const locked = mounts.flatMap((mount) => mount !== root && mount.mountType === 3 && mount.cacheOpt?.sharing === 2 && mount.dest
+      ? [mount.cacheOpt.id || mount.dest] : []);
+    cleanups.push(await lockRunCaches(cacheRoot, locked, context.signal));
     const destinations = new Set<string>(['/']);
     for (const mount of mounts) {
       if (mount === root) {continue;}
@@ -637,17 +640,11 @@ async function executeOp(context: Context, op: Op, inputs: string[], destination
         const seedInput = mount.input ?? 0;
         const seedRoot = inputRoot(seedInput);
         if (seedRoot) {addOutput(mount, seedRoot, seedInput, true);}
-        const cacheRoot = join(context.images.dataRoot, 'build-cache-v2', 'run-mounts');
         await mkdir(cacheRoot, { recursive: true, mode: 0o700 });
-        const cachePath = (slot: number): string => join(cacheRoot, createHash('sha256')
-          .update(slot ? id + '\0private\0' + slot : id).digest('hex'));
+        const cachePath = (slot: number): string => runCachePath(cacheRoot, slot ? id + '\0private\0' + slot : id);
         let slot = 0;
         if (options.sharing === 1) {while (isRunCacheMountActive(cachePath(slot))) {slot++;}}
         const path = cachePath(slot);
-        if (options.sharing === 2 && !lockedCaches.has(path)) {
-          cleanups.push(await acquireRunCacheMountLock(path, context.signal));
-          lockedCaches.add(path);
-        }
         cleanups.push(activateRunCacheMount(path));
         const unlock = await acquireRunCacheMountLock('init:' + path, context.signal);
         try {

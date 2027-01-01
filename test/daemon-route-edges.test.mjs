@@ -1555,3 +1555,18 @@ test('System data usage reads only the requested resource types', async (t) => {
   assert.deepEqual(calls.sort(), ['containers', 'images']);
   assert.deepEqual(response.json(), { LayersSize: 0, Images: [], ImageUsage: {} });
 });
+
+test('Image push keeps the path tag and rejects conflicting query tags before upload', async (t) => {
+  const selected = [];
+  const images = {
+    withBlobTransaction: operation => operation(),
+    list: async () => [{ repoTags: ['registry.example.test/app:private', 'registry.example.test/app:v1'] }],
+    async find(tag) {selected.push(tag); throw new Error('stop before upload');},
+  };
+  const call = await serverFor(t, { images });
+  const path = '/images/registry.example.test%2Fapp%3Av1/push';
+  assert.equal((await call('POST', path + '?tag=private')).status, 400);
+  assert.deepEqual(selected, []);
+  await call('POST', path);
+  assert.deepEqual(selected, ['registry.example.test/app:v1']);
+});

@@ -138,3 +138,24 @@ test('A stopped container can leave a network that was removed, and joins its su
   assert.deepEqual(await names(rejoining), ['lost'], 'the new endpoint takes the place of the old one');
   assert.equal((await store.get(rejoining)).network.networkId, successor.Id);
 });
+
+test('Network leases follow the durable record across save and linked hosts failures', async (t) => {
+  const { engine, store, create } = await fixture(t);
+  const network = await engine.createNetwork({ Name: 'first', IPAM: { Config: [{ Subnet: '172.29.91.0/24' }] } });
+  const { Id } = await create('worker', 'none');
+  const body = { Container: Id };
+  const release = t.mock.method(engine.networks, 'releaseEndpoint');
+  t.mock.method(engine, 'refreshLinkedHostFiles', async () => {throw new Error('hosts unavailable');});
+  const log = t.mock.method(console, 'error', () => {});
+  await engine.connectNetwork(network.Id, body);
+  assert.equal(release.mock.callCount(), 0);
+  const save = t.mock.method(store, 'update', async () => {throw new Error('save failed');});
+  await assert.rejects(engine.disconnectNetwork(network.Id, body), /save failed/);
+  save.mock.restore();
+  assert.equal(release.mock.callCount(), 0);
+  assert.equal((await store.get(Id)).network.networkId, network.Id);
+  await engine.disconnectNetwork(network.Id, body);
+  assert.equal(release.mock.callCount(), 1);
+  assert.equal((await store.get(Id)).network.mode, 'none');
+  assert.equal(log.mock.callCount(), 2);
+});

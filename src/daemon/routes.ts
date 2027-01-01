@@ -2106,8 +2106,9 @@ async function handleImagePush(
   };
 
   try {
-    await pushImage(images, reference.familiarName, {
-      ...(requestUrl.searchParams.has('tag') ? { tag: requestUrl.searchParams.get('tag') ?? '' } : {}),
+    const requestedTag = requestUrl.searchParams.get('tag') || reference.tag;
+    await pushImage(images, decodePathParameter(rawName), {
+      ...(requestedTag ? { tag: requestedTag } : {}),
       ...(requestUrl.searchParams.has('platform') ? { platform: requestUrl.searchParams.get('platform') ?? '' } : {}),
       insecureRegistries: config.insecureRegistries,
       ...(auth ? { auth } : {}),
@@ -2118,7 +2119,7 @@ async function handleImagePush(
       for (const tag of image.repoTags) {
         const taggedReference = parseImageReference(tag);
         if (taggedReference.registry === reference.registry && taggedReference.repository === reference.repository) {
-          events.emit('image', 'push', image.id, { name: tag });
+          if (!requestedTag || taggedReference.tag === requestedTag) {events.emit('image', 'push', image.id, { name: tag });}
         }
       }
     }

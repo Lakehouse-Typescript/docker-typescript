@@ -28,8 +28,13 @@ async function pushImageTransaction(store: ImageStore, name: string, options: Pu
   const platform = parsePlatform(options.platform);
   const images = await store.list();
   let targetTag: string | undefined;
-  if (options.tag !== undefined && options.tag !== '') {
-    const parsedTag = parseImageReference(reference.familiarName, options.tag);
+  if (reference.digest) {throw new ImageEngineError(400, 'Push requires a repository or tag, not a digest');}
+  if (options.tag && reference.tag && options.tag !== reference.tag) {
+    throw new ImageEngineError(400, 'Conflicting image push tags');
+  }
+  const requestedTag = options.tag || reference.tag;
+  if (requestedTag) {
+    const parsedTag = parseImageReference(reference.familiarName, requestedTag);
     if (!parsedTag.tag || parsedTag.digest) {throw new ImageEngineError(400, 'tag must be a valid image tag');}
     targetTag = imageReferenceTag(reference, parsedTag.tag);
   }

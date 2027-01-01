@@ -1,6 +1,6 @@
 # Docker TypeScript features
 
-[Quick start](README.md#quick-start) · [docker-typescript](README.md)
+[Project overview](README.md) · [Quick start](README.md#quick-start) · [CLI](README.md#command-line) · [Guide](docs/index.md)
 
 ## Manage containers
 

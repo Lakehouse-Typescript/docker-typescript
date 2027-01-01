@@ -47,6 +47,7 @@ type PluginObject = Readonly<{
 }>;
 type PluginRecord = Readonly<{
   plugin: PluginObject;
+  rootfsGeneration?: string;
   configDigest: string;
   manifestDigest: string;
   layers: readonly OciDescriptor[];
@@ -121,6 +122,7 @@ export class PluginEngine {
     for (const entry of entries) {
       if (!entry.isFile() || !entry.name.endsWith('.json')) {continue;}
       const record = await this.readRecord(join(this.recordsDirectory, entry.name));
+      await this.recoverUpgrade(record);
       this.records.set(record.plugin.Id, record);
     }
     for (const record of this.records.values()) {
@@ -365,47 +367,69 @@ export class PluginEngine {
     });
   }
 
-  async upgrade(reference: string, remote: string, privileges: unknown, authValue?: string): Promise<void> {
-    return this.images.withBlobTransaction(async () => {
-      const previous = this.resolve(reference);
-      if (previous.plugin.Enabled) {throw new ImageEngineError(409, 'Plugin must be disabled before it can be upgraded');}
-      const pulled = await this.fetchPlugin(remote, authValue, true);
-      validatePrivileges(pluginPrivileges(pulled.config), normalizePrivileges(privileges));
-      const rootfs = await this.unpackPulledRootfs(pulled);
-      const pluginRoot = this.pluginRoot(previous.plugin.Id);
-      const currentRoot = join(pluginRoot, 'rootfs');
-      const backupRoot = join(pluginRoot, 'rootfs-upgrade-backup');
-      try {
-        await rm(backupRoot, { recursive: true, force: true });
-        await rename(currentRoot, backupRoot);
-        try {await rename(rootfs, currentRoot);}
-        catch (error) {
-          await rename(backupRoot, currentRoot).catch(() => undefined);
-          throw error;
-        }
-        const updatedPlugin = {
-          ...previous.plugin,
-          PluginReference: pulled.pluginReference,
-          Config: cloneJson(pulled.config),
-          Settings: initializeSettings(pulled.config),
-        };
-        const updated = { ...previous, plugin: updatedPlugin, configDigest: pulled.configDigest, manifestDigest: pulled.manifestDigest, layers: pulled.layers };
-        try {await this.save(updated);}
-        catch (error) {
-          await rm(currentRoot, { recursive: true, force: true });
-          await rename(backupRoot, currentRoot);
-          throw error;
-        }
-        await rm(backupRoot, { recursive: true, force: true });
-        this.records.set(updated.plugin.Id, updated);
-      } finally {
-        await rm(rootfs, { recursive: true, force: true });
+  private readonly upgrading = new Set<string>();
+
+  private assertNotUpgrading(id: string): void {
+    if (this.upgrading.has(id)) {throw new ImageEngineError(409, 'Plugin upgrade in progress');}
+  }
+
+  private async recoverUpgrade(record: PluginRecord): Promise<void> {
+    const root = this.pluginRoot(record.plugin.Id);
+    const current = join(root, 'rootfs');
+    const backup = join(root, 'rootfs-upgrade-backup');
+    const journal = join(root, 'rootfs-upgrade-generation');
+    const pending = await exists(journal);
+    if (await exists(backup)) {
+      if (!await exists(current)) {
+        await rename(backup, current);
+      } else if (pending && await readFile(journal, 'utf8') !== record.rootfsGeneration) {
+        // The metadata rename commits the swap. Until then the backup is authoritative.
+        await rm(current, { recursive: true });
+        await rename(backup, current);
+      } else {
+        await rm(backup, { recursive: true });
       }
-    });
+    }
+    if (pending) {await rm(journal);}
+  }
+
+  async upgrade(reference: string, remote: string, privileges: unknown, authValue?: string): Promise<void> {
+    const previous = this.resolve(reference);
+    const id = previous.plugin.Id;
+    if (previous.plugin.Enabled) {throw new ImageEngineError(409, 'Plugin must be disabled before it can be upgraded');}
+    this.assertNotUpgrading(id);
+    this.upgrading.add(id);
+    try {
+      await this.images.withBlobTransaction(async () => {
+        await this.recoverUpgrade(previous);
+        const pulled = await this.fetchPlugin(remote, authValue, true);
+        validatePrivileges(pluginPrivileges(pulled.config), normalizePrivileges(privileges));
+        const rootfs = await this.unpackPulledRootfs(pulled);
+        const root = this.pluginRoot(id);
+        const current = join(root, 'rootfs');
+        const generation = randomBytes(16).toString('hex');
+        try {
+          if (this.records.get(id) !== previous || previous.plugin.Enabled) {throw new ImageEngineError(409, 'Plugin changed during upgrade');}
+          const plugin = { ...previous.plugin, PluginReference: pulled.pluginReference,
+            Config: cloneJson(pulled.config), Settings: initializeSettings(pulled.config) };
+          const updated = { ...previous, plugin, rootfsGeneration: generation, configDigest: pulled.configDigest,
+            manifestDigest: pulled.manifestDigest, layers: pulled.layers };
+          await writeFile(join(root, 'rootfs-upgrade-generation'), generation, { flag: 'wx', mode: 0o600 });
+          await rename(current, join(root, 'rootfs-upgrade-backup'));
+          await rename(rootfs, current);
+          await this.save(updated);
+          this.records.set(id, updated);
+        } finally {
+          try {await this.recoverUpgrade(this.records.get(id) ?? previous);}
+          finally {await rm(rootfs, { recursive: true, force: true });}
+        }
+      });
+    } finally {this.upgrading.delete(id);}
   }
 
   async enable(reference: string, timeoutSeconds = 0): Promise<void> {
     const record = this.resolve(reference);
+    this.assertNotUpgrading(record.plugin.Id);
     if (record.plugin.Enabled) {throw new ImageEngineError(409, 'Plugin is already enabled: ' + record.plugin.Name);}
     await this.startRuntime(record, timeoutSeconds);
     const enabled = { ...record, plugin: { ...record.plugin, Enabled: true } };
@@ -448,6 +472,7 @@ export class PluginEngine {
 
   async remove(reference: string, force = false): Promise<PluginObject> {
     let record = this.resolve(reference);
+    this.assertNotUpgrading(record.plugin.Id);
     if (!force && await this.usageChecker?.(record.plugin.Name)) {
       throw new ImageEngineError(409, 'Plugin is in use: ' + record.plugin.Name);
     }
@@ -465,6 +490,7 @@ export class PluginEngine {
 
   async set(reference: string, values: unknown): Promise<void> {
     const record = this.resolve(reference);
+    this.assertNotUpgrading(record.plugin.Id);
     if (record.plugin.Enabled) {throw new ImageEngineError(409, 'Cannot configure an active plugin; disable it first');}
     if (!Array.isArray(values) || !values.every((value) => typeof value === 'string')) {
       throw new ImageEngineError(400, 'Plugin settings must be an array of strings');

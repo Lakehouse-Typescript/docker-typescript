@@ -1,5 +1,7 @@
 # Guides
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md)
+
 Start with the daemon setup, then choose a build workflow or review the engine
 capabilities.
 

@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import {
   acquireRunCacheMountLock, activateRunCacheMount, buildCacheUsage, getBuildInstructionCache,
-  isRunCacheMountActive, pruneBuildCache,
+  isRunCacheMountActive, lockRunCaches, pruneBuildCache,
 } from '../dist/images/build.js';
 
 async function fixture(t) {
@@ -212,4 +212,22 @@ test('Build cache usage and pruning surface malformed cache directories', async 
   await writeFile(join(mountsFile, 'build-cache-v2', 'run-mounts'), 'not a directory');
   await assert.rejects(buildCacheUsage(mountsFile), { code: 'ENOTDIR' });
   await assert.rejects(pruneBuildCache(mountsFile), { code: 'ENOTDIR' });
+});
+
+test('Opposite cache mount orders serialize and cancellation releases partial locks', async () => {
+  const signal = AbortSignal.timeout(3000);
+  const acquire = (ids, abort = signal) => lockRunCaches('cache-test', ids, abort);
+  const run = async (ids) => {
+    const release = await acquire(ids);
+    try {await new Promise(resolve => setImmediate(resolve));} finally {release();}
+  };
+  await Promise.all([run(['a', 'b', 'a']), run(['b', 'a'])]);
+  const release = await acquire(['b']);
+  const controller = new AbortController();
+  const waiting = acquire(['a', 'b'], controller.signal);
+  await new Promise(resolve => setImmediate(resolve));
+  controller.abort();
+  await assert.rejects(waiting, { name: 'AbortError' });
+  await run(['a']);
+  release();
 });

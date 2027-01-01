@@ -557,6 +557,12 @@ export class ContainerEngine {
     return this.containers.update(container.id, (current) => ({ ...current, network: updatedNetwork }));
   }
 
+  private async refreshCommittedNetworkLinks(id: string): Promise<void> {
+    // A linked container's hosts file can fail after the network change is durable.
+    try {await this.refreshLinkedHostFiles(id);}
+    catch (error) {console.error('Linked hosts refresh failed:', id, error instanceof Error ? error.message : String(error));}
+  }
+
   private async refreshLinkedHostFiles(targetId: string): Promise<void> {
     for (const container of await this.containers.list()) {
       if (!container.links.some((link) => link.targetId === targetId)) {continue;}
@@ -1062,7 +1068,6 @@ export class ContainerEngine {
       await this.containers.update(container.id, (current) => ({
         ...current, network: updatedNetwork, networkingConfig: updatedContainer.networkingConfig,
       }));
-      await this.refreshLinkedHostFiles(container.id);
     } catch (error) {
       if (liveAttachAttempted) {
         await disconnectContainerEndpoint(
@@ -1083,6 +1088,7 @@ export class ContainerEngine {
       await this.networks.releaseEndpoint(endpoint).catch(() => undefined);
       throw error;
     }
+    await this.refreshCommittedNetworkLinks(container.id);
     if (container.state.running) {
       this.events.emit('network', 'connect', publicNetworkId(endpoint.networkId), { container: container.id, name: endpoint.networkName, type: endpoint.driver ?? 'bridge' });
     }
@@ -1151,13 +1157,10 @@ export class ContainerEngine {
       }
       await this.runtime.updateNetworkPlan(updatedContainer, updatedNetwork);
       await writeRuntimeConfigFiles(container.rootfsPath, container.id, container.config, updatedNetwork, container.hostConfig, await this.linkedHostEntries(container.links, updatedNetwork));
-      if (endpoint.rootless && !container.network.rootlessNamespace) {await this.networks.cleanupHostResources(container.id);}
-      if (!abandoned) {await this.networks.releaseEndpoint(endpoint);}
       await this.networkDns.refreshAll(undefined, updatedContainer);
       await this.containers.update(container.id, (current) => ({
         ...current, network: updatedNetwork, networkingConfig: updatedContainer.networkingConfig,
       }));
-      await this.refreshLinkedHostFiles(container.id);
     } catch (error) {
       if (liveDetachAttempted) {
         await connectContainerEndpoint(container.id, container.state.pid, endpoint, removeDefaultRoute, removeDefaultIPv6Route, slirpPidPath, container.network.rootlessNamespace).catch(() => undefined);
@@ -1167,6 +1170,9 @@ export class ContainerEngine {
       await this.networkDns.refreshAll().catch(() => undefined);
       throw error;
     }
+    if (!abandoned) {await this.networks.releaseEndpoint(endpoint);}
+    if (endpoint.rootless && !container.network.rootlessNamespace) {await this.networks.cleanupHostResources(container.id);}
+    await this.refreshCommittedNetworkLinks(container.id);
     this.events.emit('network', 'disconnect', publicNetworkId(endpoint.networkId), { container: container.id, name: endpoint.networkName, type: endpoint.driver ?? 'bridge' });
   }
 

@@ -1,4 +1,4 @@
-import { type Readable, Transform } from 'node:stream';
+import { PassThrough, type Readable, Transform } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import { multiplex } from '../engine/multiplex.js';
 import { ImageEngineError } from '../images/errors.js';
@@ -69,7 +69,7 @@ export async function prepareContainerAttach(
         if (!options.stdin || disconnectStdin || over.signal.aborted) {return;}
         const stdin = runtime.stdin(container.id);
         if (!stdin) {return;}
-        const decoder = detachKeyTransform(options.detachKeys, onDetach);
+        const decoder = options.tty ? detachKeyTransform(options.detachKeys, onDetach) : new PassThrough();
         const disconnect = (): void => {
           stdin.off('error', closed);
           stdin.off('close', closed);

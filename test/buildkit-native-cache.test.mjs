@@ -275,3 +275,20 @@ test('Native cache rejects cyclic and out-of-range references', () => {
   const descriptors = new Map(fixture.manifest.layers.map((item) => [item.digest, item]));
   assert.throws(() => new NativeCacheGraph(invalid, descriptors), /Invalid BuildKit cache graph/);
 });
+
+test('Unrelated ENV preserves an overriding ARG in the RUN cache key', async (t) => {
+  const { root, source, images } = await setup(t);
+  const archive = join(root, 'context.tar');
+  await promisify(execFile)('tar', ['-cf', archive, '-C', source, '.']);
+  const digest = async (value) => {
+    let key;
+    await buildImage(images, {}, defaultEngineConfig(), createReadStream(archive), {
+      dockerfile: 'Dockerfile', dockerfileContent: 'FROM scratch\nENV A=1\nARG A\nENV B=3\nRUN echo "$A"\n',
+      tags: [], quiet: true, buildkit: true, buildArgs: { A: value }, labels: {}, pull: false, onProgress() {},
+      nativeCache: {async import(node) {key = node.digest; return [];}},
+    });
+    assert.ok(key);
+    return key;
+  };
+  assert.notEqual(await digest('2'), await digest('3'));
+});

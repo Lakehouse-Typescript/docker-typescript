@@ -1,5 +1,7 @@
 # Local development
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](index.md)
+
 ```sh
 npm run build
 npm run typecheck
