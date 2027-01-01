@@ -36,3 +36,4 @@ export {
   type ParsedApiVersion,
 } from './engine/api-version.js';
 export { isDockerApiError } from './error-catalog.js';
+export type { EngineTlsConfig } from './daemon/config.js';
