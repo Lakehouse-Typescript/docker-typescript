@@ -45,15 +45,18 @@
     },
     ".": {
       "types": "./dist/index.d.ts",
-      "import": "./dist/index.js"
+      "import": "./dist/index.js",
+      "module-sync": "./dist/index.js"
     },
     "./client": {
       "types": "./dist/client.d.ts",
-      "import": "./dist/client.js"
+      "import": "./dist/client.js",
+      "module-sync": "./dist/client.js"
     },
     "./engine-api": {
       "types": "./dist/engine/api-version.d.ts",
-      "import": "./dist/engine/api-version.js"
+      "import": "./dist/engine/api-version.js",
+      "module-sync": "./dist/engine/api-version.js"
     },
     "./package.json": "./package.json"
   },
