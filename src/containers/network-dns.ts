@@ -5,7 +5,7 @@ import { mkdir, readFile, readlink, rename, rm, writeFile } from 'node:fs/promis
 import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { parseEndpointLink } from './network.js';
+import { parseEndpointLink } from './endpoint-link.js';
 import { FALLBACK_NAMESERVER, reachableHostResolver, SLIRP_NAMESERVER } from './network-files.js';
 import { type ContainerNetwork, networkAttachments, type StoredContainer } from './types.js';
 import { ContainerStore, isJsonObject } from './store.js';

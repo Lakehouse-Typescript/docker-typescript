@@ -143,6 +143,16 @@ test('Image import reports failures while opening an uncompressed layer archive'
   }
 });
 
+test('Image import preserves the caller’s reason while receiving a stream', async (t) => {
+  const { store } = await fixture(t);
+  const controller = new AbortController();
+  const reason = new Error('cancel during transfer');
+  const source = new Readable({ read() { controller.abort(reason); } });
+  await assert.rejects(importImage(store, { source, signal: controller.signal }), (error) => error === reason);
+  assert.equal(source.destroyed, true);
+  assert.deepEqual((await readdir(store.dataRoot)).filter((name) => name.startsWith('.image-import-')), []);
+});
+
 test('Image import honors cancellation while it checks the archive', async (t) => {
   const { store, tar } = await fixture(t);
   const controller = new AbortController();

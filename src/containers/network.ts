@@ -13,6 +13,8 @@ import { RootlessNamespaceManager } from './rootless-namespace.js';
 import { DEFAULT_BRIDGE_ID, publicNetworkId } from './network-ids.js';
 import { builtinEndpointId } from './network-settings.js';
 import { DEFAULT_SWARM_POOLS, SWARM_LOCKED, type SwarmAddressPools } from '../swarm/state.js';
+import { parseEndpointLink } from './endpoint-link.js';
+export { parseEndpointLink } from './endpoint-link.js';
 
 type LeaseFile = Readonly<{ addresses: readonly string[] }>;
 export type SwarmTaskNetworkReservation = Readonly<{
@@ -1414,7 +1416,6 @@ function ipamPoolAddresses(pool: NetworkIPAMPool): readonly string[] {
   return [pool.gateway, ...Object.values(pool.auxiliaryAddresses)].filter(Boolean);
 }
 
-
 function chooseSubnet(networks: readonly NetworkRecord[]): Readonly<{ subnet: string; gateway: string; prefixLength: number; networkAddress: string }> {
   for (let third = 0; third <= 255; third += 1) {
     const candidate = '172.20.' + third + '.0/24';
@@ -1783,19 +1784,6 @@ function endpointLinks(config: JsonObject): readonly string[] {
   const links = stringArray(config, 'Links');
   for (const link of links) {parseEndpointLink(link);}
   return links;
-}
-
-export function parseEndpointLink(value: string): Readonly<{ reference: string; alias: string }> {
-  if (value === '') {throw new ImageEngineError(400, 'empty string specified for links');}
-  const parts = value.split(':');
-  if (parts.length > 2) {throw new ImageEngineError(400, 'bad format for links: ' + value);}
-  if (parts.length === 1) {return { reference: value, alias: value };}
-  const reference = parts[0] ?? '';
-  const rawAlias = parts[1] ?? '';
-  if (reference.startsWith('/')) {
-    return { reference: reference.slice(1), alias: rawAlias.split('/').at(-1) ?? '' };
-  }
-  return { reference, alias: rawAlias };
 }
 
 function stringRecord(value: unknown): Readonly<Record<string, string>> {

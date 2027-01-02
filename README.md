@@ -1,6 +1,6 @@
-# Docker TypeScript
+# Docker TypeScript - Docker Engine API for Linux containers in Node.js
 
-Run Linux containers with a TypeScript daemon that speaks Docker Engine API versions 1.40–1.57. Connect the Docker CLI or a Node.js client through a Unix socket.
+Connect the Docker CLI or a Node.js client to the TypeScript daemon through a Unix socket. The daemon supports Docker Engine API versions 1.40–1.57.
 
 Node.js 22.15+ · [`docker-typescript` on npm](https://www.npmjs.com/package/docker-typescript) · [Quick start](#quick-start) · [Install from source](#install-from-source) · [CLI](#command-line) · [Features](https://github.com/Lakehouse-Typescript/docker-typescript/blob/main/FEATURES.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 

@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { ImageEngineError } from './errors.js';
-import { applyImageChanges } from './build.js';
+import { applyImageChanges } from './image-changes.js';
 import { gunzipLayer, readLayer } from './layer-stream.js';
 import { imageReferenceTag, parseImageReference } from './reference.js';
 import { hostOciPlatform, normalizeOciPlatform, parseOciPlatform } from './platform.js';
@@ -40,6 +40,7 @@ async function importImageTransaction(images: ImageStore, options: ImportImageOp
   const sourceArchive = join(transfer, 'source.archive');
   const layerArchive = join(transfer, 'layer.tar');
   try {
+    options.signal?.throwIfAborted();
     await receiveSource(options.source, sourceArchive, options.signal);
     await decompressArchive(sourceArchive, layerArchive, options.signal);
     await validateTarArchive(layerArchive, options.signal);
@@ -84,6 +85,10 @@ async function importImageTransaction(images: ImageStore, options: ImportImageOp
       size: configBytes.byteLength + manifestBytes.byteLength + layer.size,
       lastTagTime: tags.length > 0 ? created : null,
     });
+  } catch (error) {
+    // Streams can wrap cancellation in an AbortError at any transfer stage.
+    options.signal?.throwIfAborted();
+    throw error;
   } finally {
     await rm(transfer, { recursive: true, force: true });
   }

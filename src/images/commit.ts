@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { applyImageChanges } from './build.js';
+import { applyImageChanges } from './image-changes.js';
 import { ImageEngineError } from './errors.js';
 import { imageReferenceTag, parseImageReference } from './reference.js';
 import { saveFilesystemDiff } from './layer-diff.js';
