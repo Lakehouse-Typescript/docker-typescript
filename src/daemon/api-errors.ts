@@ -39,3 +39,12 @@ export function statusCodeForError(error: unknown): number {
   }
   return 500;
 }
+
+export function isRequestApiError<Value extends RequestApiError['statusCode']>(
+  error: unknown, status: Value, ...others: Value[]
+): error is RequestApiError & { readonly statusCode: Value };
+export function isRequestApiError(error: unknown, ...statuses: RequestApiError['statusCode'][]): error is RequestApiError;
+export function isRequestApiError(error: unknown, ...statuses: RequestApiError['statusCode'][]): error is RequestApiError {
+  return error instanceof RequestApiError &&
+    (statuses.length === 0 || statuses.includes(error.statusCode));
+}

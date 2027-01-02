@@ -2384,7 +2384,7 @@ export async function acquireRunCacheMountLock(key: string, signal?: AbortSignal
     let cancel = (): void => undefined;
     try {
       await Promise.race([previous, new Promise<never>((_resolve, reject) => {
-        cancel = () => reject(signal.reason ?? new Error('Build cache mount wait cancelled'));
+        cancel = () => reject(signal.reason);
         if (signal.aborted) {cancel();} else {signal.addEventListener('abort', cancel, { once: true });}
       })]);
     } catch (error) {

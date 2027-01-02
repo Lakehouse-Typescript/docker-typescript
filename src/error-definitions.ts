@@ -65,3 +65,47 @@ export class SourcePolicyError extends Error {
     super(message);
   }
 }
+
+export function isApiVersionError(error: unknown): error is ApiVersionError {
+  return error instanceof ApiVersionError;
+}
+
+export function isImageEngineError<Value extends ImageEngineError['statusCode']>(
+  error: unknown, status: Value, ...others: Value[]
+): error is ImageEngineError & { readonly statusCode: Value };
+export function isImageEngineError(error: unknown, ...statuses: ImageEngineError['statusCode'][]): error is ImageEngineError;
+export function isImageEngineError(error: unknown, ...statuses: ImageEngineError['statusCode'][]): error is ImageEngineError {
+  return error instanceof ImageEngineError &&
+    (statuses.length === 0 || statuses.includes(error.statusCode));
+}
+
+export function isInvalidImageReferenceError(error: unknown): error is InvalidImageReferenceError {
+  return error instanceof InvalidImageReferenceError;
+}
+
+export function isLlbError<Value extends LlbError['status']>(
+  error: unknown, status: Value, ...others: Value[]
+): error is LlbError & { readonly status: Value };
+export function isLlbError(error: unknown, ...statuses: LlbError['status'][]): error is LlbError;
+export function isLlbError(error: unknown, ...statuses: LlbError['status'][]): error is LlbError {
+  return error instanceof LlbError &&
+    (statuses.length === 0 || statuses.includes(error.status));
+}
+
+export function isProvenanceError<Value extends ProvenanceError['status']>(
+  error: unknown, status: Value, ...others: Value[]
+): error is ProvenanceError & { readonly status: Value };
+export function isProvenanceError(error: unknown, ...statuses: ProvenanceError['status'][]): error is ProvenanceError;
+export function isProvenanceError(error: unknown, ...statuses: ProvenanceError['status'][]): error is ProvenanceError {
+  return error instanceof ProvenanceError &&
+    (statuses.length === 0 || statuses.includes(error.status));
+}
+
+export function isSourcePolicyError<Value extends SourcePolicyError['status']>(
+  error: unknown, status: Value, ...others: Value[]
+): error is SourcePolicyError & { readonly status: Value };
+export function isSourcePolicyError(error: unknown, ...statuses: SourcePolicyError['status'][]): error is SourcePolicyError;
+export function isSourcePolicyError(error: unknown, ...statuses: SourcePolicyError['status'][]): error is SourcePolicyError {
+  return error instanceof SourcePolicyError &&
+    (statuses.length === 0 || statuses.includes(error.status));
+}

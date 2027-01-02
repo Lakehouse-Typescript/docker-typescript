@@ -54,3 +54,48 @@ export class InvalidRegistryAuthError extends ImageEngineError {
     this.name = 'InvalidRegistryAuthError';
   }
 }
+
+export function isBuildCommandError<Value extends BuildCommandError['statusCode']>(
+  error: unknown, status: Value, ...others: Value[]
+): error is BuildCommandError & { readonly statusCode: Value };
+export function isBuildCommandError(error: unknown, ...statuses: BuildCommandError['statusCode'][]): error is BuildCommandError;
+export function isBuildCommandError(error: unknown, ...statuses: BuildCommandError['statusCode'][]): error is BuildCommandError {
+  return error instanceof BuildCommandError &&
+    (statuses.length === 0 || statuses.includes(error.statusCode));
+}
+
+export function isDockerfileError<Value extends DockerfileError['statusCode']>(
+  error: unknown, status: Value, ...others: Value[]
+): error is DockerfileError & { readonly statusCode: Value };
+export function isDockerfileError(error: unknown, ...statuses: DockerfileError['statusCode'][]): error is DockerfileError;
+export function isDockerfileError(error: unknown, ...statuses: DockerfileError['statusCode'][]): error is DockerfileError {
+  return error instanceof DockerfileError &&
+    (statuses.length === 0 || statuses.includes(error.statusCode));
+}
+
+export function isImageNotFoundError<Value extends ImageNotFoundError['statusCode']>(
+  error: unknown, status: Value, ...others: Value[]
+): error is ImageNotFoundError & { readonly statusCode: Value };
+export function isImageNotFoundError(error: unknown, ...statuses: ImageNotFoundError['statusCode'][]): error is ImageNotFoundError;
+export function isImageNotFoundError(error: unknown, ...statuses: ImageNotFoundError['statusCode'][]): error is ImageNotFoundError {
+  return error instanceof ImageNotFoundError &&
+    (statuses.length === 0 || statuses.includes(error.statusCode));
+}
+
+export function isInvalidRegistryAuthError<Value extends InvalidRegistryAuthError['statusCode']>(
+  error: unknown, status: Value, ...others: Value[]
+): error is InvalidRegistryAuthError & { readonly statusCode: Value };
+export function isInvalidRegistryAuthError(error: unknown, ...statuses: InvalidRegistryAuthError['statusCode'][]): error is InvalidRegistryAuthError;
+export function isInvalidRegistryAuthError(error: unknown, ...statuses: InvalidRegistryAuthError['statusCode'][]): error is InvalidRegistryAuthError {
+  return error instanceof InvalidRegistryAuthError &&
+    (statuses.length === 0 || statuses.includes(error.statusCode));
+}
+
+export function isRegistryRequestError<Value extends RegistryRequestError['statusCode']>(
+  error: unknown, status: Value, ...others: Value[]
+): error is RegistryRequestError & { readonly statusCode: Value };
+export function isRegistryRequestError(error: unknown, ...statuses: RegistryRequestError['statusCode'][]): error is RegistryRequestError;
+export function isRegistryRequestError(error: unknown, ...statuses: RegistryRequestError['statusCode'][]): error is RegistryRequestError {
+  return error instanceof RegistryRequestError &&
+    (statuses.length === 0 || statuses.includes(error.statusCode));
+}

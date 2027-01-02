@@ -6,9 +6,14 @@ export {
   ImageNotFoundError,
   InvalidRegistryAuthError,
   RegistryRequestError,
+  isBuildCommandError,
+  isDockerfileError,
+  isImageNotFoundError,
+  isInvalidRegistryAuthError,
+  isRegistryRequestError,
 } from './images/errors.js';
-export { RuntimeStartError } from './containers/command-errors.js';
-export { RequestApiError } from './daemon/api-errors.js';
+export { RuntimeStartError, isRuntimeStartError } from './containers/command-errors.js';
+export { RequestApiError, isRequestApiError } from './daemon/api-errors.js';
 export {
   ApiVersionError,
   DockerApiError,
@@ -17,6 +22,12 @@ export {
   LlbError,
   ProvenanceError,
   SourcePolicyError,
+  isApiVersionError,
+  isImageEngineError,
+  isInvalidImageReferenceError,
+  isLlbError,
+  isProvenanceError,
+  isSourcePolicyError,
 } from './error-definitions.js';
 
 /** Match DockerApiError and optionally narrow its HTTP status. */

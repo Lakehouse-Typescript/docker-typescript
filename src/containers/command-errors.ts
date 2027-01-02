@@ -41,3 +41,12 @@ export function commandStartFailure(output: string): CommandStartFailure | undef
   }
   return undefined;
 }
+
+export function isRuntimeStartError<Value extends RuntimeStartError['statusCode']>(
+  error: unknown, status: Value, ...others: Value[]
+): error is RuntimeStartError & { readonly statusCode: Value };
+export function isRuntimeStartError(error: unknown, ...statuses: RuntimeStartError['statusCode'][]): error is RuntimeStartError;
+export function isRuntimeStartError(error: unknown, ...statuses: RuntimeStartError['statusCode'][]): error is RuntimeStartError {
+  return error instanceof RuntimeStartError &&
+    (statuses.length === 0 || statuses.includes(error.statusCode));
+}

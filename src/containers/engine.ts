@@ -1453,7 +1453,7 @@ export class ContainerEngine {
       targetId = initial.id;
       initialExitCode = initial.state.exitCode;
       for (const event of pendingEvents) {handleEvent(event);}
-      if (signal?.aborted) {throw signal.reason ?? new Error('Container wait cancelled');}
+      if (signal?.aborted) {throw signal.reason;}
       onReady?.();
       if (result !== undefined) {return { StatusCode: result, Error: null };}
       if (condition === 'not-running' && !initial.state.running) {

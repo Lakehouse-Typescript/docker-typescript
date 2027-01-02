@@ -176,7 +176,7 @@ async function runDecompressor(command: string, args: readonly string[], target:
   } catch (error) {
     child.kill('SIGTERM');
     await closed.catch(() => 1);
-    if (signal?.aborted) {throw signal.reason ?? error;}
+    if (signal?.aborted) {throw signal.reason;}
     throw new ImageEngineError(400, 'Could not decompress the image import archive: ' + errorMessage(error), { cause: error });
   }
   const code = await closed;
